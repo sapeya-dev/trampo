@@ -345,14 +345,15 @@ def benchmark(ws, name, now):
     if not history:
         raise SystemExit('agent.py: no reviewed change has every finding labelled with a head recorded, so there is nothing to benchmark')
     run = f'b{int(now)}-{secrets.token_hex(3)}'
-    got, spent, why, biggest = {}, 0.0, '', 0.0
+    got, spent, why, single_big = {}, 0.0, '', 0.0
     import review_agent
     import review_check
     for review, findings in history:
         head = next(iter(findings.values()))[0]
         confirmed = Counter(c for _, c, label in findings.values() if label in event.PRECISE)
         for kind in TYPES:
-            if spent >= cap or spent + biggest > cap:
+            predicted = single_big * (LENS_PASSES if kind == 'lens' else SINGLE_PASSES)
+            if spent >= cap or spent + predicted > cap:
                 why = f'the cost cap of {cap:g} was reached, or the next run could pass it'
                 break
             found, session, bad = run_one(ws, cfg, run, review, head, kind)
@@ -364,7 +365,8 @@ def benchmark(ws, name, now):
             if cost is None:
                 why = f'the cost of the {kind} replay of {shown(review, 40)} could not be priced, so it stopped'
                 break
-            spent, biggest = round(spent + cost, 4), max(biggest, cost)
+            spent = round(spent + cost, 4)
+            single_big = max(single_big, cost) if kind == 'single' else single_big
             try:
                 raised = [f for f in json.loads(Path(found).read_text(encoding='utf-8'))['findings'] if isinstance(f, dict)]
                 if kind == 'lens':

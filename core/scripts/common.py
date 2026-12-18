@@ -404,15 +404,21 @@ def load_events(ws, files=None):
     return events, bad
 
 
-def session_events(ws, sid):
+def session_ledger(ws, sid):
+    """(the events of a session, the unreadable lines of the files they come from)."""
     if not sid:
-        return []
+        return [], []
     direct = Path(ws) / 'telemetry' / 'events' / f'{sid}.jsonl'
     if storage_of(ws) != 'files':
         files = [direct] if direct.is_file() and not path_problem(ws, f'telemetry/events/{sid}.jsonl') else []
     else:
         files = [f for f in ledger_files(ws) if str(sid) in f.stem]
-    return [e for e in load_events(ws, files)[0] if e.get('sid') == sid]
+    events, bad = load_events(ws, files)
+    return [e for e in events if e.get('sid') == sid], bad
+
+
+def session_events(ws, sid):
+    return session_ledger(ws, sid)[0]
 
 
 def append(ws, sid, event, ts=None):

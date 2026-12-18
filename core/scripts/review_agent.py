@@ -715,12 +715,24 @@ def listed_changes(ws):
 def day_spend(ws, name, now):
     """Dollars the agent's review sessions of the UTC day of `now` cost at the team's prices: the sessions its spawn lines of
     that day's ledger name. A session that cannot be read (unpriced, unknown or still running) counts as the day's largest
-    priced one, and a day with sessions and none priced is at infinity, so the cap holds."""
+    priced one, and a day with sessions and none priced is at infinity, so the cap holds. So is a day whose ledger cannot be
+    read: a line that is not an event, bytes that do not decode, a folder, a link, a file that will not open, and a session
+    cost that is negative, not finite or not a number."""
     import review_judge
     sid = f'{name}-{datetime.fromtimestamp(now, timezone.utc):%Y%m%d}'
-    costs = [review_judge.session_cost(ws, e['worker']) if e.get('worker') else None
-             for e in common.session_events(ws, sid) if e.get('ev') == 'spawn']
+    try:
+        rel = f'telemetry/events/{sid}.jsonl'
+        if os.path.lexists(Path(ws) / rel) and (common.path_problem(ws, rel) or not (Path(ws) / rel).is_file()):
+            return math.inf
+        events, bad = common.session_ledger(ws, sid)
+        if bad:
+            return math.inf
+        costs = [review_judge.session_cost(ws, e['worker']) if e.get('worker') else None for e in events if e.get('ev') == 'spawn']
+    except Exception:
+        return math.inf
     priced = [c for c in costs if c is not None]
+    if any(isinstance(c, bool) or not isinstance(c, (int, float)) or not math.isfinite(c) or c < 0 for c in priced):
+        return math.inf
     return sum(priced) + (len(costs) - len(priced)) * (max(priced) if priced else math.inf) if costs else 0
 
 
@@ -751,9 +763,13 @@ def reviewer_for(ws, cfg, now):
         return 'single', unread % 'the single pass'
     if not isinstance(conf.get('prices'), dict) or not conf['prices']:
         return 'lens', unread % 'as configured'
-    spent = day_spend(ws, cfg['name'], now)
+    try:
+        spent = day_spend(ws, cfg['name'], now)
+    except Exception:
+        spent = math.inf
     if spent >= cap:
-        return 'single', (f'The daily review cost cap of {cap:g} dollars was reached ({spent:g} spent on the UTC day, a session '
+        said = f'{spent:g} spent on the UTC day' if math.isfinite(spent) else 'the day\'s spend could not be read or priced'
+        return 'single', (f'The daily review cost cap of {cap:g} dollars was reached ({said}, a session '
                           'that cannot be read counted as the largest priced one), so this review ran the single pass; the '
                           'security pass ran as always.')
     return 'lens', None
@@ -776,13 +792,17 @@ def give_lens(ws, rec):
             rec.update(reviewer='single', notice='The lens brief could not be written, so this review ran the single pass.')
             return [f'{ref}: the lens brief could not be written ({shown(e, 100)}), so it runs the single pass']
     try:
-        (Path(ws) / 'sessions' / ref / LENS_FILE).unlink(missing_ok=True)
+        fd = walked(ws, ('sessions', ref))
+        try:
+            os.unlink(LENS_FILE, dir_fd=fd)
+        finally:
+            os.close(fd)
     except OSError:
         pass
     return []
 
 
-CRITERIA = re.compile(r'^(#{1,6})\s.*acceptance criteri', re.I)
+CRITERIA = re.compile(r'^(#{1,6})\s+acceptance criteri', re.I)
 LOW_RISK = ('naming', 'formatting', 'style', 'preference', 'docs', 'documentation', 'comments', 'tests', 'performance')
 MAX_CITED = 50
 NEAR_QUOTE = 20
@@ -808,6 +828,23 @@ def pnorm(path):
     return '/'.join(PurePosixPath(str(path or '')).parts).casefold()
 
 
+def canonical(path):
+    """Whether a finding's path is already written the way the diff writes it: relative, with no empty, `.` or `..` part, no
+    a/ or b/ prefix, no backslash and no surrounding space. A drop never stands for any other spelling."""
+    if not isinstance(path, str) or not path or path != path.strip() or '\\' in path:
+        return False
+    parts = path.split('/')
+    return not (path.startswith('/') or any(p in ('', '.', '..') for p in parts) or parts[0] in ('a', 'b') and len(parts) > 1)
+
+
+def protected(f, areas, marks):
+    """Whether a finding is in the security lens or category, or its file is in a marked area, by the diff's areas or by its own
+    name. No drop stands for it."""
+    path = pnorm(f.get('path'))
+    return (f.get('lens') == 'security' or re.sub(r'[\s_]+', '-', str(f.get('category')).strip().lower()) == 'security'
+            or any(path in {pnorm(p) for p in paths} for paths in areas.values()) or review_check.marked_path(f.get('path'), marks))
+
+
 def scanned(diff):
     """({path: [(new line, text, hunk number)] of added lines}, {path: {new lines that are or touch a removal}}, {path: {hunk
     number: (first new line, last)}}) of a diff as `review_check.walk` reads it, the path as pnorm reads it. A removal marks
@@ -824,26 +861,26 @@ def scanned(diff):
     return added, touched, spans
 
 
-def intended_allowed(f, areas):
-    """Whether a finding may be dropped as intended: its category is one of LOW_RISK, it is not in the security lens, and its
-    file is in no area the security pass marks (any of review_check.MARKS or a dependency manifest). Any other category, a
-    missing one or one that is not text keeps the finding."""
+def intended_allowed(f, areas, marks):
+    """Whether a finding may be dropped as intended: its category is one of LOW_RISK and it is not `protected`. Any other
+    category, a missing one or one that is not text keeps the finding."""
     category = f.get('category')
-    if f.get('lens') == 'security' or not isinstance(category, str) or re.sub(r'[\s_]+', '-', category.strip().lower()) not in LOW_RISK:
+    if not isinstance(category, str) or re.sub(r'[\s_]+', '-', category.strip().lower()) not in LOW_RISK:
         return False
-    return not any(pnorm(f.get('path')) in {pnorm(p) for p in paths} for paths in areas.values())
+    return not protected(f, areas, marks)
 
 
 def verified(findings, hosted, sections, marks):
     """(the findings that stay, the summary's sentences) of a lens review once the verifier's drops are checked. A drop stands
-    only when it holds. As intended: the category is a low-risk one (intended_allowed), the cited range is at most MAX_CITED
-    lines, and the quote (12 characters or more) is in the added lines of the finding's own file, in the hunk nearest the cited
-    lines and within 20 lines of them, or in one acceptance criteria section. As pre-existing: no line from the first cited to
-    the last is added or beside a removal in the code host's diff, which must be there. Any other drop leaves the finding in. A
-    finding in no known lens is kept as general and counted, a security one in the security lens. Only an entry that is not a
-    dict is set aside."""
+    only when it holds, and never for a path that is not `canonical`, nor for a `protected` finding. As intended: the category
+    is a low-risk one (intended_allowed), the file is one the diff touches, the cited range is at most MAX_CITED lines, and the
+    quote (12 characters or more) is in the added lines of that file, in the hunk nearest the cited lines and within 20 lines
+    of them, or in one acceptance criteria section. As pre-existing: no line from the first cited to the last is added or beside
+    a removal in the code host's diff, which must be there. Any other drop leaves the finding in. A finding in no known lens is
+    kept as general and counted, a security one in the security lens. Only an entry that is not a dict is set aside."""
     slug = lambda w: re.sub(r'[\s_]+', '-', str(w or '').strip().lower())
     added, touched, spans = scanned(hosted) if hosted is not None else ({}, {}, {})
+    touched_files = {pnorm(e[1]) for e in review_check.walk(hosted or '') if e[0] == 'file'}
     areas = review_check.marked(hosted, marks) if hosted is not None else {}
     criteria = [review_check.norm(t).casefold() for t in sections]
     keep, gone, refused, unnamed = [], Counter(), 0, 0
@@ -868,12 +905,13 @@ def verified(findings, hosted, sections, marks):
             nearest = min(spans.get(path, {}), key=lambda h: (gap(h), h), default=None) if plain else None
             hunks = {nearest: [t for n, t, h in added.get(path, []) if h == nearest and first - NEAR_QUOTE <= n <= last + NEAR_QUOTE]}
             places = [review_check.norm(' '.join(ts)).casefold() for ts in hunks.values()] + criteria
-            ok = (len(quote) >= QUOTE_MIN and plain and last - first <= MAX_CITED and intended_allowed(f, areas)
-                  and any(quote in t for t in places))
+            ok = (len(quote) >= QUOTE_MIN and plain and last - first <= MAX_CITED and canonical(f.get('path')) and path in touched_files
+                  and intended_allowed(f, areas, marks) and any(quote in t for t in places))
         elif kind == 'pre-existing':
             path = pnorm(f.get('path'))
             moved = [n for n, _, _ in added.get(path, [])] + sorted(touched.get(path, ()))
-            ok = hosted is not None and plain and not any(first <= n <= last for n in moved)
+            ok = (hosted is not None and plain and canonical(f.get('path')) and not protected(f, areas, marks)
+                  and not any(first <= n <= last for n in moved))
         else:
             keep.append(f)
             continue
