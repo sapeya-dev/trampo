@@ -5091,6 +5091,10 @@ class VerifierRules(unittest.TestCase):
         self.assertTrue(self.dropped('intended', quote='kept on purpose for the cases')[0])
         self.assertTrue(self.dropped('intended', quote='a refund shows the total twice')[0])
 
+    def test_only_a_heading_that_starts_with_acceptance_criteria_opens_the_section_a_quote_may_come_from(self):
+        doc = '## Why no acceptance criteria\n\nthe total is doubled on purpose here\n\n## Acceptance criteria\n\nthe real criteria text\n'
+        self.assertEqual(review_agent.criteria_sections(doc), ['\nthe real criteria text'])
+
     def test_a_quote_from_another_file_another_hunk_or_an_unrelated_section_is_refused(self):
         for quote in ('other file words here', 'nearby hunk words are these', 'unrelated notes words here', 'later section words'):
             with self.subTest(quote):
@@ -5155,6 +5159,44 @@ class VerifierRules(unittest.TestCase):
         self.assertTrue(self.dropped('pre-existing', path='m.py', line=9)[0])
         self.assertTrue(self.dropped('pre-existing', line=40)[0])
 
+    def test_a_character_that_python_splits_lines_on_does_not_hide_a_changed_line_from_the_pre_existing_check(self):
+        for sep in ('\u2028', '\x0c', '\x85', '\r', '\x1c'):
+            with self.subTest(sep=repr(sep)):
+                diff = '--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,4 @@\n ctx\n+x = "a%sb"\n+later = 1\n+more = 2\n ctx2\n' % sep
+                f = self.found(path='app.py', line=3, end_line=4, verifier={'drop': 'pre-existing'})
+                self.assertEqual(len(review_agent.verified([f], diff, [], self.MARKS)[0]), 1)
+
+    def test_a_drop_stands_only_for_a_path_already_written_in_its_canonical_form(self):
+        quote = 'kept on purpose for the cases'
+        for path in ('src/../src/app.py', './src/app.py', '/src/app.py', 'src/app.py ', ' src/app.py', 'b/src/app.py', 'a/src/app.py',
+                     'src\\app.py', 'src//app.py', 'src/./app.py', 'src/app.py/', '', None, 7):
+            with self.subTest(path=path):
+                self.assertFalse(self.dropped('intended', quote=quote, path=path)[0])
+                self.assertFalse(self.dropped('pre-existing', path=path, line=40)[0])
+        self.assertTrue(self.dropped('intended', quote=quote)[0])
+        self.assertTrue(self.dropped('pre-existing', line=40)[0])
+
+    def test_an_intended_drop_needs_a_path_the_diff_touches_whatever_the_quote_comes_from(self):
+        self.assertFalse(self.dropped('intended', quote='a refund shows the total twice', path='src/elsewhere.py')[0])
+        self.assertFalse(self.dropped('intended', quote='kept on purpose for the cases', path='src/elsewhere.py')[0])
+        self.assertTrue(self.dropped('intended', quote='a refund shows the total twice')[0])
+
+    def test_a_pre_existing_drop_on_a_canonical_path_the_diff_does_not_touch_may_stand(self):
+        self.assertTrue(self.dropped('pre-existing', path='src/elsewhere.py', line=3)[0])
+
+    def test_a_name_git_quotes_is_the_same_file_as_its_plain_path(self):
+        diff = '--- "a/caf\\303\\251.py"\n+++ "b/caf\\303\\251.py"\n@@ -1 +1 @@\n-a\n+b\n'
+        f = self.found(path='caf\u00e9.py', line=1, verifier={'drop': 'pre-existing'})
+        self.assertEqual(len(review_agent.verified([f], diff, [], self.MARKS)[0]), 1)
+
+    def test_a_pre_existing_drop_is_never_allowed_for_a_security_finding_or_a_file_in_a_marked_area(self):
+        for kw in ({'lens': 'security'}, {'category': 'security'}, {'category': 'Security'}, {'lens': 'security', 'category': 'style'},
+                   {'path': 'pay/charge.py', 'line': 1}, {'path': 'package.json', 'line': 1},
+                   {'path': 'auth/login.py', 'line': 3}, {'path': 'src/token_store.py', 'line': 3}):
+            with self.subTest(kw):
+                self.assertFalse(self.dropped('pre-existing', **{'line': 40, **kw})[0])
+        self.assertTrue(self.dropped('pre-existing', line=40, category='style')[0])
+
     def test_a_finding_in_no_known_lens_is_kept_as_general_and_counted_and_only_a_non_dict_is_set_aside(self):
         kept, said = self.verify(self.found(lens='failure-path'), self.found(lens=None), self.found(category='security', lens=None))
         self.assertEqual([f['lens'] for f in kept], ['general', 'general', 'security'])
@@ -5218,6 +5260,92 @@ class LensSettings(ReviewAgentWorld):
         self.go(self.now)
         held = agent.load(self.bot, 'review-agent', 'reviews')
         self.assertEqual(sorted(held[r]['reviewer'] for r in self.changes), ['lens', 'single'])
+
+    def ledger(self):
+        return self.bot / 'telemetry' / 'events' / f"review-agent-{datetime.fromtimestamp(self.now, timezone.utc):%Y%m%d}.jsonl"
+
+    def priced_day(self):
+        self.extra['review_daily_cost_cap'] = 5
+        self.spawn('a', 1.0)
+        self.assertEqual(self.reviewer(), ('lens', None))
+
+    def test_a_ledger_the_cap_cannot_read_counts_as_the_cap_spent_and_never_reaches_the_tick(self):
+        cases = {'a truncated spawn line': lambda f: f.write_text(f.read_text() + '{"ev": "spawn", "wor\n'),
+                 'a line that is not json': lambda f: f.write_text(f.read_text() + 'not json at all\n'),
+                 'undecodable bytes': lambda f: f.write_bytes(b'\xff\xfe' + f.read_bytes())}
+        for name, damage in cases.items():
+            with self.subTest(name):
+                self.priced_day()
+                damage(self.ledger())
+                kind, notice = self.reviewer()
+                self.assertEqual(kind, 'single')
+                self.assertTrue(notice)
+                self.ledger().unlink()
+                self.cost.clear()
+
+    def test_a_ledger_that_is_a_folder_a_link_or_unreadable_counts_as_the_cap_spent(self):
+        import shutil
+        for name in ('folder', 'link', 'unreadable'):
+            with self.subTest(name):
+                self.priced_day()
+                f = self.ledger()
+                kept = f.read_text()
+                f.unlink()
+                if name == 'folder':
+                    f.mkdir()
+                elif name == 'link':
+                    real = f.parent / 'real.txt'
+                    real.write_text(kept)
+                    os.symlink(real, f)
+                else:
+                    if os.geteuid() == 0:
+                        self.skipTest('root reads any file')
+                    f.write_text(kept)
+                    os.chmod(f, 0)
+                try:
+                    self.assertEqual(self.reviewer()[0], 'single')
+                finally:
+                    if name == 'unreadable':
+                        os.chmod(f, 0o600)
+                    if f.is_dir():
+                        shutil.rmtree(f)
+                    else:
+                        f.unlink()
+                    self.cost.clear()
+
+    def test_a_session_cost_that_raises_or_is_negative_or_not_finite_counts_as_infinite_spend(self):
+        self.extra['review_daily_cost_cap'] = 5
+        self.spawn('a', 1.0)
+        self.spawn('b', -20.0)
+        self.assertEqual(self.reviewer()[0], 'single')
+        for bad in (float('nan'), float('inf'), -0.5):
+            self.cost['b'] = bad
+            self.assertEqual(self.reviewer()[0], 'single', bad)
+        self.cost['b'] = 1.0
+        self.assertEqual(self.reviewer(), ('lens', None))
+        with mock.patch.object(review_judge, 'session_cost', mock.Mock(side_effect=ZeroDivisionError)):
+            self.assertEqual(self.reviewer()[0], 'single')
+
+    def test_the_brief_is_removed_through_the_workspace_never_through_a_linked_folder(self):
+        top = Path(self.tmp.name)
+        outside = top / 'outside'
+        outside.mkdir()
+        (outside / 'review-lens.md').write_text('keep')
+        (self.bot / 'sessions').mkdir(exist_ok=True)
+        os.symlink(outside, self.bot / 'sessions' / 'item9')
+        review_agent.give_lens(self.bot, {'ref': 'item9', 'reviewer': 'single'})
+        self.assertTrue((outside / 'review-lens.md').exists())
+        rec = {'ref': 'item9', 'reviewer': 'lens'}
+        review_agent.give_lens(self.bot, rec)
+        self.assertEqual(rec['reviewer'], 'single')
+        self.assertEqual([p.name for p in outside.iterdir()], ['review-lens.md'])
+
+    def test_the_brief_of_a_single_review_is_removed_from_the_review_folder(self):
+        (self.bot / 'sessions' / 'item9').mkdir(parents=True, exist_ok=True)
+        review_agent.give_lens(self.bot, {'ref': 'item9', 'reviewer': 'lens'})
+        self.assertTrue((self.bot / 'sessions' / 'item9' / 'review-lens.md').exists())
+        review_agent.give_lens(self.bot, {'ref': 'item9', 'reviewer': 'single'})
+        self.assertFalse((self.bot / 'sessions' / 'item9' / 'review-lens.md').exists())
 
     def test_a_single_review_never_deletes_a_file_outside_the_workspace_whatever_the_reference(self):
         top = Path(self.tmp.name)

@@ -165,6 +165,44 @@ def touching(path, line='x = 1'):
     return f'--- a/{path}\n+++ b/{path}\n@@ -1,1 +1,2 @@\n context\n+{line}\n'
 
 
+class DiffReading(unittest.TestCase):
+    """One reader of a diff: it splits on a newline only and reads git's quoted names."""
+    SEPARATORS = ('\u2028', '\x85', '\x0c', '\x1c', '\r', '\x0b', '\x1d', '\x1e', '\u2029')
+
+    def diff(self, sep):
+        return ('--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,5 @@\n ctx\n+x = "a%sb"\n+API_KEY = "abc123def456"\n'
+                '+def login(password): pass\n+import subprocess\n ctx2\n' % sep)
+
+    def test_a_character_that_python_splits_lines_on_does_not_end_a_hunk_early(self):
+        for sep in self.SEPARATORS:
+            with self.subTest(sep=repr(sep)):
+                diff = self.diff(sep)
+                added = [(n, t) for _, n, t, _ in review_check.walked_diff(diff)[1]]
+                self.assertEqual([n for n, _ in added], [2, 3, 4, 5])
+                self.assertTrue(review_check.secrets(diff))
+                self.assertIn('sign-in and sessions', review_check.marked(diff, review_check.marks(None)))
+
+    def test_a_character_in_an_added_line_never_makes_a_file_header(self):
+        for sep in self.SEPARATORS:
+            with self.subTest(sep=repr(sep)):
+                diff = '--- a/app.py\n+++ b/app.py\n@@ -1,1 +1,2 @@\n ctx\n+x%s+++ b/evil.py%s@@ -1 +1 @@\n' % (sep, sep)
+                self.assertEqual(sorted(review_check.changed(diff)), ['app.py'])
+                self.assertEqual(sorted(review_check.walked_diff(diff)[0]), ['app.py'])
+
+    def test_one_trailing_carriage_return_is_not_part_of_a_line(self):
+        diff = self.diff('x').replace('\n', '\r\n')
+        self.assertEqual([t for _, _, t, _ in review_check.walked_diff(diff)[1]][0], 'x = "axb"')
+        self.assertTrue(review_check.secrets(diff))
+        self.assertEqual(sorted(review_check.changed(diff)), ['app.py'])
+
+    def test_a_name_git_quotes_is_read_unquoted_with_its_prefix_removed(self):
+        diff = '--- "a/caf\\303\\251.py"\n+++ "b/caf\\303\\251.py"\n@@ -1 +1 @@\n-a\n+b\n'
+        self.assertEqual(sorted(review_check.walked_diff(diff)[0]), ['caf\u00e9.py'])
+        self.assertEqual(sorted(review_check.changed(diff)), ['caf\u00e9.py'])
+        tabbed = '--- "a/a\\tb.py"\n+++ "b/a\\"q\\".py"\n@@ -1 +1 @@\n-a\n+b\n'
+        self.assertEqual(sorted(review_check.walked_diff(tabbed)[0]), ['a"q".py'])
+
+
 class SecurityPass(unittest.TestCase):
     """A change that touches a risky area gets the security section of the brief; a secret in it is named, never shown."""
 

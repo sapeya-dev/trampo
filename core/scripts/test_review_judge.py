@@ -459,11 +459,11 @@ class Benchmark(ReplayWorld):
         self.assertEqual(self.logged(), [])
 
     def test_a_benchmark_stops_at_the_replay_cost_cap_and_counts_only_changes_both_types_ran(self):
-        self.cap = 3.0
+        self.cap = 6.0
         said = self.bench()
         self.assertEqual(len(self.logged()), 3)
         self.assertIn('n=1', said)
-        self.assertIn('cost cap of 3 was reached', said)
+        self.assertIn('cost cap of 6 was reached', said)
 
     def test_a_benchmark_with_no_reviewed_change_to_replay_says_so(self):
         for f in (self.bot / 'telemetry/events').glob('*-run.jsonl'):
@@ -483,7 +483,8 @@ class Benchmark(ReplayWorld):
 
 
 class Benchmark2(ReplayWorld):
-    HOSTED = ('--- a/src/app.py\n+++ b/src/app.py\n@@ -10,2 +10,3 @@\n context\n+# kept on purpose for refunds\n context\n')
+    HOSTED = ('--- a/src/app.py\n+++ b/src/app.py\n@@ -10,2 +10,3 @@\n context\n+# kept on purpose for refunds\n context\n'
+              '--- a/src/other.py\n+++ b/src/other.py\n@@ -1,1 +1,2 @@\n context\n+words here\n')
 
     def setUp(self):
         super().setUp()
@@ -506,10 +507,16 @@ class Benchmark2(ReplayWorld):
     def test_a_money_finding_the_verifier_marked_dropped_still_counts_and_a_confirmed_pre_existing_drop_does_not(self):
         self.program('[{"category": "correctness"}, {"category": "money", "path": "src/app.py", "line": 12, "lens": "general", '
                      '"verifier": {"drop": "intended", "quote": "kept on purpose for refunds"}}, '
-                     '{"category": "style", "path": "src/app.py", "line": 40, "lens": "general", "verifier": {"drop": "pre-existing"}}]')
+                     '{"category": "style", "path": "src/other.py", "line": 40, "lens": "general", "verifier": {"drop": "pre-existing"}}]')
         with mock.patch.object(review_judge, 'host_diff', lambda ws, ref: self.HOSTED):
             said = self.bench()
         self.assertIn('lens: confirmed 3, noise 3, 1.00 USD per change', said)
+
+    def test_a_pre_existing_drop_in_a_file_of_a_marked_area_still_counts_as_raised(self):
+        self.program('[{"category": "style", "path": "src/app.py", "line": 40, "lens": "general", "verifier": {"drop": "pre-existing"}}]')
+        with mock.patch.object(review_judge, 'host_diff', lambda ws, ref: self.HOSTED):
+            said = self.bench()
+        self.assertIn('lens: confirmed 0, noise 3', said)
 
     def test_with_no_diff_from_the_code_host_every_finding_counts_as_raised(self):
         self.program('[{"category": "style", "path": "src/app.py", "line": 40, "lens": "general", "verifier": {"drop": "pre-existing"}}]')
@@ -522,6 +529,15 @@ class Benchmark2(ReplayWorld):
         said = self.bench()
         self.assertEqual(len(self.logged()), 1)
         self.assertIn('spent 10 of the cap 11', said)
+
+    def test_a_lens_run_is_predicted_as_its_passes_times_the_largest_single_run_and_not_started_past_the_cap(self):
+        self.cap = 3.0
+        self.price = 1.0
+        costs = {'single': 1.0, 'lens': 5.0}
+        self.patch(mock.patch.object(review_judge, 'session_cost', lambda ws, session: costs[self.logged()[-1].split()[-1]]))
+        said = self.bench()
+        self.assertEqual([l.split()[-1] for l in self.logged()], ['single'])
+        self.assertIn('stopped', said)
 
     def test_the_first_run_can_pass_the_cap_and_the_output_says_so(self):
         self.price, self.cap = 10.0, 5.0
