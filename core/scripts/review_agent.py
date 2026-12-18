@@ -773,7 +773,8 @@ def give_lens(ws, rec):
 
 
 CRITERIA = re.compile(r'^(#{1,6})\s.*acceptance criteri', re.I)
-NEVER_WORDS = ('loss', 'money', 'pay', 'billing', 'crash', 'secur', 'auth', 'inject', 'privacy', 'personal')
+LOW_RISK = ('naming', 'formatting', 'style', 'preference', 'docs', 'documentation', 'comments', 'tests', 'performance')
+MAX_CITED = 50
 NEAR_QUOTE = 20
 
 
@@ -798,48 +799,39 @@ def pnorm(path):
 
 
 def scanned(diff):
-    """({path: [(new line, text, hunk number)] of added lines}, {path: {new lines that are or touch a removal}}, ...) of a diff, the
-    path as pnorm reads it, and {path: {hunk number: (first new line, last)}}. A removal marks the line before it and the one
-    after."""
-    added, touched, spans, path, at, hunk = {}, {}, {}, None, 0, 0
-    for line in str(diff or '').splitlines():
-        if line.startswith('+++ '):
-            name = line[4:].split('\t')[0]
-            path = pnorm(name[2:] if name[:2] == 'b/' else name) if name != '/dev/null' else None
-        elif m := review_check.HUNK.match(line):
-            at, hunk = int(m[1]), hunk + 1
-            if path:
-                spans.setdefault(path, {})[hunk] = (at, at + max(int(m[2] or 1), 1) - 1)
-        elif path and line[:1] == '+' and not line.startswith('+++'):
-            added.setdefault(path, []).append((at, line[1:], hunk))
-            at += 1
-        elif path and line[:1] == '-' and not line.startswith('---'):
-            touched.setdefault(path, set()).update((at - 1, at))
-        elif path and line[:1] == ' ':
-            at += 1
+    """({path: [(new line, text, hunk number)] of added lines}, {path: {new lines that are or touch a removal}}, {path: {hunk
+    number: (first new line, last)}}) of a diff as `review_check.walk` reads it, the path as pnorm reads it. A removal marks
+    the line before it and the one after."""
+    added, touched, spans = {}, {}, {}
+    for kind, path, at, text, hunk in review_check.walk(diff or ''):
+        key = pnorm(path)
+        if kind == 'hunk':
+            spans.setdefault(key, {})[hunk] = (at, at + max(text, 1) - 1)
+        elif kind == 'add':
+            added.setdefault(key, []).append((at, text, hunk))
+        elif kind == 'del':
+            touched.setdefault(key, set()).update((at - 1, at))
     return added, touched, spans
 
 
-def never_intended(f, marks, areas):
-    """Whether a finding may never be dropped as intended: it is in the security lens, its category is missing, not text, or
-    reads as loss, money, payment, billing, crash, security, sign-in, injection, privacy or personal data, or its file is in
-    an area the security pass treats as money or sign-in."""
+def intended_allowed(f, areas):
+    """Whether a finding may be dropped as intended: its category is one of LOW_RISK, it is not in the security lens, and its
+    file is in no area the security pass marks (any of review_check.MARKS or a dependency manifest). Any other category, a
+    missing one or one that is not text keeps the finding."""
     category = f.get('category')
-    if f.get('lens') == 'security' or not isinstance(category, str) or not category.strip():
-        return True
-    words = ' '.join(re.findall(r'[a-z]+', category.lower()))
-    if any(w in words for w in NEVER_WORDS):
-        return True
-    return any(pnorm(f.get('path')) in {pnorm(p) for p in areas.get(area, ())} for area in ('money', 'sign-in and sessions'))
+    if f.get('lens') == 'security' or not isinstance(category, str) or re.sub(r'[\s_]+', '-', category.strip().lower()) not in LOW_RISK:
+        return False
+    return not any(pnorm(f.get('path')) in {pnorm(p) for p in paths} for paths in areas.values())
 
 
 def verified(findings, hosted, sections, marks):
     """(the findings that stay, the summary's sentences) of a lens review once the verifier's drops are checked. A drop stands
-    only when it holds: as intended, its quote (12 characters or more) is in the finding's own file among the added lines of its
-    hunk nearest the cited ones, within 20 lines of them, or in one acceptance criteria section, and the finding is not of a class that is
-    never dropped as intended (never_intended); as pre-existing, no line from the first cited to the last is added or beside
-    a removal in the code host's diff, which must be there. Any other drop leaves the finding in. A finding in no known lens is
-    kept as general and counted, a security one in the security lens. Only an entry that is not a dict is set aside."""
+    only when it holds. As intended: the category is a low-risk one (intended_allowed), the cited range is at most MAX_CITED
+    lines, and the quote (12 characters or more) is in the added lines of the finding's own file, in the hunk nearest the cited
+    lines and within 20 lines of them, or in one acceptance criteria section. As pre-existing: no line from the first cited to
+    the last is added or beside a removal in the code host's diff, which must be there. Any other drop leaves the finding in. A
+    finding in no known lens is kept as general and counted, a security one in the security lens. Only an entry that is not a
+    dict is set aside."""
     slug = lambda w: re.sub(r'[\s_]+', '-', str(w or '').strip().lower())
     added, touched, spans = scanned(hosted) if hosted is not None else ({}, {}, {})
     areas = review_check.marked(hosted, marks) if hosted is not None else {}
@@ -866,7 +858,8 @@ def verified(findings, hosted, sections, marks):
             nearest = min(spans.get(path, {}), key=lambda h: (gap(h), h), default=None) if plain else None
             hunks = {nearest: [t for n, t, h in added.get(path, []) if h == nearest and first - NEAR_QUOTE <= n <= last + NEAR_QUOTE]}
             places = [review_check.norm(' '.join(ts)).casefold() for ts in hunks.values()] + criteria
-            ok = len(quote) >= QUOTE_MIN and not never_intended(f, marks, areas) and any(quote in t for t in places)
+            ok = (len(quote) >= QUOTE_MIN and plain and last - first <= MAX_CITED and intended_allowed(f, areas)
+                  and any(quote in t for t in places))
         elif kind == 'pre-existing':
             path = pnorm(f.get('path'))
             moved = [n for n, _, _ in added.get(path, [])] + sorted(touched.get(path, ()))

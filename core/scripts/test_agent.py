@@ -4896,7 +4896,7 @@ class ReviewLens(ReviewAgentWorld):
         return [c['text'] for c in self.comments(self.ref)]
 
     def lens(self, lens='general', **kw):
-        return self.finding(15, lens=lens, **kw)
+        return self.finding(15, lens=lens, **{'category': 'performance', **kw})
 
     def link(self, criteria):
         f = agent.kept(self.bot) / 'outward.json'
@@ -5068,12 +5068,14 @@ class VerifierRules(unittest.TestCase):
             '@@ -20,2 +25,3 @@\n context\n+nearby hunk words are these\n context\n'
             '--- a/src/other.py\n+++ b/src/other.py\n@@ -1,1 +1,2 @@\n context\n+other file words here\n'
             '--- a/pay/charge.py\n+++ b/pay/charge.py\n@@ -1,1 +1,2 @@\n context\n+rounded on purpose here\n'
-            '--- a/m.py\n+++ b/m.py\n@@ -5,3 +5,2 @@\n ctx a\n-removed check\n ctx b\n')
+            '--- a/m.py\n+++ b/m.py\n@@ -5,3 +5,2 @@\n ctx a\n-removed check\n ctx b\n'
+            '--- a/package.json\n+++ b/package.json\n@@ -1,1 +1,2 @@\n context\n+a quiet tweak words\n'
+            '--- a/dash.py\n+++ b/dash.py\n@@ -1,1 +1,3 @@\n context\n+++ x\n+--- y\n')
     DOC = '## Notes\n\nunrelated notes words here\n\n## Acceptance criteria\n\n- a refund shows the total twice\n\n## Later\n\nlater section words\n'
     MARKS = review_check.marks(None)
 
     def found(self, **kw):
-        return {'path': 'src/app.py', 'line': 12, 'category': 'correctness', 'lens': 'general', **kw}
+        return {'path': 'src/app.py', 'line': 12, 'category': 'performance', 'lens': 'general', **kw}
 
     def verify(self, *findings, doc=None):
         sections = review_agent.criteria_sections(self.DOC if doc is None else doc)
@@ -5102,7 +5104,8 @@ class VerifierRules(unittest.TestCase):
     def test_an_intended_drop_is_refused_for_every_spelling_of_a_never_dropped_class(self):
         quote = 'kept on purpose for the cases'
         for category in ('payments', 'crashes', ['money'], None, 'data loss', 'Data-Loss', 'billing', 'authentication', 'privacy',
-                         'personal data', 'SQL injection', 'security', 7, ''):
+                         'personal data', 'SQL injection', 'security', 7, '', 'ssrf', 'token-leak', 'privilege', 'access', 'xss',
+                         'correctness'):
             with self.subTest(category=category):
                 self.assertFalse(self.dropped('intended', quote=quote, category=category)[0])
 
@@ -5110,6 +5113,24 @@ class VerifierRules(unittest.TestCase):
         for category in ('injection', 'auth', 'correctness'):
             self.assertFalse(self.dropped('intended', quote='kept on purpose for the cases', category=category, lens='security')[0])
         self.assertFalse(self.dropped('intended', quote='rounded on purpose here', path='pay/charge.py', line=2)[0])
+        self.assertFalse(self.dropped('intended', quote='a quiet tweak words', path='package.json', line=2)[0])
+
+    def test_only_a_short_list_of_low_risk_classes_may_be_dropped_as_intended(self):
+        for category in ('naming', 'style', 'Docs', 'performance', 'comments', 'tests', 'formatting'):
+            with self.subTest(category):
+                self.assertTrue(self.dropped('intended', quote='kept on purpose for the cases', category=category)[0])
+
+    def test_an_intended_drop_citing_a_long_range_is_refused_whatever_the_quote(self):
+        quote = 'kept on purpose for the cases'
+        self.assertFalse(self.dropped('intended', quote=quote, line=1, end_line=100000)[0])
+        self.assertFalse(self.dropped('intended', quote=quote, line=12, end_line=63)[0])
+        self.assertTrue(self.dropped('intended', quote=quote, line=12, end_line=62)[0])
+
+    def test_an_added_line_that_reads_like_a_file_header_stays_an_added_line_of_its_own_file(self):
+        added = [(p, n, t) for p, n, t, _ in review_check.walked_diff(self.DIFF)[1] if p == 'dash.py']
+        self.assertEqual(added, [('dash.py', 2, '++ x'), ('dash.py', 3, '--- y')])
+        self.assertFalse(self.dropped('pre-existing', path='dash.py', line=2)[0])
+        self.assertFalse(self.dropped('pre-existing', path='dash.py', line=3)[0])
 
     def test_a_pre_existing_drop_with_a_huge_range_returns_at_once_and_is_refused(self):
         import time

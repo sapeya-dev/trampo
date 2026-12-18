@@ -126,27 +126,59 @@ def changed(diff):
     return out
 
 
-def walked_diff(diff):
-    """({path: [changed line]}, [(path, line at head, text)] of the added lines): a deleted file keeps its old path."""
-    files, added, path, at = {}, [], None, 0
-    lines = diff.splitlines()
-    for n, line in enumerate(lines):
-        if line.startswith('--- ') and n + 1 < len(lines) and lines[n + 1].startswith('+++ '):
-            old, new = (s[4:].split('\t')[0] for s in (line, lines[n + 1]))
+FULL_HUNK = re.compile(r'^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
+
+
+def walk(diff):
+    """Every event of a unified diff, read once, by the counts each hunk header gives, so that a line inside a hunk is never
+    taken for a file header whatever its text: ('file', path, 0, '', hunk) at each file's header, a deleted file under its old
+    path; ('hunk', path, first new line, new line count, hunk number); then, per line, ('add' | 'del' | 'ctx', path, the new
+    side's line number (for a deletion, the line that follows it), the text, hunk number)."""
+    lines, out, path, hunk, i = diff.splitlines(), [], None, 0, 0
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith('--- ') and i + 1 < len(lines) and lines[i + 1].startswith('+++ '):
+            old, new = (s[4:].split('\t')[0] for s in (line, lines[i + 1]))
             name = new if new != '/dev/null' else old
             path = name[2:] if name[:2] in ('a/', 'b/') else name
-            files.setdefault(path, [])
-        elif line.startswith('+++ ') and n and lines[n - 1].startswith('--- '):
+            out.append(('file', path, 0, '', hunk))
+            i += 2
             continue
-        elif m := HUNK.match(line):
-            at = int(m[1])
-        elif path and line[:1] in ('+', '-'):
-            files[path].append(line[1:])
-            if line[0] == '+':
-                added.append((path, at, line[1:]))
-                at += 1
-        elif path and line[:1] == ' ':
-            at += 1
+        m = FULL_HUNK.match(line)
+        i += 1
+        if not (m and path):
+            continue
+        old_n = int(m[1]) if m[1] is not None else 1
+        new_n = int(m[3]) if m[3] is not None else 1
+        at, hunk = int(m[2]), hunk + 1
+        out.append(('hunk', path, at, new_n, hunk))
+        while i < len(lines) and (old_n > 0 or new_n > 0):
+            text, c = lines[i], lines[i][:1]
+            if c == '+':
+                out.append(('add', path, at, text[1:], hunk))
+                at, new_n = at + 1, new_n - 1
+            elif c == '-':
+                out.append(('del', path, at, text[1:], hunk))
+                old_n -= 1
+            elif c in (' ', ''):
+                out.append(('ctx', path, at, text[1:], hunk))
+                at, old_n, new_n = at + 1, old_n - 1, new_n - 1
+            elif c != '\\':
+                break
+            i += 1
+    return out
+
+
+def walked_diff(diff):
+    """({path: [changed line]}, [(path, line at head, text, hunk number) of the added lines]): a deleted file keeps its old path."""
+    files, added = {}, []
+    for kind, path, at, text, hunk in walk(diff):
+        if kind == 'file':
+            files.setdefault(path, [])
+        elif kind in ('add', 'del'):
+            files[path].append(text)
+            if kind == 'add':
+                added.append((path, at, text, hunk))
     return files, added
 
 
@@ -218,7 +250,7 @@ def untraced(record, areas):
 def secrets(diff):
     """(path, line at head, variable, value) of each secret an added line writes."""
     found = []
-    for path, line, text in walked_diff(diff)[1]:
+    for path, line, text, _ in walked_diff(diff)[1]:
         for m in ASSIGNED.finditer(text):
             value = m[2] or m[3]
             if (SECRET_NAME.search(m[1]) and value[0] not in '$%{<' and re.search(r'\d', value)
