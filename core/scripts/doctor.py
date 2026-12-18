@@ -379,9 +379,22 @@ def check(ws, rebuild=False):
                      '`approvers:` with one name per line')
 
     for f in sorted((ws / 'agents').glob('*.yaml')):
-        who = {f.stem, str(common.parse_yaml(f.read_text(encoding='utf-8')).get('assignee', ''))}
+        spec = common.parse_yaml(f.read_text(encoding='utf-8'))
+        who = {f.stem, str(spec.get('assignee', ''))}
         fails += [f'{a} is an approver and also an agent (agents/{f.name}): an agent never gives the yes that gates its own actions'
                   for a in listed(cfg, 'approvers') if any(common.same(a, w) for w in who if w)]
+        if str(spec.get('kind')) == 'review' and spec.get('reviewer') is not None and str(spec['reviewer']) not in ('single', 'lens'):
+            fails.append(f"agents/{f.name}: reviewer: is {shown(spec['reviewer'], 40)}, and must be single or lens")
+    if 'review_daily_cost_cap' in cfg:
+        try:
+            positive = float(str(cfg['review_daily_cost_cap'])) > 0
+        except ValueError:
+            positive = False
+        if not positive:
+            fails.append('review_daily_cost_cap: in workspace.yaml must be a positive number of dollars; a person fixes it')
+        elif not isinstance(cfg.get('prices'), dict) or not cfg['prices']:
+            warns.append('review_daily_cost_cap: is set in workspace.yaml and no prices: are, so the day\'s review spend cannot be '
+                         'read and the cap holds nothing; a person adds the prices')
 
     files, links = walk(ws)
     fails += [f'{l.relative_to(ws).as_posix()} is a symbolic link. A link can point anywhere on the machine that opens it, so nothing '

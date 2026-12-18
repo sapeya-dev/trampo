@@ -5,7 +5,9 @@ import json
 import os
 import re
 import secrets
+import statistics
 import subprocess
+from collections import Counter
 from pathlib import Path
 
 import agent
@@ -13,7 +15,7 @@ import approval
 import common
 import event
 from common import load_events
-from run import collides, credential_env, worker_config
+from run import collides, credential_env, slot_rows, worker_config
 from untrusted import shown
 
 HELDOUT = 'memory/review/heldout.md'
@@ -79,6 +81,20 @@ CAP_KEY = 'replay_cost_cap'
 ROLES = ('current', 'changed')
 
 
+def capped(ws):
+    """The replay cost cap in dollars; SystemExit when none is set or no prices are, since a replay never runs uncapped."""
+    conf = approval.approved_config(ws)
+    try:
+        cap = float(str(conf.get(CAP_KEY)))
+    except ValueError:
+        cap = 0
+    if not cap > 0:
+        raise SystemExit(f'agent.py: {CAP_KEY} is not set in workspace.yaml: a replay never runs without a cost cap')
+    if not isinstance(conf.get('prices'), dict) or not conf['prices']:
+        raise SystemExit('agent.py: no prices are set in workspace.yaml, so a replay\'s cost cannot be read: a replay never runs uncapped')
+    return cap
+
+
 def fingerprint(ws):
     """A hash of what the reviewer reads: the review mode's instructions, the accepted standards, the team's suppressions and the
     review skill the installed core carries. A file that is not there counts as empty."""
@@ -125,12 +141,14 @@ def call(ws, cfg, prog, arg, minutes, **env):
     return lines, None
 
 
-def run_one(ws, cfg, run, review, head):
+def run_one(ws, cfg, run, review, head, reviewer=None):
     """(findings file, worker session, None) of the replay program run for one change at its recorded head, or (None, None, why).
-    It prints the findings file's path, then the worker session's id, as its last two lines."""
+    It prints the findings file's path, then the worker session's id, as its last two lines. A benchmark names the reviewer
+    type to run in TRAMPO_REPLAY_REVIEWER."""
     why = collides(ws, review, agent=cfg['name'])
     lines, why = (None, why) if why else call(ws, cfg, cfg['replay'], review, cfg.get('replay_minutes', 30),
-                                               TRAMPO_REPLAY_HEAD=head, TRAMPO_REPLAY_RUN=run)
+                                               TRAMPO_REPLAY_HEAD=head, TRAMPO_REPLAY_RUN=run,
+                                               **({'TRAMPO_REPLAY_REVIEWER': reviewer} if reviewer else {}))
     if why:
         return None, None, why
     return lines[-2] if len(lines) > 1 else lines[-1], lines[-1] if len(lines) > 1 else None, None
@@ -148,15 +166,7 @@ def replay(ws, name, now, current=False):
         raise SystemExit(f'agent.py: there is no frozen held-out set ({HELDOUT}): freeze it first')
     if not cfg.get('replay') or not (Path(ws) / str(cfg['replay'])).is_file():
         raise SystemExit(f'agent.py: agents/{name}.yaml names no replay program in the workspace')
-    conf = approval.approved_config(ws)
-    try:
-        cap = float(str(conf.get(CAP_KEY)))
-    except ValueError:
-        cap = 0
-    if not cap > 0:
-        raise SystemExit(f'agent.py: {CAP_KEY} is not set in workspace.yaml: a replay never runs without a cost cap')
-    if not isinstance(conf.get('prices'), dict) or not conf['prices']:
-        raise SystemExit('agent.py: no prices are set in workspace.yaml, so a replay\'s cost cannot be read: a replay never runs uncapped')
+    cap = capped(ws)
     fp, done = fingerprint(ws), [e for e in records(ws, 'replay') if e.get('outcome') == 'done']
     if current and sum(e['fp'] == fp and e['subtag'] == 'current' for e in done) >= 2:
         raise SystemExit('agent.py: the reviewer as it stands already has its two current runs')
@@ -248,3 +258,116 @@ def judge(ws, name, now):
     event.write_judged(ws, agent.day_ledger(ws, name, 'review', now), changed['subject'], 'keep' if keep else 'do-not-keep',
                        [e['subject'] for e in before], usage, '; '.join(lines[len(judges) + 1:]) or 'two judges, two families')
     return '\n'.join(lines)
+
+
+# The tokens one review pass reads per changed line, and what it writes as a share of that, are this framework's own
+# assumption, not a measurement: the diff line itself is about 12 tokens, and a pass also reads each changed file and the callers
+# around it, taken as ten times the line. The team's own figure replaces it: finished reviews' `usage` lines give the real cost
+# per changed line, and the estimate is an upper bound because it applies no cache discount.
+TOKENS_PER_LINE = 120
+OUTPUT_SHARE = 0.05
+SINGLE_PASSES = 1
+LENS_PASSES = 5  # three finders, the security pass and the verifier
+SIZED = 20
+
+
+def changed_lines(ws, ref):
+    """The lines a change adds and removes, from the code host's diff, or None when it gives none."""
+    import review_check
+    from slot import diff_text
+    hosted = agent.answered(ws, 'code-host', 'diff', ref)[0]
+    text = diff_text(hosted)[0] if hosted is not None else None
+    return sum(map(len, review_check.walked_diff(text)[0].values())) if text else None
+
+
+def estimate(ws, name, lines=None):
+    """The cost per review of each reviewer type: the median changed lines of the last changes the code host lists (merged ones
+    when it lists any, else the open ones) or the number the person gives, at the dearest priced model's prices."""
+    cfg = agent.spec(ws, name)
+    if cfg.get('kind') != 'review':
+        raise SystemExit(f'agent.py: {name} is not a review agent')
+    prices = approval.approved_config(ws).get('prices')
+    if not isinstance(prices, dict) or not prices:
+        raise SystemExit('agent.py: no prices are set in workspace.yaml, so a review\'s cost cannot be estimated')
+    try:
+        per = {m: [float(x) for x in str(v).split()][:2] for m, v in prices.items()}
+        model = max(per, key=lambda m: sum(per[m]))
+        cost_in, cost_out = per[model]
+    except (ValueError, TypeError):
+        raise SystemExit('agent.py: a line under prices: in workspace.yaml is not numbers, so a review\'s cost cannot be estimated')
+    if lines is None:
+        rows = slot_rows(ws, 'code-host', 'list') or []
+        rows = [r for r in rows if r.get('state') == 'merged'] or rows
+        sizes = [n for n in (changed_lines(ws, str(r.get('review'))) for r in rows[-SIZED:]) if n]
+        if not sizes:
+            raise SystemExit('agent.py: the code host lists no change with a diff to size, so give the typical change size with '
+                             '--lines N')
+        said = f'median {statistics.median(sizes):g} changed lines over n={len(sizes)} changes the code host lists'
+        lines = statistics.median(sizes)
+    else:
+        said = f'{lines:g} changed lines (given)'
+    tokens = lines * TOKENS_PER_LINE
+    one = (tokens * cost_in + tokens * OUTPUT_SHARE * cost_out) / 1e6
+    return '\n'.join([f'estimate for {name}: {said}, priced at {model}, no cache discount',
+                      f'single: {one * SINGLE_PASSES:.2f} USD per review',
+                      f'lens: {one * LENS_PASSES:.2f} USD per review ({LENS_PASSES} passes)'])
+
+
+BENCH_CHANGES = 5
+TYPES = ('single', 'lens')
+
+
+def benchmark(ws, name, now):
+    """Both reviewer types on the last BENCH_CHANGES reviewed changes whose findings all have a known outcome, one replay each,
+    under the replay cost cap shared by both. Confirmed is a finding of a category that people fixed or accepted on that change
+    (each such finding matched once); noise is every other finding the replay raised, and one the verifier marked dropped is not
+    raised. Only changes both types replayed are counted."""
+    cfg = agent.spec(ws, name)
+    if cfg.get('kind') != 'review':
+        raise SystemExit(f'agent.py: {name} is not a review agent')
+    if not cfg.get('replay') or not (Path(ws) / str(cfg['replay'])).is_file():
+        raise SystemExit(f'agent.py: agents/{name}.yaml names no replay program in the workspace')
+    cap = capped(ws)
+    history = [(review, findings) for review, findings in labelled_changes(ws)][-BENCH_CHANGES:]
+    if not history:
+        raise SystemExit('agent.py: no reviewed change has every finding labelled with a head recorded, so there is nothing to benchmark')
+    run = f'b{int(now)}-{secrets.token_hex(3)}'
+    got, spent, why = {}, 0.0, ''
+    for review, findings in history:
+        head = next(iter(findings.values()))[0]
+        confirmed = Counter(c for _, c, label in findings.values() if label in event.PRECISE)
+        for kind in TYPES:
+            if spent >= cap:
+                why = f'the cost cap of {cap:g} was reached'
+                break
+            found, session, bad = run_one(ws, cfg, run, review, head, kind)
+            sha = sha_of(found) if found else None
+            if bad or not sha:
+                why = f'the {kind} replay of {shown(review, 40)} gave no findings file: {bad or "not a plain file"}'
+                break
+            cost = session_cost(ws, session)
+            if cost is None:
+                why = f'the cost of the {kind} replay of {shown(review, 40)} could not be priced, so it stopped'
+                break
+            spent = round(spent + cost, 4)
+            try:
+                raised = [f.get('category') for f in json.loads(Path(found).read_text(encoding='utf-8'))['findings']
+                          if isinstance(f, dict) and not (isinstance(f.get('verifier'), dict) and f['verifier'].get('drop'))]
+            except (OSError, ValueError, KeyError, TypeError):
+                why = f'the findings file of the {kind} replay of {shown(review, 40)} could not be read'
+                break
+            left, hit = Counter(confirmed), 0
+            for category in raised:
+                if left[event.category_of(category)] > 0:
+                    left[event.category_of(category)] -= 1
+                    hit += 1
+            got.setdefault(review, {})[kind] = (hit, len(raised) - hit, cost)
+        else:
+            continue
+        break
+    both = [r for r in got.values() if len(r) == len(TYPES)]
+    lines = [f'benchmark of {name}: n={len(both)} changes, spent {spent:g} of the cap {cap:g}'] + [
+        f"{kind}: confirmed {sum(r[kind][0] for r in both)}, noise {sum(r[kind][1] for r in both)}, "
+        f"{(sum(r[kind][2] for r in both) / len(both)) if both else 0:.2f} USD per change" for kind in TYPES]
+    lines += ['confirmed: a finding of a category people fixed or accepted on that change; noise: every other finding raised']
+    return '\n'.join(lines + ([f'stopped: {why}'] if why else []))

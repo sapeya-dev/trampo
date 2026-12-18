@@ -119,6 +119,12 @@ owner_validation: on
 # starts; no value is shipped.
 # replay_cost_cap: 0
 
+# The most the review agent's sessions may cost in one UTC day, in dollars at the prices above. Under `reviewer: lens` in the
+# agent's definition, a review that starts once the day has reached it runs the single pass instead, with a notice in its summary;
+# the security pass always runs, and a single review is never stopped. With no cap here the lens reviewer is not capped, and with
+# no prices the cap cannot be read (the health check warns). `agent.py estimate <name>` prices a review of each type first.
+# review_daily_cost_cap: 0
+
 # Words that give a change the review agent's security pass, added to the shipped ones per area (sign-in and sessions,
 # access checks, money, personal data, input handling) or under an area of the team's own. A word marks a change where a
 # changed path or line holds it at a word's start; under dependency manifests an entry is a file name, globs allowed.
