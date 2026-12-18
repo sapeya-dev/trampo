@@ -203,6 +203,24 @@ class DiffReading(unittest.TestCase):
         self.assertEqual(sorted(review_check.walked_diff(tabbed)[0]), ['a"q".py'])
 
 
+    def test_a_file_added_or_deleted_never_names_a_file_called_dev_null(self):
+        added = '--- /dev/null\n+++ b/new.py\n@@ -0,0 +1,1 @@\n+hello\n'
+        gone = '--- a/gone.py\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-bye\n'
+        self.assertEqual(sorted(review_check.walked_diff(added)[0]), ['new.py'])
+        self.assertEqual(sorted(review_check.walked_diff(gone)[0]), ['gone.py'])
+        self.assertEqual(sorted(review_check.changed(added)), ['new.py'])
+        self.assertEqual(review_check.changed(gone), {})
+
+    def test_a_no_newline_marker_inside_a_hunk_is_no_line_and_ends_nothing(self):
+        diff = '--- a/a.py\n+++ b/a.py\n@@ -1,2 +1,2 @@\n-x\n\\ No newline at end of file\n+y\n\\ No newline at end of file\n ctx\n'
+        events = [(k, at, t) for k, _, at, t, _ in review_check.walk(diff) if k in ('add', 'del', 'ctx')]
+        self.assertEqual(events, [('del', 1, 'x'), ('add', 1, 'y'), ('ctx', 2, 'ctx')])
+
+    def test_a_hunk_header_with_no_old_count_has_an_old_count_of_one(self):
+        diff = '--- a/a.py\n+++ b/a.py\n@@ -5 +4,0 @@\n-gone\n'
+        self.assertEqual([(k, at, t) for k, _, at, t, _ in review_check.walk(diff) if k != 'file' and k != 'hunk'], [('del', 4, 'gone')])
+
+
 class SecurityPass(unittest.TestCase):
     """A change that touches a risky area gets the security section of the brief; a secret in it is named, never shown."""
 

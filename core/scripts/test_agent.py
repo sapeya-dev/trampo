@@ -5197,6 +5197,22 @@ class VerifierRules(unittest.TestCase):
                 self.assertFalse(self.dropped('pre-existing', **{'line': 40, **kw})[0])
         self.assertTrue(self.dropped('pre-existing', line=40, category='style')[0])
 
+    def test_a_category_that_only_contains_a_low_risk_word_is_not_low_risk(self):
+        for category in ('stylesheet injection', 'tests missing', 'docsify', 'performance-critical path', 'naming collision attack'):
+            with self.subTest(category):
+                self.assertFalse(self.dropped('intended', quote='kept on purpose for the cases', category=category)[0])
+
+    def test_a_quote_attaches_to_the_nearest_hunk_only_within_twenty_lines_of_the_cited_lines(self):
+        quote = 'nearby hunk words are these'
+        self.assertTrue(self.dropped('intended', quote=quote, line=46)[0])
+        self.assertFalse(self.dropped('intended', quote=quote, line=47)[0])
+        self.assertFalse(self.dropped('intended', quote=quote, line=60)[0])
+
+    def test_a_finding_on_the_last_line_of_a_hunk_counts_as_inside_it_when_the_hunks_are_compared(self):
+        quote = 'kept on purpose for the cases'
+        self.assertTrue(self.dropped('intended', quote=quote, line=19)[0])
+        self.assertFalse(self.dropped('intended', quote='nearby hunk words are these', line=19)[0])
+
     def test_a_finding_in_no_known_lens_is_kept_as_general_and_counted_and_only_a_non_dict_is_set_aside(self):
         kept, said = self.verify(self.found(lens='failure-path'), self.found(lens=None), self.found(category='security', lens=None))
         self.assertEqual([f['lens'] for f in kept], ['general', 'general', 'security'])
@@ -5346,6 +5362,20 @@ class LensSettings(ReviewAgentWorld):
         self.assertTrue((self.bot / 'sessions' / 'item9' / 'review-lens.md').exists())
         review_agent.give_lens(self.bot, {'ref': 'item9', 'reviewer': 'single'})
         self.assertFalse((self.bot / 'sessions' / 'item9' / 'review-lens.md').exists())
+
+    def test_the_day_is_the_utc_day_whatever_the_local_zone(self):
+        zone = os.environ.get('TZ')
+        def restore():
+            os.environ.pop('TZ', None) if zone is None else os.environ.__setitem__('TZ', zone)
+            time.tzset()
+        self.addCleanup(restore)
+        os.environ['TZ'] = 'Pacific/Kiritimati'
+        time.tzset()
+        self.now = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc).timestamp()
+        self.extra['review_daily_cost_cap'] = 5
+        self.spawn('a', 9.0)
+        self.assertEqual(self.reviewer()[0], 'single')
+        self.assertEqual(review_agent.day_spend(self.bot, 'review-agent', self.now), 9.0)
 
     def test_a_single_review_never_deletes_a_file_outside_the_workspace_whatever_the_reference(self):
         top = Path(self.tmp.name)
