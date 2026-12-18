@@ -410,6 +410,14 @@ class Estimate(ReviewAgentWorld):
         at = text.index('TOKENS_PER_LINE =')
         self.assertIn('assumption', text[max(0, at - 700):at].lower())
 
+    def test_a_size_that_is_not_finite_or_is_below_one_is_refused(self):
+        for bad in (float('nan'), float('inf'), -5.0, float(1e400), 0.5, 0.0):
+            with self.subTest(bad=bad):
+                with self.assertRaises(SystemExit) as caught:
+                    review_judge.estimate(self.bot, 'review-agent', lines=bad)
+                self.assertIn('--lines', str(caught.exception.code))
+        self.assertIn('1 changed lines (given)', review_judge.estimate(self.bot, 'review-agent', lines=1.0))
+
 
 class Benchmark(ReplayWorld):
     def setUp(self):
@@ -419,7 +427,7 @@ class Benchmark(ReplayWorld):
                           'echo "$1 $TRAMPO_REPLAY_HEAD $TRAMPO_REPLAY_REVIEWER" >> "$TRAMPO_REPLAYS/log"\n'
                           'f="$TRAMPO_REPLAYS/$TRAMPO_REPLAY_RUN-$TRAMPO_REPLAY_REVIEWER-$TRAMPO_REPLAY_HEAD.json"\n'
                           'if [ "$TRAMPO_REPLAY_REVIEWER" = lens ]; then\n'
-                          '  echo \'{"findings": [{"category": "correctness"}, {"category": "style", "verifier": {"drop": "intended"}}]}\' > "$f"\n'
+                          '  echo \'{"findings": [{"category": "correctness"}, {"category": "money", "verifier": {"drop": "intended", "quote": "rounded on purpose here"}}]}\' > "$f"\n'
                           'else\n'
                           '  echo \'{"findings": [{"category": "correctness"}, {"category": "style"}, {"category": "style"}]}\' > "$f"\n'
                           'fi\necho "$f"\necho "session-$1"\n')
@@ -436,7 +444,7 @@ class Benchmark(ReplayWorld):
         said = self.bench()
         self.assertIn('n=3', said)
         self.assertIn('single: confirmed 3, noise 6, 1.00 USD per change', said)
-        self.assertIn('lens: confirmed 3, noise 0, 1.00 USD per change', said)
+        self.assertIn('lens: confirmed 3, noise 3, 1.00 USD per change', said)
         kinds = [l.split()[2] for l in self.logged()]
         self.assertEqual(sorted(kinds), ['lens'] * 3 + ['single'] * 3)
 
@@ -472,6 +480,53 @@ class Benchmark(ReplayWorld):
     def test_a_benchmark_asks_the_replay_program_for_the_reviewer_type_in_its_environment(self):
         self.bench()
         self.assertIn('TRAMPO_REPLAY_REVIEWER', (HERE.parent.parent / 'modules/mode-agents/skills/review-agent/SKILL.md').read_text())
+
+
+class Benchmark2(ReplayWorld):
+    HOSTED = ('--- a/src/app.py\n+++ b/src/app.py\n@@ -10,2 +10,3 @@\n context\n+# kept on purpose for refunds\n context\n')
+
+    def setUp(self):
+        super().setUp()
+        for n in (1, 2, 3):
+            self.change(n)
+
+    def program(self, lens_findings, single_findings='[{"category": "correctness"}]'):
+        replay = self.bot / 'agents/replay-review.sh'
+        replay.write_text('#!/bin/sh\n[ "$1" = -- ] && shift\nmkdir -p "$TRAMPO_REPLAYS"\n'
+                          'echo "$1 $TRAMPO_REPLAY_HEAD $TRAMPO_REPLAY_REVIEWER" >> "$TRAMPO_REPLAYS/log"\n'
+                          'f="$TRAMPO_REPLAYS/$TRAMPO_REPLAY_RUN-$TRAMPO_REPLAY_REVIEWER-$TRAMPO_REPLAY_HEAD.json"\n'
+                          f'if [ "$TRAMPO_REPLAY_REVIEWER" = lens ]; then echo \'{{"findings": {lens_findings}}}\' > "$f"\n'
+                          f'else echo \'{{"findings": {single_findings}}}\' > "$f"; fi\n'
+                          'echo "$f"\necho "session-$1"\n')
+
+    def bench(self):
+        return review_judge.benchmark(self.bot, 'review-agent', NOW)
+
+    def test_a_money_finding_the_verifier_marked_dropped_still_counts_and_a_confirmed_pre_existing_drop_does_not(self):
+        self.program('[{"category": "correctness"}, {"category": "money", "path": "src/app.py", "line": 12, "lens": "general", '
+                     '"verifier": {"drop": "intended", "quote": "kept on purpose for refunds"}}, '
+                     '{"category": "style", "path": "src/app.py", "line": 40, "lens": "general", "verifier": {"drop": "pre-existing"}}]')
+        with mock.patch.object(review_judge, 'host_diff', lambda ws, ref: self.HOSTED):
+            said = self.bench()
+        self.assertIn('lens: confirmed 3, noise 3, 1.00 USD per change', said)
+
+    def test_with_no_diff_from_the_code_host_every_finding_counts_as_raised(self):
+        self.program('[{"category": "style", "path": "src/app.py", "line": 40, "lens": "general", "verifier": {"drop": "pre-existing"}}]')
+        with mock.patch.object(review_judge, 'host_diff', lambda ws, ref: None):
+            said = self.bench()
+        self.assertIn('lens: confirmed 0, noise 3', said)
+
+    def test_a_run_that_would_pass_the_cap_is_not_started(self):
+        self.price, self.cap = 10.0, 11.0
+        said = self.bench()
+        self.assertEqual(len(self.logged()), 1)
+        self.assertIn('spent 10 of the cap 11', said)
+
+    def test_the_first_run_can_pass_the_cap_and_the_output_says_so(self):
+        self.price, self.cap = 10.0, 5.0
+        said = self.bench()
+        self.assertEqual(len(self.logged()), 1)
+        self.assertIn('first run', said)
 
 
 if __name__ == '__main__':

@@ -304,7 +304,7 @@ class ReviewerSettings(Case):
             self.assertEqual(self.check(), ([], []), text)
 
     def test_a_daily_cap_that_is_not_a_positive_number_fails(self):
-        for bad in ('lots', '0', '-3'):
+        for bad in ('lots', '0', '-3', 'inf', 'nan', '1e999'):
             with self.subTest(bad):
                 self.put('workspace.yaml', (self.ws / 'workspace.yaml').read_text().split('review_daily_cost_cap')[0] + f'review_daily_cost_cap: {bad}\n')
                 self.assertIn_any('review_daily_cost_cap', self.check()[0])
