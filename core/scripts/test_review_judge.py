@@ -385,7 +385,7 @@ class Estimate(ReviewAgentWorld):
         self.assertIn('priced at m', review_judge.estimate(self.bot, 'review-agent'))
 
     def test_with_no_history_the_estimate_takes_the_number_the_person_gives_and_refuses_without_one(self):
-        with mock.patch.object(review_judge, 'slot_rows', lambda *a: []):
+        with mock.patch.object(review_judge, 'listed_changes', lambda ws: []):
             with self.assertRaises(SystemExit) as caught:
                 review_judge.estimate(self.bot, 'review-agent')
             self.assertIn('--lines', str(caught.exception.code))

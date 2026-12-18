@@ -702,6 +702,16 @@ def without(value, secrets):
     return value
 
 
+def host_diff(ws, ref):
+    """The code host's diff of a change as text, or None when it gives none."""
+    hosted = answered(ws, 'code-host', 'diff', ref)[0]
+    return diff_text(hosted)[0] if hosted is not None else None
+
+
+def listed_changes(ws):
+    return slot_rows(ws, 'code-host', 'list') or []
+
+
 def day_spend(ws, name, now):
     """Dollars the agent's review sessions of the UTC day of `now` cost at the team's prices: the sessions its spawn lines of
     that day's ledger name. A session that cannot be read (unpriced, unknown or still running) counts as the day's largest

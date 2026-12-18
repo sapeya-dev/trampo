@@ -16,7 +16,7 @@ import approval
 import common
 import event
 from common import load_events
-from run import collides, credential_env, slot_rows, worker_config
+from run import collides, credential_env, worker_config
 from untrusted import shown
 
 HELDOUT = 'memory/review/heldout.md'
@@ -274,9 +274,14 @@ SIZED = 20
 
 def host_diff(ws, ref):
     """The code host's diff of a change as text, or None when it gives none."""
-    from slot import diff_text
-    hosted = agent.answered(ws, 'code-host', 'diff', ref)[0]
-    return diff_text(hosted)[0] if hosted is not None else None
+    import review_agent
+    return review_agent.host_diff(ws, ref)
+
+
+def listed_changes(ws):
+    """The rows of the changes the code host lists."""
+    import review_agent
+    return review_agent.listed_changes(ws)
 
 
 def changed_lines(ws, ref):
@@ -302,7 +307,7 @@ def estimate(ws, name, lines=None):
     except (ValueError, TypeError):
         raise SystemExit('agent.py: a line under prices: in workspace.yaml is not numbers, so a review\'s cost cannot be estimated')
     if lines is None:
-        rows = slot_rows(ws, 'code-host', 'list') or []
+        rows = listed_changes(ws)
         rows = [r for r in rows if r.get('state') == 'merged'] or rows
         sizes = [n for n in (changed_lines(ws, str(r.get('review'))) for r in rows[-SIZED:]) if n]
         if not sizes:
