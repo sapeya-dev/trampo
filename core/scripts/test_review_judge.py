@@ -377,8 +377,8 @@ class Estimate(ReviewAgentWorld):
         said = review_judge.estimate(self.bot, 'review-agent')
         self.assertIn('median 20 changed lines', said)
         self.assertIn('n=2', said)
-        self.assertIn(f"single: {self.expected(20, review_judge.SINGLE_PASSES):.2f} USD per review", said)
-        self.assertIn(f"lens: {self.expected(20, review_judge.LENS_PASSES):.2f} USD per review", said)
+        self.assertIn(f"single: {self.expected(20, 1):.2f} USD per review", said)
+        self.assertIn(f"lens: {self.expected(20, 5):.2f} USD per review", said)
 
     def test_the_estimate_uses_the_dearest_priced_model_and_names_it(self):
         self.size(self.changes[0], 10)
@@ -391,7 +391,7 @@ class Estimate(ReviewAgentWorld):
             self.assertIn('--lines', str(caught.exception.code))
             said = review_judge.estimate(self.bot, 'review-agent', lines=40)
         self.assertIn('40 changed lines (given)', said)
-        self.assertIn(f"lens: {self.expected(40, review_judge.LENS_PASSES):.2f} USD per review", said)
+        self.assertIn(f"lens: {self.expected(40, 5):.2f} USD per review", said)
 
     def test_the_estimate_is_refused_with_no_prices_set(self):
         self.PRICES = {}
