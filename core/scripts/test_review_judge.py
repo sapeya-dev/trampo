@@ -489,6 +489,7 @@ class Benchmark2(ReplayWorld):
         super().setUp()
         for n in (1, 2, 3):
             self.change(n)
+        self.program('[{"category": "correctness"}]')
 
     def program(self, lens_findings, single_findings='[{"category": "correctness"}]'):
         replay = self.bot / 'agents/replay-review.sh'
