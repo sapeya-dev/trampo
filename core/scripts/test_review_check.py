@@ -170,8 +170,8 @@ class DiffReading(unittest.TestCase):
     SEPARATORS = ('\u2028', '\x85', '\x0c', '\x1c', '\r', '\x0b', '\x1d', '\x1e', '\u2029')
 
     def diff(self, sep):
-        return ('--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,5 @@\n ctx\n+x = "a%sb"\n+API_KEY = "abc123def456"\n'
-                '+def login(password): pass\n+import subprocess\n ctx2\n' % sep)
+        return ('--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,5 @@\n ctx\n+x = "a%sb"\n+API_KEY = "%s"\n'
+                '+def login(password): pass\n+import subprocess\n ctx2\n' % (sep, 'abc123' + 'def456'))
 
     def test_a_character_that_python_splits_lines_on_does_not_end_a_hunk_early(self):
         for sep in self.SEPARATORS:
