@@ -31,6 +31,7 @@ no PASS naming the review's exact head.
 """
 import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -91,7 +92,6 @@ NO_ITEM = 'No item names this change, so no verification evidence was read.'
 LENS_FILE = 'review-lens.md'
 LENSES = ('general', 'failure-paths', 'contracts', 'security')
 DAILY_CAP = 'review_daily_cost_cap'
-NEVER_INTENDED = ('data-loss', 'money', 'security', 'crash')
 QUOTE_MIN = 12
 LENS_BRIEF = f"""# Lens review
 
@@ -704,80 +704,173 @@ def without(value, secrets):
 
 def day_spend(ws, name, now):
     """Dollars the agent's review sessions of the UTC day of `now` cost at the team's prices: the sessions its spawn lines of
-    that day's ledger name. A session whose cost cannot be read counts nothing."""
+    that day's ledger name. A session that cannot be read (unpriced, unknown or still running) counts as the day's largest
+    priced one, and a day with sessions and none priced is at infinity, so the cap holds."""
     import review_judge
     sid = f'{name}-{datetime.fromtimestamp(now, timezone.utc):%Y%m%d}'
-    costs = (review_judge.session_cost(ws, e['worker']) for e in common.session_events(ws, sid) if e.get('ev') == 'spawn' and e.get('worker'))
-    return sum(c for c in costs if c is not None)
+    costs = [review_judge.session_cost(ws, e['worker']) if e.get('worker') else None
+             for e in common.session_events(ws, sid) if e.get('ev') == 'spawn']
+    priced = [c for c in costs if c is not None]
+    return sum(priced) + (len(costs) - len(priced)) * (max(priced) if priced else math.inf) if costs else 0
+
+
+def daily_cap(raw):
+    """The cap in dollars, or None when it is not a finite number above zero."""
+    if isinstance(raw, bool):
+        return None
+    try:
+        cap = float(str(raw))
+    except ValueError:
+        return None
+    return cap if math.isfinite(cap) and cap > 0 else None
 
 
 def reviewer_for(ws, cfg, now):
     """(single or lens, a sentence for the summary or None). Under lens, a day that has spent the cap sends the review to the
-    single pass, and a cap that cannot be read leaves the review as configured and says so. A single review is never noticed."""
+    single pass, and so does a cap that is set and cannot be read; no prices leave the review as configured and say so. A
+    single review is never noticed."""
     if str(cfg.get('reviewer') or 'single') != 'lens':
         return 'single', None
     conf = approval.approved_config(ws)
     if conf.get(DAILY_CAP) is None:
         return 'lens', None
-    try:
-        cap = float(str(conf[DAILY_CAP]))
-    except ValueError:
-        cap = 0
-    if not cap > 0 or not isinstance(conf.get('prices'), dict) or not conf['prices']:
-        return 'lens', ('The daily review cost cap could not be read (it needs a positive number of dollars and prices in '
-                        'workspace.yaml), so this review ran as configured.')
+    cap = daily_cap(conf[DAILY_CAP])
+    unread = ('The daily review cost cap could not be read (it needs a positive number of dollars and prices in workspace.yaml), '
+              'so this review ran %s.')
+    if cap is None:
+        return 'single', unread % 'the single pass'
+    if not isinstance(conf.get('prices'), dict) or not conf['prices']:
+        return 'lens', unread % 'as configured'
     spent = day_spend(ws, cfg['name'], now)
     if spent >= cap:
-        return 'single', (f'The daily review cost cap of {cap:g} dollars was reached ({spent:g} spent on the UTC day), so this '
-                          'review ran the single pass; the security pass ran as always.')
+        return 'single', (f'The daily review cost cap of {cap:g} dollars was reached ({spent:g} spent on the UTC day, a session '
+                          'that cannot be read counted as the largest priced one), so this review ran the single pass; the '
+                          'security pass ran as always.')
     return 'lens', None
 
 
 def give_lens(ws, rec):
     """Write the lens brief for a lens review, or remove an earlier one; a lens review whose brief cannot be written runs
-    single. The tick's notes."""
-    ref, brief = rec['ref'], Path(ws) / 'sessions' / rec['ref'] / LENS_FILE
+    single. The tick's notes. Nothing is built from a reference that is not a plain folder name."""
+    ref = rec['ref']
+    if not colours.ITEM.fullmatch(ref):
+        if rec['reviewer'] == 'lens':
+            rec.update(reviewer='single', notice='The lens brief could not be written, so this review ran the single pass.')
+            return [f'{shown(ref, 60)}: its name is not a plain folder name, so it runs the single pass']
+        return []
     if rec['reviewer'] == 'lens':
         try:
-            if not colours.ITEM.fullmatch(ref):
-                raise OSError('its name is not a plain folder name')
             state_note(ws, LENS_FILE, LENS_BRIEF, folder=('sessions', ref))
             return []
         except OSError as e:
             rec.update(reviewer='single', notice='The lens brief could not be written, so this review ran the single pass.')
             return [f'{ref}: the lens brief could not be written ({shown(e, 100)}), so it runs the single pass']
     try:
-        brief.unlink(missing_ok=True)
+        (Path(ws) / 'sessions' / ref / LENS_FILE).unlink(missing_ok=True)
     except OSError:
         pass
     return []
 
 
-def verified(findings, hosted, criteria):
+CRITERIA = re.compile(r'^(#{1,6})\s.*acceptance criteri', re.I)
+NEVER_WORDS = ('loss', 'money', 'pay', 'billing', 'crash', 'secur', 'auth', 'inject', 'privacy', 'personal')
+NEAR_QUOTE = 20
+
+
+def criteria_sections(text):
+    """[text] of each acceptance criteria section of an item's record: a heading naming them, to the next heading of the same
+    or a higher level. The rest of the record is never a place a quote may come from."""
+    out, level, lines = [], None, []
+    for line in str(text or '').splitlines():
+        m = re.match(r'^(#{1,6})\s', line)
+        if level is not None and m and len(m[1]) <= level:
+            out.append('\n'.join(lines))
+            level, lines = None, []
+        if level is None and CRITERIA.match(line):
+            level, lines = len(CRITERIA.match(line)[1]), []
+        elif level is not None:
+            lines.append(line)
+    return out + (['\n'.join(lines)] if level is not None else [])
+
+
+def pnorm(path):
+    return '/'.join(PurePosixPath(str(path or '')).parts).casefold()
+
+
+def scanned(diff):
+    """({path: [(new line, text, hunk number)] of added lines}, {path: {new lines that are or touch a removal}}, ...) of a diff, the
+    path as pnorm reads it, and {path: {hunk number: (first new line, last)}}. A removal marks the line before it and the one
+    after."""
+    added, touched, spans, path, at, hunk = {}, {}, {}, None, 0, 0
+    for line in str(diff or '').splitlines():
+        if line.startswith('+++ '):
+            name = line[4:].split('\t')[0]
+            path = pnorm(name[2:] if name[:2] == 'b/' else name) if name != '/dev/null' else None
+        elif m := review_check.HUNK.match(line):
+            at, hunk = int(m[1]), hunk + 1
+            if path:
+                spans.setdefault(path, {})[hunk] = (at, at + max(int(m[2] or 1), 1) - 1)
+        elif path and line[:1] == '+' and not line.startswith('+++'):
+            added.setdefault(path, []).append((at, line[1:], hunk))
+            at += 1
+        elif path and line[:1] == '-' and not line.startswith('---'):
+            touched.setdefault(path, set()).update((at - 1, at))
+        elif path and line[:1] == ' ':
+            at += 1
+    return added, touched, spans
+
+
+def never_intended(f, marks, areas):
+    """Whether a finding may never be dropped as intended: it is in the security lens, its category is missing, not text, or
+    reads as loss, money, payment, billing, crash, security, sign-in, injection, privacy or personal data, or its file is in
+    an area the security pass treats as money or sign-in."""
+    category = f.get('category')
+    if f.get('lens') == 'security' or not isinstance(category, str) or not category.strip():
+        return True
+    words = ' '.join(re.findall(r'[a-z]+', category.lower()))
+    if any(w in words for w in NEVER_WORDS):
+        return True
+    return any(pnorm(f.get('path')) in {pnorm(p) for p in areas.get(area, ())} for area in ('money', 'sign-in and sessions'))
+
+
+def verified(findings, hosted, sections, marks):
     """(the findings that stay, the summary's sentences) of a lens review once the verifier's drops are checked. A drop stands
-    only when it holds: as intended, its quote is in the change's added lines or the item's criteria and the finding's class is
-    not data loss, money, security or a crash; as pre-existing, the lines the finding cites are not changed by the code host's
-    diff. Any other drop leaves the finding in. A finding in no lens is set aside, a security one is in the security lens."""
+    only when it holds: as intended, its quote (12 characters or more) is in the finding's own file among the added lines of its
+    hunk nearest the cited ones, within 20 lines of them, or in one acceptance criteria section, and the finding is not of a class that is
+    never dropped as intended (never_intended); as pre-existing, no line from the first cited to the last is added or beside
+    a removal in the code host's diff, which must be there. Any other drop leaves the finding in. A finding in no known lens is
+    kept as general and counted, a security one in the security lens. Only an entry that is not a dict is set aside."""
     slug = lambda w: re.sub(r'[\s_]+', '-', str(w or '').strip().lower())
-    added = ({(p, n) for p, n, _ in review_check.walked_diff(hosted)[1]} if hosted is not None else None)
-    said = review_check.norm(' '.join(t for _, _, t in review_check.walked_diff(hosted or '')[1]) + ' ' + criteria).casefold()
-    keep, gone, refused, lensless = [], Counter(), 0, 0
+    added, touched, spans = scanned(hosted) if hosted is not None else ({}, {}, {})
+    areas = review_check.marked(hosted, marks) if hosted is not None else {}
+    criteria = [review_check.norm(t).casefold() for t in sections]
+    keep, gone, refused, unnamed = [], Counter(), 0, 0
     for f in findings:
-        lens = 'security' if slug(f.get('category')) == 'security' and slug(f.get('lens')) not in LENSES else slug(f.get('lens'))
-        if lens not in LENSES:
-            lensless += 1
+        if not isinstance(f, dict):
             continue
+        lens = slug(f.get('lens'))
+        if lens not in LENSES:
+            unnamed += 1
+            lens = 'security' if slug(f.get('category')) == 'security' else 'general'
         f = {**f, 'lens': lens}
         v = f.get('verifier')
         kind = slug(v.get('drop')) if isinstance(v, dict) else None
+        first, last = f.get('line'), f.get('end_line', f.get('line'))
+        if last is None:
+            last = first
+        plain = all(type(n) is int for n in (first, last)) and first <= last
         if kind == 'intended':
             quote = review_check.norm(v.get('quote', '')).casefold()
-            ok = slug(f.get('category')) not in NEVER_INTENDED and len(quote) >= QUOTE_MIN and quote in said
+            path = pnorm(f.get('path'))
+            gap = lambda h: max(spans[path][h][0] - last, first - spans[path][h][1], 0) if plain else None
+            nearest = min(spans.get(path, {}), key=lambda h: (gap(h), h), default=None) if plain else None
+            hunks = {nearest: [t for n, t, h in added.get(path, []) if h == nearest and first - NEAR_QUOTE <= n <= last + NEAR_QUOTE]}
+            places = [review_check.norm(' '.join(ts)).casefold() for ts in hunks.values()] + criteria
+            ok = len(quote) >= QUOTE_MIN and not never_intended(f, marks, areas) and any(quote in t for t in places)
         elif kind == 'pre-existing':
-            first = f.get('line')
-            last = f.get('end_line') or first
-            ok = (added is not None and isinstance(first, int) and isinstance(last, int)
-                  and not any((f.get('path'), n) in added for n in range(first, last + 1)))
+            path = pnorm(f.get('path'))
+            moved = [n for n, _, _ in added.get(path, [])] + sorted(touched.get(path, ()))
+            ok = hosted is not None and plain and not any(first <= n <= last for n in moved)
         else:
             keep.append(f)
             continue
@@ -789,7 +882,7 @@ def verified(findings, hosted, criteria):
     out = ['Lens review: three finders, the security pass and a verifier.']
     out += [f"The verifier dropped {' and '.join(f'{n} as {k}' for k, n in gone.items())}."] if gone else []
     out += [f'The code refused {refused} drop{"s" * (refused > 1)}, so the finding{"s" * (refused > 1)} stand{"s" * (refused == 1)}.'] if refused else []
-    out += [f'{lensless} finding{"s" * (lensless > 1)} named no lens and {"were" if lensless > 1 else "was"} set aside.'] if lensless else []
+    out += [f'{unnamed} finding{"s" * (unnamed > 1)} named no known lens and {"were" if unnamed > 1 else "was"} read as general.'] if unnamed else []
     return keep, out
 
 
@@ -810,8 +903,8 @@ def checked(ws, rec, findings, diff, labels, now, hold=False):
     hosted, unread = diff_text(hosted) if hosted is not None else (None, unread)
     lens_said = []
     if rec.get('reviewer') == 'lens':
-        criteria = '\n'.join(held_text(ws, ('sessions', i, 'session.md'))[0] or '' for i in rec.get('items') or [])
-        data['findings'], lens_said = verified(data['findings'], hosted, criteria)
+        sections = [c for i in rec.get('items') or [] for c in criteria_sections(held_text(ws, ('sessions', i, 'session.md'))[0] or '')]
+        data['findings'], lens_said = verified(data['findings'], hosted, sections, review_check.marks(ws))
     rules_file = Path(ws) / SUPPRESSIONS
     rules = review_check.suppressions(rules_file.read_text(encoding='utf-8')) if rules_file.is_file() else []
     before = [{**p, 'open': not p.get('refuted')} for p in rec.get('posted', {}).values()]

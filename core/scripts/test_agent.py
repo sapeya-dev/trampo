@@ -4855,7 +4855,7 @@ class ReviewLens(ReviewAgentWorld):
     """`reviewer: lens`: three finders and a verifier in one worker's brief, every verifier drop checked in code, a daily cost cap
     that sends later reviews to the single pass, and the security pass in both."""
     ITEM = 'item9'
-    WHY = 'the total is doubled on purpose for refunds'
+    WHY = 'the total is doubled on purpose for the cases'
     DIFF = f'--- a/app.py\n+++ b/app.py\n@@ -10,2 +10,3 @@\n context\n+# {WHY}\n context\n'
     SECURITY_DIFF = '--- a/auth/login.py\n+++ b/auth/login.py\n@@ -1,1 +1,2 @@\n context\n+check = 1\n'
 
@@ -4964,7 +4964,7 @@ class ReviewLens(ReviewAgentWorld):
         self.assertEqual(len(texts), 2)
 
     def test_a_removed_line_is_not_the_change_saying_so(self):
-        self.changed('--- a/app.py\n+++ b/app.py\n@@ -10,3 +10,2 @@\n context\n-# the total is doubled on purpose for refunds\n context\n')
+        self.changed('--- a/app.py\n+++ b/app.py\n@@ -10,3 +10,2 @@\n context\n-# the total is doubled on purpose for the cases\n context\n')
         texts = self.review(self.lens(verifier={'drop': 'intended', 'quote': self.WHY}))
         self.assertEqual(len(texts), 2)
 
@@ -5064,7 +5064,7 @@ class ReviewLens(ReviewAgentWorld):
 
 class VerifierRules(unittest.TestCase):
     """The verifier's drops, checked against the code host's diff and the item's acceptance criteria."""
-    DIFF = ('--- a/src/app.py\n+++ b/src/app.py\n@@ -10,3 +10,4 @@\n context\n+# kept on purpose for refunds\n+second added line here\n context\n'
+    DIFF = ('--- a/src/app.py\n+++ b/src/app.py\n@@ -10,3 +10,4 @@\n context\n+# kept on purpose for the cases\n+second added line here\n context\n'
             '@@ -20,2 +25,3 @@\n context\n+nearby hunk words are these\n context\n'
             '--- a/src/other.py\n+++ b/src/other.py\n@@ -1,1 +1,2 @@\n context\n+other file words here\n'
             '--- a/pay/charge.py\n+++ b/pay/charge.py\n@@ -1,1 +1,2 @@\n context\n+rounded on purpose here\n'
@@ -5086,7 +5086,7 @@ class VerifierRules(unittest.TestCase):
         return not kept, ' '.join(said)
 
     def test_a_quote_beside_the_cited_line_stands_and_so_does_one_from_the_criteria_section(self):
-        self.assertTrue(self.dropped('intended', quote='kept on purpose for refunds')[0])
+        self.assertTrue(self.dropped('intended', quote='kept on purpose for the cases')[0])
         self.assertTrue(self.dropped('intended', quote='a refund shows the total twice')[0])
 
     def test_a_quote_from_another_file_another_hunk_or_an_unrelated_section_is_refused(self):
@@ -5100,7 +5100,7 @@ class VerifierRules(unittest.TestCase):
                 self.assertFalse(self.dropped('intended', quote=quote)[0])
 
     def test_an_intended_drop_is_refused_for_every_spelling_of_a_never_dropped_class(self):
-        quote = 'kept on purpose for refunds'
+        quote = 'kept on purpose for the cases'
         for category in ('payments', 'crashes', ['money'], None, 'data loss', 'Data-Loss', 'billing', 'authentication', 'privacy',
                          'personal data', 'SQL injection', 'security', 7, ''):
             with self.subTest(category=category):
@@ -5108,7 +5108,7 @@ class VerifierRules(unittest.TestCase):
 
     def test_a_security_lens_finding_with_any_label_and_a_finding_in_a_money_file_are_never_dropped_as_intended(self):
         for category in ('injection', 'auth', 'correctness'):
-            self.assertFalse(self.dropped('intended', quote='kept on purpose for refunds', category=category, lens='security')[0])
+            self.assertFalse(self.dropped('intended', quote='kept on purpose for the cases', category=category, lens='security')[0])
         self.assertFalse(self.dropped('intended', quote='rounded on purpose here', path='pay/charge.py', line=2)[0])
 
     def test_a_pre_existing_drop_with_a_huge_range_returns_at_once_and_is_refused(self):

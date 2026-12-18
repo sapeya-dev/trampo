@@ -6,6 +6,7 @@
 Exit 1 on any FAIL. On storage: files the journal in telemetry/events/ is what a missing or changed memory file
 is checked against, and --rebuild puts back what is missing. Size and routing only warn: a team tunes the caps.
 """
+import math
 import os
 import re
 import sys
@@ -387,7 +388,7 @@ def check(ws, rebuild=False):
             fails.append(f"agents/{f.name}: reviewer: is {shown(spec['reviewer'], 40)}, and must be single or lens")
     if 'review_daily_cost_cap' in cfg:
         try:
-            positive = float(str(cfg['review_daily_cost_cap'])) > 0
+            positive = math.isfinite(float(str(cfg['review_daily_cost_cap']))) and float(str(cfg['review_daily_cost_cap'])) > 0
         except ValueError:
             positive = False
         if not positive:

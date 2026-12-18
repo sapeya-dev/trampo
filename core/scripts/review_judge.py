@@ -2,6 +2,7 @@
 """Judge a change to the reviewer before it lands: the held-out set frozen once from the reviewer's own labelled findings."""
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -271,12 +272,17 @@ LENS_PASSES = 5  # three finders, the security pass and the verifier
 SIZED = 20
 
 
+def host_diff(ws, ref):
+    """The code host's diff of a change as text, or None when it gives none."""
+    from slot import diff_text
+    hosted = agent.answered(ws, 'code-host', 'diff', ref)[0]
+    return diff_text(hosted)[0] if hosted is not None else None
+
+
 def changed_lines(ws, ref):
     """The lines a change adds and removes, from the code host's diff, or None when it gives none."""
     import review_check
-    from slot import diff_text
-    hosted = agent.answered(ws, 'code-host', 'diff', ref)[0]
-    text = diff_text(hosted)[0] if hosted is not None else None
+    text = host_diff(ws, ref)
     return sum(map(len, review_check.walked_diff(text)[0].values())) if text else None
 
 
@@ -305,6 +311,8 @@ def estimate(ws, name, lines=None):
         said = f'median {statistics.median(sizes):g} changed lines over n={len(sizes)} changes the code host lists'
         lines = statistics.median(sizes)
     else:
+        if not (math.isfinite(lines) and lines >= 1):
+            raise SystemExit('agent.py: --lines must be a finite number of changed lines, 1 or more')
         said = f'{lines:g} changed lines (given)'
     tokens = lines * TOKENS_PER_LINE
     one = (tokens * cost_in + tokens * OUTPUT_SHARE * cost_out) / 1e6
@@ -321,7 +329,7 @@ def benchmark(ws, name, now):
     """Both reviewer types on the last BENCH_CHANGES reviewed changes whose findings all have a known outcome, one replay each,
     under the replay cost cap shared by both. Confirmed is a finding of a category that people fixed or accepted on that change
     (each such finding matched once); noise is every other finding the replay raised, and one the verifier marked dropped is not
-    raised. Only changes both types replayed are counted."""
+    raised only when the code host's diff of that change confirms the drop (`verified`). Only changes both types replayed are counted."""
     cfg = agent.spec(ws, name)
     if cfg.get('kind') != 'review':
         raise SystemExit(f'agent.py: {name} is not a review agent')
@@ -332,13 +340,15 @@ def benchmark(ws, name, now):
     if not history:
         raise SystemExit('agent.py: no reviewed change has every finding labelled with a head recorded, so there is nothing to benchmark')
     run = f'b{int(now)}-{secrets.token_hex(3)}'
-    got, spent, why = {}, 0.0, ''
+    got, spent, why, biggest = {}, 0.0, '', 0.0
+    import review_agent
+    import review_check
     for review, findings in history:
         head = next(iter(findings.values()))[0]
         confirmed = Counter(c for _, c, label in findings.values() if label in event.PRECISE)
         for kind in TYPES:
-            if spent >= cap:
-                why = f'the cost cap of {cap:g} was reached'
+            if spent >= cap or spent + biggest > cap:
+                why = f'the cost cap of {cap:g} was reached, or the next run could pass it'
                 break
             found, session, bad = run_one(ws, cfg, run, review, head, kind)
             sha = sha_of(found) if found else None
@@ -349,10 +359,12 @@ def benchmark(ws, name, now):
             if cost is None:
                 why = f'the cost of the {kind} replay of {shown(review, 40)} could not be priced, so it stopped'
                 break
-            spent = round(spent + cost, 4)
+            spent, biggest = round(spent + cost, 4), max(biggest, cost)
             try:
-                raised = [f.get('category') for f in json.loads(Path(found).read_text(encoding='utf-8'))['findings']
-                          if isinstance(f, dict) and not (isinstance(f.get('verifier'), dict) and f['verifier'].get('drop'))]
+                raised = [f for f in json.loads(Path(found).read_text(encoding='utf-8'))['findings'] if isinstance(f, dict)]
+                if kind == 'lens':
+                    raised = review_agent.verified(raised, host_diff(ws, review), [], review_check.marks(ws))[0]
+                raised = [f.get('category') for f in raised]
             except (OSError, ValueError, KeyError, TypeError):
                 why = f'the findings file of the {kind} replay of {shown(review, 40)} could not be read'
                 break
@@ -370,4 +382,5 @@ def benchmark(ws, name, now):
         f"{kind}: confirmed {sum(r[kind][0] for r in both)}, noise {sum(r[kind][1] for r in both)}, "
         f"{(sum(r[kind][2] for r in both) / len(both)) if both else 0:.2f} USD per change" for kind in TYPES]
     lines += ['confirmed: a finding of a category people fixed or accepted on that change; noise: every other finding raised']
+    lines += ['the first run is not predicted, so it can pass the cap'] * (spent > cap)
     return '\n'.join(lines + ([f'stopped: {why}'] if why else []))
