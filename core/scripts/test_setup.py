@@ -300,7 +300,7 @@ class Parts(Case):
         return setup.answers_of(self.answers)['parts']
 
     def test_a_chosen_part_comes_with_the_parts_it_depends_on(self):
-        self.assertEqual(self.chosen('parts:\n  - mode-run\n'), ['mode-run', 'planning', 'practices'])
+        self.assertEqual(self.chosen('parts:\n  - mode-run\n'), ['mode-card', 'mode-run', 'planning', 'practices'])
 
     def test_the_older_modes_answer_is_read_by_mode_name(self):
         self.assertEqual(self.chosen('modes:\n  - card\n'), ['mode-card', 'planning', 'practices'])

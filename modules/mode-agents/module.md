@@ -4,6 +4,8 @@ version: 0.11.0
 depends:
   - core
   - planning
+  - mode-card
+  - mode-review
 kind: agents
 seeds:
   - seeds/modes/agents.md

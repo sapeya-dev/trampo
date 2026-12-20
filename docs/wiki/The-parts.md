@@ -32,8 +32,11 @@ flowchart TD
   run --> core
   run --> planning
   run --> practices
+  run --> card
   agents --> core
   agents --> planning
+  agents --> card
+  agents --> review
   card --> tracker["tracker slot"]
   review --> codehost["code-host slot"]
   card --> codehost

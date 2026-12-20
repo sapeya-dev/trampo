@@ -5,6 +5,7 @@ depends:
   - core
   - planning
   - practices
+  - mode-card
 kind: run
 seeds:
   - seeds/modes/run.md
