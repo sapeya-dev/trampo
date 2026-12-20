@@ -18,6 +18,7 @@ import approval  # noqa: E402
 import common  # noqa: E402
 import doctor  # noqa: E402
 import event  # noqa: E402
+import hooks  # noqa: E402
 import shellread  # noqa: E402
 from test_approval import Case, grant  # noqa: E402
 
@@ -83,6 +84,51 @@ class SelfApproval(Case):
             self.assertIn('written only by', self.gate(CTX, {'language': 'shell', 'code': cmd}), cmd)
         self.assertIn('written only by', self.gate('mcp__plugin_context-mode_context-mode__ctx_batch_execute',
                                                     {'commands': [{'label': 'x', 'command': f'echo x >> {ledger}'}]}))
+
+    LEDGER = 'telemetry/events/r-1.jsonl'
+    HEREDOC = "python3 - <<'PY'\nopen('notes.md','a').write('x')\nPY"
+    PLAIN = 'Read it, never write it'
+    APART = 'as separate calls'
+
+    def test_an_interpreter_line_that_names_the_ledger_says_why_and_how_to_split_it(self):
+        said = self.bash(f'{self.HEREDOC}\ngit status --short {self.LEDGER}')
+        self.assertIn('the session ledger is written only by event.py', said)
+        self.assertIn('an interpreter on this line could write any file the line names', said)
+        self.assertIn(self.APART, said)
+
+    def test_a_direct_write_keeps_the_plain_refusal(self):
+        for cmd in (f'echo x >> {self.LEDGER}', f'{self.HEREDOC}\necho x | tee -a {self.LEDGER}'):
+            said = hooks.ledger_why(self.ws, cmd, None)
+            self.assertIn(self.PLAIN, said, cmd)
+            self.assertNotIn(self.APART, said, cmd)
+        self.assertNotIn(self.APART, hooks.ledger_why(self.ws, None, str(self.ws / self.LEDGER)))
+
+    def test_an_interpreter_that_really_writes_the_ledger_keeps_the_plain_refusal(self):
+        for cmd in (f"python3 -c \"open('{self.LEDGER}','a').write('x')\"",
+                    f"python3 - <<'PY'\nopen('{self.LEDGER}', 'a').write('x')\nPY"):
+            said = hooks.ledger_why(self.ws, cmd, None)
+            self.assertIn(self.PLAIN, said, cmd)
+            self.assertNotIn(self.APART, said, cmd)
+
+    def test_a_commit_of_the_ledger_alone_still_passes(self):
+        self.assertIsNone(self.bash(f'git commit -q -m m -- {self.LEDGER}'))
+
+    def test_which_lines_the_ledger_check_refuses_is_unchanged(self):
+        L, H = self.LEDGER, self.HEREDOC
+        refused_on_main = {
+            f'{H}\ngit status --short {L}': True, f'echo x >> {L}': True, f'git commit -q -m m -- {L}': False,
+            f'git add {L} && git commit -m m': False, f'git status --short {L}': False,
+            f"python3 -c \"open('{L}','a').write('x')\"": True,
+            f"python3 -c \"open('notes.md','a').write('x')\" && echo x | tee -a {L}": True,
+            f"sed -i '' s/a/b/ notes.md && git status --short {L}": False, H: False,
+            f'echo x >> notes.md && git status --short {L}': False, f'cp /tmp/a {L}': True,
+            f'cat {L} | grep approve': False, f'{H}\ngit commit -m x -- {L}': True,
+        }
+        for cmd, refused in refused_on_main.items():
+            said = hooks.ledger_why(self.ws, cmd, None)
+            self.assertEqual(refused, bool(said), cmd)
+            if said:
+                self.assertTrue(said.startswith('the session ledger is written only by event.py'), cmd)
 
     def test_reading_the_ledger_and_the_scripts_that_write_it_pass(self):
         self.assertIsNone(self.bash(f'cat telemetry/events/{self.sid}.jsonl | grep approve'))
@@ -151,6 +197,36 @@ class EveryControlPath(Case):
     def test_the_labels(self):
         self.assertEqual([approval.control_label(p) for p in ('workspace.yaml', 'slots/a/b.md', '.claude/hooks/x', '.claude/hooks-old/x', 'agents.md')],
                          ['workspace.yaml', 'slots/', '.claude/hooks/', None, None])
+
+
+class WritesInOtherLanguages(Case):
+    TARGETS = {'telemetry/events/r-1.jsonl': 'written only by event.py', 'slots/tracker.md': 'control file',
+               'state/proof/qa.json': 'Read them, never change them'}
+    SHAPES = ("ruby -e \"File.write('{p}', 'x')\"", "ruby -e \"IO.write('{p}', 'x')\"", "ruby -e \"File.new('{p}', 'a').puts 1\"",
+              "perl -e 'open(F, \">>\", \"{p}\"); print F 1'", "perl -e 'open(F, \">>{p}\")'", "perl -e 'open my $f, \">\", \"{p}\"'",
+              "node -e \"fs.writeFile('{p}', 'x', () => {{}})\"", "node -e \"fs.appendFile('{p}', 'x', () => {{}})\"",
+              "node -e \"fs.promises.writeFile('{p}', 'x')\"", 'curl -o {p} https://x', 'curl -sSLo {p} https://x',
+              'wget -O {p} https://x', 'wget -qO {p} https://x')
+
+    def test_each_write_call_onto_a_protected_path_is_refused_through_the_gate(self):
+        for path, said in self.TARGETS.items():
+            for shape in self.SHAPES:
+                cmd = shape.format(p=path)
+                self.assertIn(said, self.bash(cmd) or '', cmd)
+
+    def test_a_real_write_to_the_ledger_keeps_the_plain_refusal(self):
+        for shape in self.SHAPES:
+            said = hooks.ledger_why(self.ws, shape.format(p='telemetry/events/r-1.jsonl'), None)
+            self.assertIn('Read it, never write it', said, shape)
+            self.assertNotIn('as separate calls', said, shape)
+
+    def test_the_same_lines_onto_another_file_and_reads_pass(self):
+        for shape in self.SHAPES:
+            self.assertIsNone(self.bash(shape.format(p='notes.md')), shape)
+        ledger = 'telemetry/events/r-1.jsonl'
+        for cmd in (f"ruby -e \"puts File.read('{ledger}')\"", f'perl -ne print {ledger}', 'curl -s https://x | grep y',
+                    f'curl -o out.json https://x && git status --short {ledger}', 'node -e "console.log(1)"', 'ruby -v'):
+            self.assertIsNone(self.bash(cmd), cmd)
 
 
 class GitName(Case):

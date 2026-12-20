@@ -136,8 +136,10 @@ def live(cmd):
 
 
 INTERPRETER = re.compile(r'(?<![\w./-])(?:python[\d.]*|node|ruby|perl|osascript)\b')
-WRITE_API = re.compile(r'''open\([^)]*,\s*(?:mode\s*=\s*)?['"](?:[wax]|r\+)|\.open\(\s*['"][wax]|write_(?:text|bytes)|(?:append|write)FileSync|'''
-                       r'createWriteStream|shutil\.(?:copy|move)|os\.(?:open|rename|replace)')
+WRITE_API = re.compile(r'''open\([^)]*,\s*(?:mode\s*=\s*)?['"](?:[wax]|r\+)|\.open\(\s*['"][wax]|write_(?:text|bytes)|'''
+                       r'''(?:append|write|copy)File(?:Sync)?\b|createWriteStream|shutil\.(?:copy|move)|os\.(?:open|rename|replace)|'''
+                       r'''\b(?:File|IO)\.(?:bin)?write\b|\bFile\.new\([^)]*,\s*['"][wa]|'''
+                       r'''\bopen\s*\(?\s*(?:my\s+)?[$\w]+\s*,\s*['"](?:\+?>|\+<)''')
 END = r'''["']?(?=$|[\s;&|)])'''
 TOKEN = r'''["']?[^\s;&|<>"']*'''
 
@@ -328,20 +330,39 @@ def shell_write(cmd, names, raw=False, by_target=False):
     call. A variable assigned the name counts as the name. Reads pass. `raw` takes the names as patterns.
     `by_target` is for saying who wrote a file, not for a gate: an interpreter counts only when the name is a whole
     string of its own, so a script that writes prose mentioning the path does not count as writing it."""
+    return any(write_rules(cmd, names, raw, by_target))
+
+
+def text_only(cmd, names, raw=False):
+    """Whether shell_write holds the command only because a script with a write call shares its line and the name sits
+    in other text, never as a string of its own the script could open."""
+    form, interpreter = write_rules(cmd, names, raw)
+    return interpreter and not form and not write_rules(cmd, names, raw, by_target=True)[1]
+
+
+def write_rules(cmd, names, raw=False, by_target=False):
     name = '(?:' + '|'.join(names if raw else map(re.escape, names)) + ')'
     if not re.search(name, cmd):
-        return False
+        return False, False
     held = re.findall(rf'(?:^|[\s;&(])(\w+)={TOKEN}{name}{END}', cmd)
     target = f'(?:{TOKEN}{name}{END}' + ''.join(rf'''|["']?\$\{{?{v}\}}?{END}''' for v in held) + ')'
-    seg = r'[^;&|\n]*'
-    forms = (rf'>>?\|?\s*{target}',
-             rf'(?<![\w-])tee\b{seg}\s{target}',
-             rf'(?<![\w-])(?:sed|perl)\b{seg}\s-\w*i{seg}\s{target}',
-             rf'(?<![\w-])(?:cp|mv|install|rsync|ln|dd)\b{seg}\s(?:of=)?{target}\s*(?:$|[;&|\n)])',
-             rf'(?<![\w-])truncate\b{seg}\s{target}',
-             rf'>&\s*{target}', rf'\s--outp[a-z]*(?:=|\s+){target}')
+    parts = re.split(r'[;&|\n]', cmd)
+
+    def after(program, rest, option=None):
+        for part in parts:
+            m = re.search(rf'(?<![\w-])(?:{program})\b', part)
+            tail = part[m.end():] if m else ''
+            o = re.search(option, tail) if m and option else None
+            if m and (not option or o) and re.search(rest, tail[o.end():] if o else tail):
+                return True
+        return False
+    form = (any(re.search(f, cmd) for f in (rf'>>?\|?\s*{target}', rf'>&\s*{target}', rf'\s--outp[a-z-]*(?:=|\s+){target}'))
+            or after('tee', rf'\s{target}') or after('truncate', rf'\s{target}')
+            or after('sed|perl', rf'\s{target}', option=r'\s-\w*i')
+            or after('cp|mv|install|rsync|ln|dd', rf'\s(?:of=)?{target}\s*(?:$|\))')
+            or after('curl', rf'\s-[a-zA-Z]*o\s*{target}') or after('wget', rf'\s-[a-zA-Z]*[oO]\s*{target}'))
     named = re.search(rf'''["'][^\s"']*{name}["']''', cmd) if by_target else True
-    return any(re.search(f, cmd, re.M) for f in forms) or bool(named and INTERPRETER.search(cmd) and WRITE_API.search(cmd))
+    return form, bool(named and INTERPRETER.search(cmd) and WRITE_API.search(cmd))
 
 
 # ponytail: no parse ends the list of spellings (an alias, a pipe into a shell, another language's exec), so a line
@@ -406,12 +427,8 @@ UNMODELLED = re.compile(r"\\|\$'")
 OUTPUT_OPTION = re.compile(r'\s--outp[a-z]*(?:=|\s)')
 
 
-def write_texts(cmd):
-    """The command as a check on what it writes reads it: each part as typed and as the shell splits it into words,
-    so a name spelled with quotes or backslashes inside it is still the name, and each heredoc body it keeps, whole.
-    Left out: a part outside a heredoc body that only reads or prints to the screen and runs nothing, and the body of
-    a heredoc with a quoted delimiter fed to cat or tee on a line where every other part is on a short list of
-    programs that run nothing they are given, or fed to a commit as its message on a line that writes no file."""
+def heredoc_data(cmd):
+    """A test of a HEREDOC match of cmd: whether its body is data that no program on the line runs."""
     bare = HEREDOC.sub(lambda m: m.group(1) + m.group(4), cmd)
     piped = bool(PIPED_TO_A_RUNNER.search(bare))
     inert = not UNMODELLED.search(bare) and not piped and not RUNS_TEXT.search(bare) and all(INERT_PART.search(s) for s in segments(bare))
@@ -419,14 +436,27 @@ def write_texts(cmd):
     message_only = (not piped and not RUNS_TEXT.search(bare) and len(HEREDOC.findall(cmd)) == 1
                     and all(INERT_PART.search(s) or COMMIT.search(s) for s in segments(bare))
                     and not any(WRITES_FILE.search(UNQUOTED(s)) or re.match(r'\s*tee\b', s) for s in segments(bare)))
+    # an opener inside a string an earlier line opened is no heredoc, so that string's substitutions run
+    masks = (quoted(cmd)[0], plain_quoted(cmd)[0])
 
     def data(m):
         body = m.group(0).split('\n')[1:-1]
         fed = segments(m.group(1))[-1] + m.group(4)
+        at = m.start() + len(m.group(1))
         return (m.group(2) and re.match(r'(?:$|[\s<>|;&])', m.group(4)) and not re.search(r'''["'#]|<<|<$''', m.group(1))
+                and not any(mask[at] for mask in masks) and not comment_or_open_quote(m.group(1) + m.group(4))
                 and not any(line.strip() == m.group(3) for line in body)
                 and (inert and re.search(r'^\s*(?:cat|tee)\b', fed) or message_only and COMMIT.search(fed)))
+    return data
 
+
+def write_texts(cmd):
+    """The command as a check on what it writes reads it: each part as typed and as the shell splits it into words,
+    so a name spelled with quotes or backslashes inside it is still the name, and each heredoc body it keeps, whole.
+    Left out: a part outside a heredoc body that only reads or prints to the screen and runs nothing, and the body of
+    each heredoc heredoc_data reads as data."""
+    data = heredoc_data(cmd)
+    piped = bool(PIPED_TO_A_RUNNER.search(HEREDOC.sub(lambda m: m.group(1) + m.group(4), cmd)))
     shell, bodies, at = [], [], 0
     for m in HEREDOC.finditer(cmd):
         shell += [cmd[at:m.start()], m.group(1) + m.group(4)]

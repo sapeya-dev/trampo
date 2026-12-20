@@ -1,10 +1,11 @@
 ---
 name: mode-run
-version: 0.11.0
+version: 0.11.1
 depends:
   - core
   - planning
   - practices
+  - mode-card
 kind: run
 seeds:
   - seeds/modes/run.md

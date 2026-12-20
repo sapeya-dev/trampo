@@ -10,7 +10,7 @@
 <p align="center"><b>A way of working with AI coding agents that your team builds, and keeps, even when people leave.</b></p>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-0.11.0-blue">
+  <img alt="version" src="https://img.shields.io/badge/version-0.11.1-blue">
   <img alt="runs on" src="https://img.shields.io/badge/runs%20on-Claude%20Code-555">
   <img alt="licence" src="https://img.shields.io/badge/licence-Apache--2.0-green">
 </p>
@@ -145,7 +145,7 @@ what each part needs.
 
 ## Status and upgrading
 
-Status: 0.11.0. The core, the person-run modes, epic runs, unattended agents, review, the findings agent, approval
+Status: 0.11.1. The core, the person-run modes, epic runs, unattended agents, review, the findings agent, approval
 colours, the release gate and unattended delivery of Green work on trial, with a mock for each slot. Not yet
 published. Changes per version: [CHANGELOG.md](CHANGELOG.md). Planned next: [ROADMAP.md](ROADMAP.md).
 
@@ -161,6 +161,10 @@ claude plugin update trampo@trampo
 An install from before the single plugin moves once: update the marketplace, uninstall each old per-part plugin,
 install `trampo@trampo`, start a new session and run `/trampo:doctor`. The [CHANGELOG](CHANGELOG.md) entry for the
 single plugin gives the exact commands and the workspace edits that go with it.
+Park running workers before this move, or resume them with `--plugin-dir` set to the install root: a worker started
+with `--plugin-dir <install>/core` keeps that root, and its hooks then block every tool. After upgrading, the health
+check reads every runbook, including ones an older install skipped, so expect new FAILs for runbooks without a stamp
+or step label; they are not caused by the upgrade.
 
 ## Pages
 

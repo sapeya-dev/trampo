@@ -39,6 +39,24 @@ def steps(text):
     return {(SKILL_PART[s], s) for s in STEP.findall(text) if s in SKILL_PART}
 
 
+def seeded_modes():
+    """The mode file each mode seeds into a workspace, by the part that owns it."""
+    owner = {}
+    for mode in MODES:
+        for rel in common.listed(common.parse_yaml((mode / 'module.md').read_text().split('---')[1]), 'seeds'):
+            if str(rel).startswith('seeds/modes/'):
+                owner[str(rel)[len('seeds/'):]] = mode.name
+    return owner
+
+
+def modes_used(mode, text):
+    """The other modes a mode's text sends its sessions or workers to: their mode file, or the part by name."""
+    owners = seeded_modes()
+    found = {owners[m] for m in re.findall(r'modes/[\w-]+\.md', text) if m in owners}
+    found |= {m.name for m in MODES if f'`{m.name}`' in text}
+    return found - {mode.name}
+
+
 def files(part):
     return [f for f in sorted((ROOT / 'modules' / part).rglob('*')) if f.is_file()]
 
@@ -158,7 +176,25 @@ class Wired(unittest.TestCase):
         for mode in MODES:
             needs = common.listed(common.parse_yaml((mode / 'module.md').read_text().split('---')[1]), 'depends')
             called = {part for text in mode_texts(mode).values() for part, _ in steps(text)}
+            called |= {other for text in mode_texts(mode).values() for other in modes_used(mode, text)}
             self.assertEqual(sorted(called - set(needs)), [], f'{mode.name} calls a part it does not declare')
+
+    def test_the_parts_diagram_draws_each_part_dependency_and_no_other(self):
+        text = (ROOT / 'docs/wiki/The-parts.md').read_text()
+        nodes = dict(re.findall(r'^\s+(\w+)\["([\w-]+)"\]$', text, re.M))
+        drawn = {(nodes[a], nodes[b]) for a, b in re.findall(r'^\s+(\w+) --> (\w+)$', text, re.M) if a in nodes and b in nodes}
+        declared = {(d.name, str(n)) for d in (ROOT / 'modules').iterdir() if (d / 'module.md').is_file()
+                    for n in common.listed(common.parse_yaml((d / 'module.md').read_text().split('---')[1]), 'depends')}
+        self.assertEqual(sorted(drawn ^ declared), [])
+
+    def test_a_worker_of_the_run_or_the_agents_finds_the_modes_it_is_briefed_from_turned_on(self):
+        # the card agent's worker prompt runs the card skill, which checks its own part first
+        for listed, used in (('mode-run', 'mode-card'), ('mode-agents', 'mode-card'), ('mode-agents', 'mode-review')):
+            with tempfile.TemporaryDirectory() as ws:
+                Path(ws, 'workspace.yaml').write_text(f'parts:\n  - {listed}\n')
+                done = subprocess.run([sys.executable, str(HERE / 'parts.py'), '--ws', ws, 'check', used],
+                                      capture_output=True, text=True)
+                self.assertEqual(done.returncode, 0, f'{listed} alone leaves {used} off: {done.stdout}')
 
 
 

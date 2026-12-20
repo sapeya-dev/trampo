@@ -68,8 +68,12 @@ def skill_problem(label):
     name = label[len('skills/'):] if label.startswith('skills/') else None
     if name is None or SKILL_NAME.fullmatch(name):
         return None
-    return (f'{name!r} is not a name a skill can have: a skill is named in lower-case letters, digits and hyphens, three '
-            'characters or more, so that a yes naming it cannot be a yes about something else')
+    why = (f'{name!r} is not a name a skill can have: a skill is named in lower-case letters, digits and hyphens, three '
+           'characters or more, so that a yes naming it cannot be a yes about something else')
+    if name != name.rstrip('`,)') and SKILL_NAME.fullmatch(name.rstrip('`,)')):
+        why += (f". This looks like the path skills/{name.rstrip('`,)')} mentioned in text: write that text with the file "
+                'tool, or name the skill path without the trailing character')
+    return why
 
 
 def is_control(rel):

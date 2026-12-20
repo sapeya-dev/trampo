@@ -415,6 +415,54 @@ class SecretRead(unittest.TestCase):
         self.assertIn('<secret>', out)
 
 
+TICK = '`'
+DATA_HEREDOCS = (
+    f"cat > notes.md <<'EOF'\nthe builtin {TICK}env{TICK} prints them\nEOF",
+    f"cat > notes.md <<'EOF'\nsee {TICK}printenv{TICK} and {TICK}export -p{TICK}\nEOF",
+    f'cat > notes.md <<"EOF"\nthe builtin {TICK}env{TICK} prints them\nEOF',
+    f"tee notes.md <<'EOF'\nthe builtin {TICK}env{TICK} prints them\nEOF",
+    "cat > notes.md <<'EOF'\nwrite $(env) to see them\nEOF",
+    f"mkdir -p docs && cat > docs/n.md <<'EOF'\nthe builtin {TICK}set{TICK}\nEOF",
+)
+RUN_HEREDOCS = (
+    f"cat > notes.md <<EOF\nthe builtin {TICK}env{TICK} prints them\nEOF",
+    "cat > notes.md <<EOF\nwrite $(env) to see them\nEOF",
+    f"bash <<'EOF'\necho {TICK}env{TICK}\nEOF",
+    f"sh <<'EOF'\necho {TICK}env{TICK}\nEOF",
+    f"python3 - <<'EOF'\nprint('{TICK}env{TICK}')\nEOF",
+    f"eval \"$(cat <<'EOF'\necho {TICK}env{TICK}\nEOF\n)\"",
+    f"cat > x.sh <<'EOF'\necho {TICK}env{TICK}\nEOF\nbash x.sh",
+    f"cat <<'EOF' | bash\necho {TICK}env{TICK}\nEOF",
+    f"cat > notes.md <<'EOF'\nenv\nEOF\nenv",
+    f"cat > notes.md <<\\EOF\nthe builtin {TICK}env{TICK}\nEOF",
+    *(f"{start}\ncat > n.md <<'EOF'\n{TICK}env{TICK}\nEOF\n\"" for start in
+      ('echo "', "printf '%s' \"", 'ls "', 'true "', "echo '\\n' \"")),
+    f"cat <<'EOF' && echo \"\n{TICK}env{TICK}\nEOF\n\"",
+    f"cat > n.md <<'EOF' \"\n{TICK}env{TICK}\nEOF\n\"",
+)
+
+
+class QuotedHeredocs(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.ws = testenv.workspace(Path(self.tmp.name) / 'ws')
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_a_substitution_in_a_quoted_heredoc_kept_as_data_prints_nothing(self):
+        for cmd in DATA_HEREDOCS:
+            with self.subTest(cmd):
+                self.assertIsNone(hooks.secret_what('Bash', {'command': cmd}, str(self.ws)))
+                self.assertIsNone(hooks.gate_why({'tool_name': 'Bash', 'tool_input': {'command': cmd}, 'cwd': str(self.ws),
+                                                  'session_id': 'c1'}))
+
+    def test_a_heredoc_the_shell_expands_or_a_program_runs_is_still_read(self):
+        for cmd in RUN_HEREDOCS:
+            with self.subTest(cmd):
+                self.assertEqual(hooks.secret_what('Bash', {'command': cmd}, str(self.ws)), 'the whole environment')
+
+
 class CredentialNames(unittest.TestCase):
     def test_a_path_is_compared_without_case_whole_so_a_differently_spelled_one_is_still_a_credential(self):
         for path in ('.ENV', '.Env.local', 'app/.ENV.production', '.SSH/id_rsa', '.Aws/credentials', '.GnuPG/pubring.kbx',
