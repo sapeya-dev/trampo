@@ -145,4 +145,29 @@ Each rule in `core/constitution.md` says what checks it: a hook, a script, or no
 are prose only. For example, opening a session at all, keeping a task list, and verifying before saying verified
 are not enforced by code. Read [Security model](Security-model.md) for what the hooks stop and what they do not.
 
+## Questions a team asks
+
+**What happens when someone leaves?** What they learned while working is already in the shared repository: the
+memory entries they promoted, the runbooks they wrote or corrected, and the record of every session they ran. A new
+person, or a new agent, starts from the same files. Trampo has no onboarding course: a new person
+[joins the workspace](Adopting-it.md#joining-a-workspace-that-is-already-set-up) and starts from its files.
+
+**How did we do this project a year ago?** Open the session record for it, or search for it. Records, memory and
+incidents are plain files, so the history is `grep` and `git log`:
+
+```bash
+grep -ril 'payment retries' sessions/ memory/ incidents/
+git log --follow -p sessions/<subject>/session.md
+```
+
+The record says what was done (Log), when (dated lines and commits) and why (Decisions, with the person's words).
+The assistant also looks up prior work before it starts new work, and triage scores each decision against the
+prior one it found.
+
+**Who approved that?** The gate hook writes each approval to the session's ledger, and a change to the files that
+set the assistant's limits needs an `Approved-by:` line tied to a recorded yes before git will push it.
+
+**What did we decide not to fix?** The known-issues register: each entry ends in a status, and a declined one says
+who declined it and why.
+
 Next: [The parts](The-parts.md).
