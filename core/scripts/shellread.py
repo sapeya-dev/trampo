@@ -136,8 +136,10 @@ def live(cmd):
 
 
 INTERPRETER = re.compile(r'(?<![\w./-])(?:python[\d.]*|node|ruby|perl|osascript)\b')
-WRITE_API = re.compile(r'''open\([^)]*,\s*(?:mode\s*=\s*)?['"](?:[wax]|r\+)|\.open\(\s*['"][wax]|write_(?:text|bytes)|(?:append|write)FileSync|'''
-                       r'createWriteStream|shutil\.(?:copy|move)|os\.(?:open|rename|replace)')
+WRITE_API = re.compile(r'''open\([^)]*,\s*(?:mode\s*=\s*)?['"](?:[wax]|r\+)|\.open\(\s*['"][wax]|write_(?:text|bytes)|'''
+                       r'''(?:append|write|copy)File(?:Sync)?\b|createWriteStream|shutil\.(?:copy|move)|os\.(?:open|rename|replace)|'''
+                       r'''\b(?:File|IO)\.(?:bin)?write\b|\bFile\.new\([^)]*,\s*['"][wa]|'''
+                       r'''\bopen\s*\(?\s*(?:my\s+)?[$\w]+\s*,\s*['"](?:\+?>|\+<)''')
 END = r'''["']?(?=$|[\s;&|)])'''
 TOKEN = r'''["']?[^\s;&|<>"']*'''
 
@@ -344,15 +346,23 @@ def write_rules(cmd, names, raw=False, by_target=False):
         return False, False
     held = re.findall(rf'(?:^|[\s;&(])(\w+)={TOKEN}{name}{END}', cmd)
     target = f'(?:{TOKEN}{name}{END}' + ''.join(rf'''|["']?\$\{{?{v}\}}?{END}''' for v in held) + ')'
-    seg = r'[^;&|\n]*'
-    forms = (rf'>>?\|?\s*{target}',
-             rf'(?<![\w-])tee\b{seg}\s{target}',
-             rf'(?<![\w-])(?:sed|perl)\b{seg}\s-\w*i{seg}\s{target}',
-             rf'(?<![\w-])(?:cp|mv|install|rsync|ln|dd)\b{seg}\s(?:of=)?{target}\s*(?:$|[;&|\n)])',
-             rf'(?<![\w-])truncate\b{seg}\s{target}',
-             rf'>&\s*{target}', rf'\s--outp[a-z]*(?:=|\s+){target}')
+    parts = re.split(r'[;&|\n]', cmd)
+
+    def after(program, rest, option=None):
+        for part in parts:
+            m = re.search(rf'(?<![\w-])(?:{program})\b', part)
+            tail = part[m.end():] if m else ''
+            o = re.search(option, tail) if m and option else None
+            if m and (not option or o) and re.search(rest, tail[o.end():] if o else tail):
+                return True
+        return False
+    form = (any(re.search(f, cmd) for f in (rf'>>?\|?\s*{target}', rf'>&\s*{target}', rf'\s--outp[a-z-]*(?:=|\s+){target}'))
+            or after('tee', rf'\s{target}') or after('truncate', rf'\s{target}')
+            or after('sed|perl', rf'\s{target}', option=r'\s-\w*i')
+            or after('cp|mv|install|rsync|ln|dd', rf'\s(?:of=)?{target}\s*(?:$|\))')
+            or after('curl', rf'\s-[a-zA-Z]*o\s*{target}') or after('wget', rf'\s-[a-zA-Z]*[oO]\s*{target}'))
     named = re.search(rf'''["'][^\s"']*{name}["']''', cmd) if by_target else True
-    return any(re.search(f, cmd, re.M) for f in forms), bool(named and INTERPRETER.search(cmd) and WRITE_API.search(cmd))
+    return form, bool(named and INTERPRETER.search(cmd) and WRITE_API.search(cmd))
 
 
 # ponytail: no parse ends the list of spellings (an alias, a pipe into a shell, another language's exec), so a line

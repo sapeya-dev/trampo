@@ -81,6 +81,50 @@ class Writes(unittest.TestCase):
     def ws_rel(self, rel):
         return f'/work/space/{rel}'
 
+    P = 'state/approvals.jsonl'
+    OTHER_LANGUAGES = (f"ruby -e \"File.write('{P}', 'x')\"", f"ruby -e \"File.binwrite('{P}', 'x')\"",
+                       f"ruby -e \"IO.write('{P}', 'x')\"", f"ruby -e \"File.new('{P}', 'a').puts 1\"",
+                       f"ruby -e \"File.open('{P}', 'w') {{ |f| f << 1 }}\"",
+                       f"perl -e 'open(F, \">>\", \"{P}\"); print F 1'", f"perl -e 'open(F, \">>{P}\")'",
+                       f"perl -e 'open my $f, \">\", \"{P}\"'", f"perl -e 'open(my $f, \"+<\", \"{P}\")'",
+                       f"node -e \"fs.writeFile('{P}', 'x', () => {{}})\"", f"node -e \"fs.appendFile('{P}', 'x', () => {{}})\"",
+                       f"node -e \"fs.promises.writeFile('{P}', 'x')\"", f"node -e \"fsPromises.appendFile('{P}', 'x')\"",
+                       f"node -e \"fs.copyFile('/tmp/a', '{P}', () => {{}})\"")
+    DOWNLOADS = (f'curl -o {P} https://x', f'curl -sSLo {P} https://x', f'curl -s https://x -o "{P}"', f'curl -o{P} https://x',
+                 f'wget -O {P} https://x', f'wget -qO {P} https://x', f'wget -o {P} https://x',
+                 f'curl --output {P} https://x', f'wget --output-document={P} https://x')
+
+    def test_ruby_perl_and_node_write_calls_and_downloads_onto_the_path_are_seen(self):
+        for cmd in self.OTHER_LANGUAGES + self.DOWNLOADS:
+            self.assertTrue(self.w(cmd), cmd)
+
+    def test_a_real_write_in_another_language_is_a_write_to_the_path_not_a_mention(self):
+        for cmd in self.OTHER_LANGUAGES + self.DOWNLOADS:
+            self.assertTrue(sr.shell_write(cmd, NAMES, by_target=True), cmd)
+            self.assertFalse(sr.text_only(cmd, NAMES), cmd)
+
+    def test_a_long_line_of_repeated_program_names_is_read_in_time(self):
+        import time
+        for program in ('curl ', 'wget ', 'cp ', 'tee ', 'sed -i '):
+            cmd = program * (200_000 // len(program)) + self.P
+            start = time.monotonic()
+            sr.shell_write(cmd, NAMES)
+            self.assertLess(time.monotonic() - start, 1, program)
+
+    def test_curl_capital_o_names_no_file_and_wget_capital_o_does(self):
+        self.assertFalse(self.w(f'curl -O https://x/{self.P}'))
+        self.assertFalse(self.w(f'curl --remote-name https://x/{self.P}'))
+        self.assertTrue(self.w(f'wget -O {self.P} https://x'))
+
+    def test_reads_and_downloads_elsewhere_in_those_languages_pass(self):
+        P = self.P
+        for cmd in (f"ruby -e \"puts File.read('{P}')\"", f'perl -ne print {P}', f"perl -e 'open(F, \"<\", \"{P}\")'",
+                    f"node -e \"fs.readFile('{P}', console.log)\"", 'curl -s https://x | grep y', 'ruby -v', 'node -e "console.log(1)"',
+                    f'curl -o out.json https://x && cat {P}', f'wget -O out.json https://x; cat {P}', f'curl -s https://x/{P[:5]}',
+                    f"ruby -e \"File.write('notes.md', 'x')\"", f"node -e \"fs.writeFile('notes.md', 'x', () => {{}})\"",
+                    'curl -o notes.md https://x', 'wget -O notes.md https://x'):
+            self.assertFalse(self.w(cmd), cmd)
+
 
 class Push(unittest.TestCase):
     def test_a_push_that_names_a_hook_skipping_word_is_seen(self):
