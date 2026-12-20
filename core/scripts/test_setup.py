@@ -149,7 +149,7 @@ class FromNothing(Case):
 
     def test_the_skill_offers_only_the_slots_the_chosen_modes_use(self):
         text = ' '.join((HERE.parent / 'skills/setup/SKILL.md').read_text().split())
-        self.assertIn('only the slots the chosen modes and the core declare', text)
+        self.assertIn('only the slots the chosen parts and the core declare', text)
         self.assertIn('the summary of `SETUP . show` lists them, each needed or optional', text)
         self.assertNotIn('for each of `tracker`, `ask`, `code-host`, `monitoring` and `evidence`', text)
 
@@ -180,8 +180,8 @@ class Lite(Case):
         """The full interview, answered the recommended way for one person with no second reviewer."""
         self.ws = where
         self.ws.mkdir()
-        self.put_answers(f'team: Harbour Books\nstorage: git\napprovers:\n  - Robin Vale\nmodes:\n  - card\n'
-                         f'repositories:\n  - {self.repo}\noutside: ask-first\n')
+        self.put_answers(f'team: Harbour Books\nstorage: git\napprovers:\n  - Robin Vale\nparts:\n  - mode-adhoc\n  - mode-card\n'
+                         f'  - runbooks\nrepositories:\n  - {self.repo}\noutside: ask-first\n')
         self.built()
 
     def gate(self, tool, given, *said):
@@ -200,7 +200,9 @@ class Lite(Case):
         said = self.built()
         self.assertIn('recorded as the founding approval', said)
         cfg = common.config(self.ws)
-        self.assertEqual((cfg['storage'], cfg['modes'], cfg['repositories'], cfg['outside']), ('git', ['card'], [str(self.repo)], 'ask-first'))
+        self.assertEqual((cfg['storage'], cfg['parts'], cfg['repositories'], cfg['outside']),
+                         ('git', ['mode-adhoc', 'mode-card', 'planning', 'practices', 'runbooks'], [str(self.repo)], 'ask-first'))
+        self.assertNotIn('modes', cfg)
         for rel in ('modes/card.md', 'modes/runbooks.md', 'runbooks/README.md', 'modes/adhoc.md'):
             self.assertTrue((self.ws / rel).is_file(), rel)
         agents = (self.ws / 'AGENTS.md').read_text()
@@ -286,6 +288,37 @@ class Lite(Case):
         self.assertIn('this install lacks them', said)
         self.assertIn('need practices,', said)
         self.assertNotIn('planning', said.split('this install lacks them')[0])
+
+
+class Parts(Case):
+    """Setup writes the parts a workspace uses under `parts:`, with every part a chosen one depends on. The interview's
+    older `modes:` answer is still read, by mode name."""
+
+    def chosen(self, listing):
+        self.put_answers(f'team: Harbour Books\nstorage: git\napprovers:\n  - Robin Vale\n{listing}'
+                         'repositories:\n  - https://code.example.invalid/harbour/shop.git\n')
+        return setup.answers_of(self.answers)['parts']
+
+    def test_a_chosen_part_comes_with_the_parts_it_depends_on(self):
+        self.assertEqual(self.chosen('parts:\n  - mode-run\n'), ['mode-run', 'planning', 'practices'])
+
+    def test_the_older_modes_answer_is_read_by_mode_name(self):
+        self.assertEqual(self.chosen('modes:\n  - card\n'), ['mode-card', 'planning', 'practices'])
+
+    def test_the_core_is_always_on_and_never_listed(self):
+        self.assertEqual(self.chosen('parts:\n  - core\n  - runbooks\n'), ['runbooks'])
+
+    def test_a_part_this_install_does_not_ship_is_refused(self):
+        with self.assertRaises(setup.Refused) as e:
+            self.chosen('parts:\n  - mode-nope\n')
+        self.assertIn("'mode-nope' is not a part of this install", str(e.exception))
+        self.assertIn('mode-card', str(e.exception))
+
+    def test_the_built_workspace_lists_parts_and_not_modes(self):
+        self.built()
+        cfg = common.parse_yaml(self.on_team_copy('workspace.yaml'))
+        self.assertEqual(cfg['parts'], ['mode-adhoc'])
+        self.assertNotIn('modes', cfg)
 
 
 class NameSuggestion(Case):
@@ -554,7 +587,7 @@ class FindingsSetup(Case):
         self.assertFalse([f for f in doctor.check(self.ws)[0] if 'findings' in f])
 
     def test_a_findings_setup_is_refused_without_the_findings_slot_or_a_ready_made_name(self):
-        for mode, pick, why in (('adhoc', 'security', 'the chosen modes use no findings slot'),
+        for mode, pick, why in (('adhoc', 'security', 'the chosen parts use no findings slot'),
                                 ('agents', 'audit', "'audit' is not a ready-made findings setup: one of security")):
             self.answers_with(pick, mode)
             with self.assertRaises(setup.Refused) as e:

@@ -59,8 +59,10 @@ for an approver"). Write down the person's words.
    config folder. Never write it for them.
 4. **Approvers:** the names of the people who may say yes to a gated action, spelled as in step 3. One owner lists one
    name.
-5. **Modes:** which of the installed mode plugins to start with (ad-hoc session, card session, triage, review, epic run,
-   unattended agents). The runbooks part is not a mode: its first load adds its own files.
+5. **Parts:** which parts to start with, by folder name: the modes (`mode-adhoc`, `mode-card`, `mode-triage`,
+   `mode-review`, `mode-run`, `mode-agents`), `runbooks`, `planning` and `practices`. The core is always on. Setup adds
+   every part a chosen one depends on. A part left out has its skills stop and say how to turn it on; a person adds it
+   to `parts:` in `workspace.yaml` later, on an approver's approval.
 6. **Gated actions:** which actions must wait for an approver. Offer the strong actions as examples, by their effect
    (send outside the team, publish, change live data, delete data, release, create a tracker item), each in the team's
    own work: a report sent to a client, a figure published on a site, a change to a live table, deleting survey answers,
@@ -90,7 +92,7 @@ for an approver"). Write down the person's words.
    That rule is the backstop for every control-file change; record the answer under `backstops:` as
    `control files`. If it is not, tell them to turn it on: it is also the backstop for the team copy every hook reads
    its rules from, which the hooks on one machine only guard.
-10. **Slots:** offer only the slots the chosen modes and the core declare (the summary of `SETUP . show` lists them,
+10. **Slots:** offer only the slots the chosen parts and the core declare (the summary of `SETUP . show` lists them,
     each needed or optional), and ask whether the team will fill each now. Setup copies a stub for each of those and for
     no other; the team writes its own program later, on an approver's yes naming `slots/` (the folder with its slash, or the file's path). If the `ask`
     slot will carry approvals, say what its contract requires: it reports who answered from the tool's own account
@@ -153,9 +155,9 @@ builds the control files, on the person's typed agreement to a summary. `SETUP` 
 `python3 -B ${CLAUDE_PLUGIN_ROOT}/core/scripts/setup.py`.
 
 1. Write the interview's answers to a file in the folder (`setup-answers.yaml`), in the form the head of `setup.py`
-   lists: `team`, `storage`, `branch`, `remote`, `approvers`, `modes`, `repositories`, `gated_commands`, `backstops`,
+   lists: `team`, `storage`, `branch`, `remote`, `approvers`, `parts`, `repositories`, `gated_commands`, `backstops`,
    `outside`, `slots` (`mock` or `stub`), `mock_home`, `rules`, `findings`, `telemetry`, and `people_hours`, `agent_hours` and `release_days` when they differ from the defaults.
-2. For each chosen mode, copy its plugin's `seeds/` into the folder (`modes/<mode>.md`, and for triage the
+2. For each chosen part, copy its `seeds/` into the folder (`modes/<mode>.md`, and for triage the
    `incidents/` files). These are working instructions, not control files.
 3. Run `SETUP . show setup-answers.yaml`. Read the whole summary to the person, word for word, and wait. Do not
    shorten it and do not answer for them. If they want a change, change the answers file and show it again.

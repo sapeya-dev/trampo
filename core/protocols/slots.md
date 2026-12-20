@@ -7,7 +7,7 @@ The core has seven slots, listed in `slot.py`, each with its contract below.
 
 **The slots a workspace uses.** Each part, the core included, declares in the frontmatter of its `module.md` the slot
 verbs it calls: under `slots:` those it needs, under `optional_slots:` those it works without, one line per slot with
-its verbs. A workspace uses the slots the core and the parts of its modes declare, with the parts they depend on, and
+its verbs. A workspace uses the slots the core and the parts it lists under `parts:` declare, with the parts they depend on, and
 each slot the team declares itself (below). Setup offers and seeds, the contract check calls and the health check
 reads only those: an unused slot is not copied, not called and not warned on. A mode whose part cannot be read here
 counts every core slot as needed. A part that calls a verb it does not declare fails the product's tests.

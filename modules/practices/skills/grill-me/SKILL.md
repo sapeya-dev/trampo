@@ -1,6 +1,6 @@
 ---
 name: grill-me
-description: Question a person hard about a plan, a design or a decision until the two of you agree on every open point, one question at a time, each with the answer you would pick. Use when someone wants their thinking tested before they commit to it, says "grill me", "stress-test this", "poke holes in this plan", "challenge my design", "what am I missing", or asks for grill-me.
+description: Question a person hard about a plan, design or decision, one question at a time with the answer you would pick, until every open point is agreed. Use for "grill me", "stress-test this", "poke holes in this plan", "challenge my design", "what am I missing".
 ---
 
 # grill-me

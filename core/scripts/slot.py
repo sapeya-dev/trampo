@@ -90,14 +90,14 @@ def declared(manifest):
     return out
 
 
-def needed_by(modes):
-    """{slot: whether a part needs it} for each slot the core and the parts of these modes, with the parts they depend
-    on, declare. A part that cannot be read here declares nothing anyone can trust, so then every core slot counts."""
+def needed_by(parts):
+    """{slot: whether a part needs it} for each slot the core and these parts, with the parts they depend on,
+    declare. A part that cannot be read here declares nothing anyone can trust, so then every core slot counts."""
     import setup
-    parts = setup.installed_parts()
+    shipped = setup.installed_parts()
     try:
         texts = [(CORE / 'module.md').read_text(encoding='utf-8')] + [
-            (parts[name] / 'module.md').read_text(encoding='utf-8') for name in setup.needs(f'mode-{m}' for m in modes)]
+            (shipped[name] / 'module.md').read_text(encoding='utf-8') for name in setup.needs(parts)]
     except (KeyError, OSError):
         return dict.fromkeys(SLOTS, True)
     out = {}
@@ -113,9 +113,9 @@ def team_names(ws):
 
 
 def used(ws):
-    """{slot: whether it is needed} for each slot the workspace uses: those the core and the parts of its modes declare,
+    """{slot: whether it is needed} for each slot the workspace uses: those the core and the parts it lists declare,
     and each slot the team declares itself, which it needs."""
-    out = needed_by(common.listed(common.config(ws), 'modes'))
+    out = needed_by(common.chosen_parts(common.config(ws)))
     out.update(dict.fromkeys(team_names(ws), True))
     return out
 

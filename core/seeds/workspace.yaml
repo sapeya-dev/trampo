@@ -175,4 +175,9 @@ colours:
     - money | red | green | Does the change move money?
     - revertible | green | amber | Can the change be reverted?
 
-modes: []
+# The parts this workspace uses, by their folder names under modules/: mode-card, mode-run, runbooks, planning, ... The
+# core is always on and never listed. Setup writes each chosen part and every part it depends on. A part's skills check
+# this list first: one it leaves out stops and says how to turn the part on, and a person adds the line. An empty list
+# turns nothing off. The older `modes:` (card, run, ...) is still read for the slots while `parts:` is not here, but it
+# turns no skill off; when both are here, a `parts:` list with a name in it wins.
+parts: []

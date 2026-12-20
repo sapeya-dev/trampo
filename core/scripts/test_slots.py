@@ -1221,7 +1221,7 @@ def seeded(ws, modes, *filled, extra=''):
     for mode in modes:
         shutil.copytree(ROOT / f'modules/mode-{mode}/seeds', ws, dirs_exist_ok=True)
     text = (ws / 'workspace.yaml').read_text().replace('approvers: []', 'approvers:\n  - Robin Vale').replace('<IANA zone, e.g. Europe/Paris>', 'Europe/Paris')
-    (ws / 'workspace.yaml').write_text(text.replace('modes: []', 'modes:\n' + ''.join(f'  - {m}\n' for m in modes)) + extra)
+    (ws / 'workspace.yaml').write_text(text.replace('parts: []', 'parts:\n' + ''.join(f'  - mode-{m}\n' for m in modes)) + extra)
     (ws / 'slots').mkdir(exist_ok=True)
     for name in filled:
         shutil.copy(MOCK, ws / 'slots' / name)
@@ -1267,7 +1267,7 @@ class UsedSlots(unittest.TestCase):
         notes = []
         self.assertEqual(slot_contract.check(self.ws, notes=notes), [])
         self.assertTrue(any(n.startswith('tracker:') and 'not filled in' in n for n in notes), notes)
-        (self.ws / 'workspace.yaml').write_text((self.ws / 'workspace.yaml').read_text().replace('  - adhoc\n', '  - card\n'))
+        (self.ws / 'workspace.yaml').write_text((self.ws / 'workspace.yaml').read_text().replace('  - mode-adhoc\n', '  - mode-card\n'))
         self.assertTrue(any(p.startswith('tracker list: exit 3') for p in slot_contract.check(self.ws)))
 
     def test_a_workspace_that_does_not_use_findings_passes_both_checks_with_no_findings_adapter(self):

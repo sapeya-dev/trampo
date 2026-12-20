@@ -15,17 +15,20 @@ approval, as protocols/gates.md says, and this command refuses.
 
 ANSWERS is a file in the workspace.yaml subset:
   team: <name>                 storage: git | files        branch: main        remote: <address of the shared repository>
-  approvers: (list)            modes: (list)                repositories: (list)
+  approvers: (list)            parts: (list)                repositories: (list)
   gated_commands: (name: pattern)                           backstops: (name: what stops it outside the assistant)
   outside: ask-first           slots: mock | stub           mock_home: <shared folder of the mock>
   rules: (list, the team's own rules, in their words)
-  findings: <a ready-made findings setup, one of core/findings/*.yaml: only when the chosen modes use the findings slot>
+  findings: <a ready-made findings setup, one of core/findings/*.yaml: only when the chosen parts use the findings slot>
   telemetry: <the address of the team's own collector, only on the person's yes; anything else leaves it off>
   people_hours: / agent_hours: / release_days:  see core/seeds/workspace.yaml; the working week, 09:00 to 17:00, and agents following it, when left out
   timezone: <an IANA zone, such as Europe/Paris; the machine's own when left out, and asked for when it names none>
   your_name: <the name of the person running setup, read only when the machine has no git user name>
   setup: lite                  one person, card mode with runbooks: only team, approvers (the person at the keyboard)
                                and repositories (folders on this machine) are read; the rest is set as LITE says below
+parts: names the parts under modules/ the team starts with (mode-card, runbooks, ...); the core is always on. The older
+modes: (card, run, ...) is read when parts: is not given. The workspace lists each chosen part and every part it
+depends on.
 The sitting is read from the runtime's own variable, or --session.
 """
 import json
@@ -129,7 +132,8 @@ def lite(a):
     if away:
         raise Refused(f'{shown(str(away[0]), 120)} is not a folder on this machine: lite names each code repository by the full path '
                       'of the folder it is kept in here')
-    a.update(storage='git', branch='main', modes=['card'], outside='ask-first', rules=[])
+    a.update(storage='git', branch='main', parts=[*LITE_PARTS, *(p for p in LITE_EXTRAS if p in installed_parts())],
+             outside='ask-first', rules=[])
     return a
 
 
@@ -172,14 +176,19 @@ def answers_of(path):
         a = lite(a)
     a['storage'] = a.get('storage') or 'git'
     a['branch'] = str(a.get('branch') or 'main')
-    for key in ('approvers', 'modes', 'repositories', 'rules'):
+    for key in ('approvers', 'repositories', 'rules'):
         a[key] = common.listed(a, key)
+    a['parts'] = [p for p in common.chosen_parts(a) if p != 'core']
     for key in ('gated_commands', 'backstops'):
         a[key] = a[key] if isinstance(a.get(key), dict) else {}
-    chosen = [f'mode-{m}' for m in a['modes'] if f'mode-{m}' in installed_parts()]
-    missing = lacking(chosen)
+    shipped = installed_parts()
+    unknown = [p for p in a['parts'] if p not in shipped]
+    if unknown:
+        raise Refused(f"{shown(unknown[0], 40)!r} is not a part of this install: one of {', '.join(sorted(shipped))}")
+    missing = lacking(a['parts'])
     if missing:
-        raise Refused(f"the chosen modes need {', '.join(missing)}, and this install lacks them. " + install_line(missing))
+        raise Refused(f"the chosen parts need {', '.join(missing)}, and this install lacks them. " + install_line(missing))
+    a['parts'] = sorted(needs(a['parts']))
     if a['storage'] not in ('git', 'files'):
         raise Refused(f"storage is git or files, not {shown(a['storage'], 30)!r}")
     if not a.get('team') or not a['approvers']:
@@ -198,8 +207,8 @@ def answers_of(path):
             raise Refused(hours.problem(a, key))
     a['findings'] = str(a.get('findings') or '').strip()
     ready = sorted(f.stem for f in READY.glob('*.yaml'))
-    if a['findings'] and 'findings' not in slot.needed_by(a['modes']):
-        raise Refused('a findings setup is for a team that fills the findings slot, and the chosen modes use no findings slot: '
+    if a['findings'] and 'findings' not in slot.needed_by(a['parts']):
+        raise Refused('a findings setup is for a team that fills the findings slot, and the chosen parts use no findings slot: '
                       'leave findings: out')
     if a['findings'] and a['findings'] not in ready:
         raise Refused(f"{shown(a['findings'], 40)!r} is not a ready-made findings setup: one of {', '.join(ready)}")
@@ -269,7 +278,7 @@ def remote_state(ws, a):
 
 
 def slots_line(a):
-    use = slot.needed_by(a['modes'])
+    use = slot.needed_by(a['parts'])
     said = [f"{', '.join(s for s in use if use[s] is needed)} {word}" for needed, word in ((True, 'needed'), (False, 'optional'))
             if needed in use.values()]
     return (f"Slots the chosen ways of working use ({'; '.join(said)}): "
@@ -290,7 +299,7 @@ def summary(ws, a):
     lines += [f"  - {g}" + (f" (what stops it outside the assistant: {a['backstops'][g]})" if a['backstops'].get(g) else
                             ' (nothing stops it outside the assistant yet)') for g in a['gated_commands']] or ['  - none yet']
     lines += [f"A file change outside the workspace waits for an approver: {'yes' if a.get('outside') == 'ask-first' else 'no'}",
-              f"Ways of working to start with: {', '.join(a['modes']) or 'none chosen'}",
+              f"Parts to start with (the core is always on): {', '.join(a['parts']) or 'none chosen'}",
               f"The team's code repositories: {', '.join(a['repositories']) or 'none listed'}",
               slots_line(a),
               *([f"The findings setup to start from: {a['findings']}, written to findings/{a['findings']}.yaml"
@@ -379,7 +388,7 @@ def write_control_files(ws, a):
     text = re.sub(r'(?m)^branch:.*$', f"branch: {a['branch']}", text)
     text = re.sub(r'(?m)^timezone: <[^>]*>', f"timezone: {a['timezone']}", text)
     text = re.sub(r'(?m)^core_version:.*$', f'core_version: {common.core_version()}', text)
-    for key in ('approvers', 'repositories', 'modes'):
+    for key in ('approvers', 'repositories', 'parts'):
         text = re.sub(rf'(?m)^{key}: \[\]\n', lambda m: block(key, a[key]), text)
     for key in hours.DEFAULTS:
         if a.get(key):
@@ -411,7 +420,7 @@ def write_control_files(ws, a):
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(top / rel, dst)
     (ws / 'slots').mkdir(exist_ok=True)
-    for name in slot.needed_by(a['modes']):
+    for name in slot.needed_by(a['parts']):
         f = ws / 'slots' / name
         if a.get('slots') == 'mock':
             shutil.copy2(CORE / 'mocks' / 'slot', f)

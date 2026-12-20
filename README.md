@@ -212,7 +212,7 @@ The next session, by anyone, reads what this one wrote. More in [How it works](d
   person accepts. [Controllers and agents](docs/wiki/Controllers-and-agents.md)
 - [ ] **Unattended delivery for low-risk work.** [Roadmap](ROADMAP.md)
 
-Every part ships in the one plugin; a workspace uses the modes its setup chose. A tracker, a chat tool, a code host, monitoring, an evidence store, the team's
+Every part ships in the one plugin; a workspace uses the parts its setup chose (`parts:` in `workspace.yaml`). A tracker, a chat tool, a code host, monitoring, an evidence store, the team's
 findings and a package's published versions are seven core slots the team fills with its own programs; until then each slot is a stub and the assistant
 asks a person to do that step. A workspace uses only the slots its parts declare, and a team may declare a slot of its own.
 [The parts](docs/wiki/The-parts.md) and [Slots and adapters](docs/wiki/Slots-and-adapters.md) say what each part

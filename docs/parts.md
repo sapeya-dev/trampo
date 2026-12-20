@@ -17,7 +17,7 @@ needs.
 | practices | nothing | reproduce-first, code-principles, watch-change, grill-me; no slot, no other part |
 
 Each part's `module.md` declares the slot verbs it calls, needed or optional, and a workspace uses only the slots
-the core and its modes' parts declare. A part that needs a slot works against the mock until the team fills the slot. A part never reaches an outside system except through a slot.
+the core and the parts it lists under `parts:` declare. A part that needs a slot works against the mock until the team fills the slot. A part never reaches an outside system except through a slot.
 
 The planning and practices parts need not even the core: install either one alone. They ship only skills a mode calls as a step, so the modes that call them need them.
 
