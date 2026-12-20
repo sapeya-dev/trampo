@@ -427,12 +427,8 @@ UNMODELLED = re.compile(r"\\|\$'")
 OUTPUT_OPTION = re.compile(r'\s--outp[a-z]*(?:=|\s)')
 
 
-def write_texts(cmd):
-    """The command as a check on what it writes reads it: each part as typed and as the shell splits it into words,
-    so a name spelled with quotes or backslashes inside it is still the name, and each heredoc body it keeps, whole.
-    Left out: a part outside a heredoc body that only reads or prints to the screen and runs nothing, and the body of
-    a heredoc with a quoted delimiter fed to cat or tee on a line where every other part is on a short list of
-    programs that run nothing they are given, or fed to a commit as its message on a line that writes no file."""
+def heredoc_data(cmd):
+    """A test of a HEREDOC match of cmd: whether its body is data that no program on the line runs."""
     bare = HEREDOC.sub(lambda m: m.group(1) + m.group(4), cmd)
     piped = bool(PIPED_TO_A_RUNNER.search(bare))
     inert = not UNMODELLED.search(bare) and not piped and not RUNS_TEXT.search(bare) and all(INERT_PART.search(s) for s in segments(bare))
@@ -440,14 +436,27 @@ def write_texts(cmd):
     message_only = (not piped and not RUNS_TEXT.search(bare) and len(HEREDOC.findall(cmd)) == 1
                     and all(INERT_PART.search(s) or COMMIT.search(s) for s in segments(bare))
                     and not any(WRITES_FILE.search(UNQUOTED(s)) or re.match(r'\s*tee\b', s) for s in segments(bare)))
+    # an opener inside a string an earlier line opened is no heredoc, so that string's substitutions run
+    masks = (quoted(cmd)[0], plain_quoted(cmd)[0])
 
     def data(m):
         body = m.group(0).split('\n')[1:-1]
         fed = segments(m.group(1))[-1] + m.group(4)
+        at = m.start() + len(m.group(1))
         return (m.group(2) and re.match(r'(?:$|[\s<>|;&])', m.group(4)) and not re.search(r'''["'#]|<<|<$''', m.group(1))
+                and not any(mask[at] for mask in masks) and not comment_or_open_quote(m.group(1) + m.group(4))
                 and not any(line.strip() == m.group(3) for line in body)
                 and (inert and re.search(r'^\s*(?:cat|tee)\b', fed) or message_only and COMMIT.search(fed)))
+    return data
 
+
+def write_texts(cmd):
+    """The command as a check on what it writes reads it: each part as typed and as the shell splits it into words,
+    so a name spelled with quotes or backslashes inside it is still the name, and each heredoc body it keeps, whole.
+    Left out: a part outside a heredoc body that only reads or prints to the screen and runs nothing, and the body of
+    each heredoc heredoc_data reads as data."""
+    data = heredoc_data(cmd)
+    piped = bool(PIPED_TO_A_RUNNER.search(HEREDOC.sub(lambda m: m.group(1) + m.group(4), cmd)))
     shell, bodies, at = [], [], 0
     for m in HEREDOC.finditer(cmd):
         shell += [cmd[at:m.start()], m.group(1) + m.group(4)]

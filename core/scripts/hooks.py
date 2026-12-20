@@ -1245,11 +1245,23 @@ def shell_leak(cmd, cwd):
     return next(filter(None, (shell_leak(body, cwd) for body in inner if body != cmd)), None)
 
 
+def data_bodies_muted(cmd):
+    """cmd with the substitution marks taken out of each heredoc body that is data: bash never expands those."""
+    data = shellread.heredoc_data(cmd)
+
+    def mute(m):
+        if not data(m):
+            return m.group(0)
+        head, body = m.group(0).split('\n', 1)
+        return head + '\n' + re.sub(r'[$<>](?=\()|`', ' ', body)
+    return shellread.HEREDOC.sub(mute, cmd)
+
+
 def secret_what(tool, given, cwd):
     """What a call would print that holds a secret, or None. Read from the call's text, never from its output."""
     cmd = shell_text(tool, given)
     if cmd:
-        return shell_leak(cmd, cwd)
+        return shell_leak(data_bodies_muted(cmd), cwd)
     low = tool.lower().rsplit('__', 1)[-1]
     path = normal_path(given.get('file_path') or given.get('path'), cwd) if isinstance(given, dict) else None
     if low in ('read', 'ctx_execute_file') and path and secret_path(path):
