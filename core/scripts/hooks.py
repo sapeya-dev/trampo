@@ -285,14 +285,18 @@ def stub_why(ws, cmd, path, cwd):
     return said if named and shellread.shell_write(cmd, [f'(?i:{n})' for n in named], raw=True) else None
 
 
+def script_note(named):
+    return ('. This line runs an interpreter with a write call, and an interpreter on this line could write any file the '
+            'line names, so the call is refused whatever the rest of it does. If the interpreter writes another file, run '
+            f'it and the command that names {named} as separate calls')
+
+
 def ledger_why(ws, cmd, path):
     if (path and inside(path, Path(ws) / 'telemetry' / 'events')) or (cmd and shellread.shell_write(cmd, [LEDGER_FILE], raw=True)):
         why = ('the session ledger is written only by event.py and by the hooks that read a person\'s yes: a line a session '
                'wrote itself, an approve line most of all, would be a yes it gave itself. Read it, never write it')
         if cmd and shellread.interpreter_only(cmd, [LEDGER_FILE], raw=True):
-            why += ('. This line runs an interpreter with a write call, and an interpreter on this line could write any file '
-                    'the line names, so the call is refused whatever the rest of it does. If the interpreter writes another '
-                    'file, run it and the command that names the ledger as separate calls')
+            why += script_note('the ledger')
         return why
     return None
 
@@ -366,11 +370,12 @@ REF_WORDS = r'''(?i:(?<![\w.-])(?:\.git/(?:refs/|packed-refs|config)|refs/(?:rem
 
 
 def store_write(ws, cwd, cmd, path):
-    """Whether the call writes a ref, the packed refs or git's config: in a `.git` folder, or in the folder the
-    workspace's or this checkout's worktrees share, wherever it is kept and however the path to it is spelled."""
+    """(a write form, an interpreter on the line) by which the call writes a ref, the packed refs or git's config: in a
+    `.git` folder, or in the folder the workspace's or this checkout's worktrees share, wherever it is kept and however
+    the path to it is spelled."""
     runs = shellread.write_texts(cmd) if cmd and not path else ''
     if not re.search(r'(?i)refs|config', runs or str(path or '')):
-        return False
+        return False, False
     found = [common.git(f, 'rev-parse', '--path-format=absolute', '--git-common-dir') for f in (ws, cwd)]
     stores = [d for ok, d in found if ok and d]
 
@@ -379,9 +384,9 @@ def store_write(ws, cwd, cmd, path):
         return bool(re.search(REF_WORDS + '$', p)) or any(
             (rel := within(p, s)) is not None and STORE_FILE.fullmatch(rel.as_posix()) for s in stores)
     if path:
-        return kept(str(path))
+        return kept(str(path)), False
     # a part that only reads, such as a grep filtering a commit's output, names a ref file as a pattern, not a target
-    return shellread.shell_write(runs, [REF_WORDS, *(re.escape(t) for t in PATH_WORD.findall(runs) if kept(t))], raw=True)
+    return shellread.write_rules(runs, [REF_WORDS, *(re.escape(t) for t in PATH_WORD.findall(runs) if kept(t))], raw=True)
 
 
 def team_copy_why(ws, data, cmd, path, cwd):
@@ -389,7 +394,10 @@ def team_copy_why(ws, data, cmd, path, cwd):
     team agreed from that branch; a shared folder has no origin and is not asked."""
     if common.storage_of(ws) != 'git':
         return None
-    did = (cmd and shellread.moves_team_copy(cmd)) or (store_write(ws, cwd, cmd, path) and "it writes into git's refs or config")
+    did = cmd and shellread.moves_team_copy(cmd)
+    if not did:
+        form, script = store_write(ws, cwd, cmd, path)
+        did = (form or script) and "it writes into git's refs or config" + ('' if form else script_note('the ref file'))
     if not did:
         return None
     why = ask(ws, data, TEAM_COPY, TEAM_COPY, cmd or '', subject=subject_of_active(ws, data), path=str(path or ''))
