@@ -894,31 +894,59 @@ def drop_allowed(f, lens, areas, marks):
     return severity.RANKS[rank] in ('medium', 'low') and intended_allowed(f, areas, marks)
 
 
-def merged_duplicates(findings):
-    """(the findings with same-run duplicates merged, how many copies went): findings that name the same path, overlapping
-    lines and the same category are one finding reported by several lenses, so they post once, at the highest severity any
-    lens gave it, naming every lens that found it. The kept copy is that lens's own, so its cited lines and quote stay as
-    written. A finding whose lines do not read as a range merges with nothing."""
+def merged_duplicates(findings, table):
+    """(the findings with same-run duplicates merged, how many copies went): copies of one finding post once, naming every
+    lens that found it and, in also_titles, the title of any copy whose title differs from the kept copy's. Two findings are
+    copies only when they name the same path and category and either the same first line, or overlapping lines under the same
+    title once case and punctuation are set aside, so distinct findings of one category whose lines overlap still post apart.
+    A security finding merges with nothing. The kept copy is the worst severity `table`, the mapping the evidence check
+    ranked with, can read: a severity no table reads (none, a number, an unmapped word) never beats a read one, and the kept
+    copy's cited lines and quote stay as written. A finding whose lines do not read as a range merges with nothing."""
     slug = lambda w: re.sub(r'[\s_]+', '-', str(w or '').strip().lower())
-    rank = lambda f: severity.rank(f.get('severity'), severity.table(None, review_check.CODE), set()) \
-        if isinstance(f.get('severity'), str) else 0
-    span = lambda f: (f.get('line'), f.get('end_line', f.get('line')))
-    out, gone = [], 0
+    title = lambda f: re.sub(r'[\W_]+', ' ', str(f.get('title') or '').casefold()).strip()
+    span = lambda f: (f.get('line'), f.get('line') if f.get('end_line') is None else f.get('end_line'))
+
+    def rank(f):
+        word = severity.word(f.get('severity'))
+        read = word if word in severity.RANKS else table.get(word)
+        return severity.RANKS.index(read) if read in severity.RANKS else len(severity.RANKS)
+
+    def copies(one, other):
+        first, last = span(one)
+        start, end = span(other)
+        if slug(one.get('category')) == 'security' or slug(other.get('category')) == 'security':
+            return False
+        if pnorm(one.get('path')) != pnorm(other.get('path')) or slug(one.get('category')) != slug(other.get('category')):
+            return False
+        if not all(type(n) is int for n in (first, last, start, end)) or first > last or start > end:
+            return False
+        return first == start or (first <= end and start <= last and title(one) and title(one) == title(other))
+
+    out, members, gone = [], [], 0
     for f in findings:
-        first, last = span(f)
-        plain = all(type(n) is int for n in (first, last)) and first <= last
-        at = next((i for i, kept in enumerate(out) if plain and pnorm(kept.get('path')) == pnorm(f.get('path'))
-                   and slug(kept.get('category')) == slug(f.get('category'))
-                   and all(type(n) is int for n in span(kept)) and span(kept)[0] <= last and first <= span(kept)[1]), None)
+        at = next((i for i, group in enumerate(members) if any(copies(f, member) for member in group)), None)
         if at is None:
             out.append(f)
+            members.append([f])
             continue
         gone += 1
+        members[at].append(f)
         kept = out[at]
-        lenses = kept.get('lenses') or [kept['lens']]
-        if f['lens'] not in lenses:
+        lenses = kept.get('lenses') or ([kept['lens']] if kept.get('lens') else [])
+        if f.get('lens') and f['lens'] not in lenses:
             lenses = [*lenses, f['lens']]
-        out[at] = {**(f if rank(f) < rank(kept) else kept), 'lenses': lenses}
+        titles = kept.get('merged_titles') or [kept.get('title')]
+        if f.get('title') not in titles:
+            titles = [*titles, f.get('title')]
+        out[at] = {**(f if rank(f) < rank(kept) else kept), 'lenses': lenses, 'merged_titles': titles}
+    for i, f in enumerate(out):
+        if 'merged_titles' in f:
+            seen, also = set(), []
+            for t in f['merged_titles']:
+                if isinstance(t, str) and t.strip() and title({'title': t}) != title(f) and title({'title': t}) not in seen:
+                    seen.add(title({'title': t}))
+                    also.append(t)
+            out[i] = {**{k: v for k, v in f.items() if k != 'merged_titles'}, **({'also_titles': also} if also else {})}
     return out, gone
 
 
@@ -929,9 +957,9 @@ def verified(findings, hosted, sections, marks):
     quote (12 characters or more) is in the added lines of that file, in the hunk nearest the cited lines and within 20 lines
     of them, or in one acceptance criteria section. As pre-existing: no line from the first cited to the last is added or beside
     a removal in the code host's diff, which must be there. Either kind also needs drop_allowed. Any other drop leaves the
-    finding in. A finding in no known lens is
-    kept as general and counted, a security one in the security lens. Only an entry that is not a dict is set aside. What
-    stays is then merged across lenses (merged_duplicates), so copies of one finding take one place under the comment cap."""
+    finding in. A finding in no known lens is kept as general and counted, a security one in the security lens. Only an
+    entry that is not a dict is set aside. Copies are not merged here: each one is judged on its own evidence first, and
+    merged_duplicates runs after that check."""
     slug = lambda w: re.sub(r'[\s_]+', '-', str(w or '').strip().lower())
     added, touched, spans = scanned(hosted) if hosted is not None else ({}, {}, {})
     touched_files = {pnorm(e[1]) for e in review_check.walk(hosted or '') if e[0] == 'file'}
@@ -975,10 +1003,7 @@ def verified(findings, hosted, sections, marks):
         else:
             refused += 1
             keep.append(f)
-    keep, duplicates = merged_duplicates(keep)
     out = ['Lens review: three finders, the security pass and a verifier.']
-    out += [f'{duplicates} duplicate finding{"s" * (duplicates > 1)} from several lenses '
-            f'{"were" if duplicates > 1 else "was"} merged into one before the comment cap.'] if duplicates else []
     out += [f"The verifier dropped {' and '.join(f'{n} as {k}' for k, n in gone.items())}."] if gone else []
     out += [f'The code refused {refused} drop{"s" * (refused > 1)}, so the finding{"s" * (refused > 1)} stand{"s" * (refused == 1)}.'] if refused else []
     out += [f'{unnamed} finding{"s" * (unnamed > 1)} named no known lens and {"were" if unnamed > 1 else "was"} read as general.'] if unnamed else []
@@ -1028,16 +1053,31 @@ def checked(ws, rec, findings, diff, labels, now, hold=False):
     rec['proved_at'] = rec.get('head') if proved else None
     if gap:
         data = {**data, 'findings': [*data.get('findings', []), gap]}
-    rows, keep = review_check.check(data, rec['tree'], diff, before, POST_CAP, rules, severity.table(ws, review_check.CODE), labels,
-                                    trusted=(gap,) if gap else ())
+    table = severity.table(ws, review_check.CODE)
+    # a lens review merges copies only after check has judged each one, so check runs with no cap and the cap is applied
+    # to the merged findings below; a refused copy then cannot take a valid one down with it
+    cap = len(data.get('findings', [])) if rec.get('reviewer') == 'lens' else POST_CAP
+    rows, keep = review_check.check(data, rec['tree'], diff, before, cap, rules, table, labels,
+                                    trusted=(gap,) if gap else ()))
     # the worker read the change's own text, which can lead it to leave a file or a secret out of the diff it hands over
     secrets = review_check.secrets(hosted or '')
     values = [s[3] for s in secrets + review_check.secrets(diff)]
     data, rows = without(data, values), [(i, without(f, values), why) for i, f, why in rows]
+    kept, duplicates = [f for i, f, _ in rows if i in keep], 0
+    if rec.get('reviewer') == 'lens':
+        kept, duplicates = merged_duplicates(kept, table)
+        # the cap as check applies it: worst first on the same key, a security finding posted past it and the gap
+        # taking no place in the ranking
+        order = sorted((i for i, f in enumerate(kept) if f.get('category') != GAP),
+                       key=lambda i: (*severity.key(kept[i].get('severity'), review_check.goal(kept[i]), table, labels), i))
+        post = set(order[:POST_CAP]) | {i for i, f in enumerate(kept) if f.get('category') in ('security', GAP)}
+        kept = [f for i, f in enumerate(kept) if i in post]
+        lens_said += [f'{duplicates} duplicate finding{"s" * (duplicates > 1)} from several lenses '
+                      f'{"were" if duplicates > 1 else "was"} merged into one after the evidence check, before the comment cap.'] \
+            if duplicates else []
     earlier = {(p['path'], p.get('category')) for p in rec.get('posted', {}).values()}
-    rec['again'] = sum(1 for _, f, why in rows if (why or '').startswith('duplicates an open finding')
-                       or (why == 'KEEP' and f.get('category') != GAP and (f.get('path'), f.get('category')) in earlier))
-    kept = [f for i, f, _ in rows if i in keep]
+    rec['again'] = sum(1 for _, f, why in rows if (why or '').startswith('duplicates an open finding')) \
+        + sum(1 for f in kept if f.get('category') != GAP and (f.get('path'), f.get('category')) in earlier)
     held = [f for f in kept if hold and f.get('category') not in ('security', GAP)]
     kept = [f for f in kept if f not in held]
     unchecked = [f"Unchecked security finding, dropped by the evidence rules: {shown(f.get('title'), 120)} "
@@ -1053,10 +1093,11 @@ def checked(ws, rec, findings, diff, labels, now, hold=False):
     unlinked = [t for t in (rec.get('unlinked'), f"QA proof was not checked: {rec['unchecked']}." if rec.get('unchecked') else None) if t]
     lens_said += [rec['notice']] if rec.get('notice') else []
     summary = (f"Reviewed at {shown(data.get('head_commit'), 40)}: {shown(data.get('summary'), 1500)} Posted {len(kept)} of "
-               f"{len(rows)} findings.{holding} {' '.join(unchecked + passed + unlinked + lens_said)} This is not an approval.")
+               f"{len(rows) - duplicates} findings.{holding} {' '.join(unchecked + passed + unlinked + lens_said)} This is not an approval.")
     lensed = lambda f: f" Lens: {', '.join(f.get('lenses') or [f['lens']])}." if rec.get('reviewer') == 'lens' and f.get('lens') else ''
+    also = lambda f: f" Also reported as: {'; '.join(shown(t, 160) for t in f['also_titles'])}." if f.get('also_titles') else ''
     paragraphs = [f"severity: {said(f)}\n{shown(f.get('category'), 30)}: {shown(f.get('title'), 160)}. "
-                  f"{shown(f.get('body'), 1200)}{lensed(f)} ({shown(f.get('path'), 160)}:{f['line']})" for f in kept] + found
+                  f"{shown(f.get('body'), 1200)}{also(f)}{lensed(f)} ({shown(f.get('path'), 160)}:{f['line']})" for f in kept] + found
     rec['paths'] = sorted(review_check.changed(diff))
     remember = {f"{f['path']}:{f['line']}": {'path': f['path'], 'line': f['line'], 'category': f.get('category'),
                                              'quote': f.get('evidence_quote', ''), 'head': rec.get('head'), 'keys': [] if f.get('category') == GAP else cited(rec, f)}
