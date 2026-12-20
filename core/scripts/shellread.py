@@ -136,8 +136,10 @@ def live(cmd):
 
 
 INTERPRETER = re.compile(r'(?<![\w./-])(?:python[\d.]*|node|ruby|perl|osascript)\b')
-WRITE_API = re.compile(r'''open\([^)]*,\s*(?:mode\s*=\s*)?['"](?:[wax]|r\+)|\.open\(\s*['"][wax]|write_(?:text|bytes)|(?:append|write)FileSync|'''
-                       r'createWriteStream|shutil\.(?:copy|move)|os\.(?:open|rename|replace)')
+WRITE_API = re.compile(r'''open\([^)]*,\s*(?:mode\s*=\s*)?['"](?:[wax]|r\+)|\.open\(\s*['"][wax]|write_(?:text|bytes)|'''
+                       r'''(?:append|write|copy)File(?:Sync)?\b|createWriteStream|shutil\.(?:copy|move)|os\.(?:open|rename|replace)|'''
+                       r'''\b(?:File|IO)\.(?:bin)?write\b|\bFile\.new\([^)]*,\s*['"][wa]|'''
+                       r'''\bopen\s*\(?\s*(?:my\s+)?[$\w]+\s*,\s*['"](?:\+?>|\+<)''')
 END = r'''["']?(?=$|[\s;&|)])'''
 TOKEN = r'''["']?[^\s;&|<>"']*'''
 
@@ -350,7 +352,8 @@ def write_rules(cmd, names, raw=False, by_target=False):
              rf'(?<![\w-])(?:sed|perl)\b{seg}\s-\w*i{seg}\s{target}',
              rf'(?<![\w-])(?:cp|mv|install|rsync|ln|dd)\b{seg}\s(?:of=)?{target}\s*(?:$|[;&|\n)])',
              rf'(?<![\w-])truncate\b{seg}\s{target}',
-             rf'>&\s*{target}', rf'\s--outp[a-z]*(?:=|\s+){target}')
+             rf'>&\s*{target}', rf'\s--outp[a-z-]*(?:=|\s+){target}',
+             rf'(?<![\w-])(?:curl|wget)\b{seg}\s-[a-zA-Z]*[oO]\s*{target}')
     named = re.search(rf'''["'][^\s"']*{name}["']''', cmd) if by_target else True
     return any(re.search(f, cmd, re.M) for f in forms), bool(named and INTERPRETER.search(cmd) and WRITE_API.search(cmd))
 

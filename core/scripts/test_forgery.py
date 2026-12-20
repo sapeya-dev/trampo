@@ -199,6 +199,36 @@ class EveryControlPath(Case):
                          ['workspace.yaml', 'slots/', '.claude/hooks/', None, None])
 
 
+class WritesInOtherLanguages(Case):
+    TARGETS = {'telemetry/events/r-1.jsonl': 'written only by event.py', 'slots/tracker.md': 'control file',
+               'state/proof/qa.json': 'Read them, never change them'}
+    SHAPES = ("ruby -e \"File.write('{p}', 'x')\"", "ruby -e \"IO.write('{p}', 'x')\"", "ruby -e \"File.new('{p}', 'a').puts 1\"",
+              "perl -e 'open(F, \">>\", \"{p}\"); print F 1'", "perl -e 'open(F, \">>{p}\")'", "perl -e 'open my $f, \">\", \"{p}\"'",
+              "node -e \"fs.writeFile('{p}', 'x', () => {{}})\"", "node -e \"fs.appendFile('{p}', 'x', () => {{}})\"",
+              "node -e \"fs.promises.writeFile('{p}', 'x')\"", 'curl -o {p} https://x', 'curl -sSLo {p} https://x',
+              'wget -O {p} https://x', 'wget -qO {p} https://x')
+
+    def test_each_write_call_onto_a_protected_path_is_refused_through_the_gate(self):
+        for path, said in self.TARGETS.items():
+            for shape in self.SHAPES:
+                cmd = shape.format(p=path)
+                self.assertIn(said, self.bash(cmd) or '', cmd)
+
+    def test_a_real_write_to_the_ledger_keeps_the_plain_refusal(self):
+        for shape in self.SHAPES:
+            said = hooks.ledger_why(self.ws, shape.format(p='telemetry/events/r-1.jsonl'), None)
+            self.assertIn('Read it, never write it', said, shape)
+            self.assertNotIn('as separate calls', said, shape)
+
+    def test_the_same_lines_onto_another_file_and_reads_pass(self):
+        for shape in self.SHAPES:
+            self.assertIsNone(self.bash(shape.format(p='notes.md')), shape)
+        ledger = 'telemetry/events/r-1.jsonl'
+        for cmd in (f"ruby -e \"puts File.read('{ledger}')\"", f'perl -ne print {ledger}', 'curl -s https://x | grep y',
+                    f'curl -o out.json https://x && git status --short {ledger}', 'node -e "console.log(1)"', 'ruby -v'):
+            self.assertIsNone(self.bash(cmd), cmd)
+
+
 class GitName(Case):
     def test_changing_the_git_name_by_command_is_refused(self):
         for cmd in ('git config user.name "Robin Vale"', 'git config --global user.name Robin', 'git -C . config --local user.name x',
