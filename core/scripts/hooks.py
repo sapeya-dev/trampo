@@ -1298,11 +1298,37 @@ def _mode_or_block(ws, name):
         return 'block'
 
 
+def guarded(ws, name, check):
+    """One gate check run alone. A check that raises says nothing, so the checks after it still decide; its name and the
+    exception's class are logged, never the call."""
+    try:
+        return check()
+    except Exception as e:
+        if ws:
+            common.hook_log(ws, {'hook': 'gate', 'skipped': name, 'error': type(e).__name__})
+        return None
+
+
+def first(ws, checks):
+    """The first reason a list of (name, check) gives, each check run only when every one before it gave none."""
+    for name, check in checks:
+        why = guarded(ws, name, check)
+        if why:
+            return why
+    return None
+
+
+PUSH_BYPASS = ('this push skips git\'s own hooks, where the team\'s boundary check runs, or sets a variable that moves the runtime\'s or git\'s own configuration. '
+               'Push plainly; if the check refuses, fix what it names or hand it to an approver')
+PIPED_PUSH = ('this push, or the pre-push check run by hand, is piped into another program, and the shell then reports that program\'s exit status, '
+              'so a refusal does not stop the line. Redirect the output to a file and read it in a second call, or run `set -o pipefail` first')
+
+
 def gate_why(data):
     """Why this tool call must not run yet, or None."""
     tool, given = str(data.get('tool_name') or ''), data.get('tool_input') or {}
     cwd = data.get('cwd') or os.getcwd()
-    why = secret_why(data, cwd)
+    why = guarded(common.find_workspace(cwd), 'secret_why', lambda: secret_why(data, cwd))
     if why:
         return why
     cmd, raw = shell_text(tool, given), file_tool_path(tool, given)
@@ -1311,7 +1337,7 @@ def gate_why(data):
     path = normal_path(raw, cwd) if raw else None
     unreadable = ('this file tool names a path that does not read as one file on this machine (another host, an encoded slash, '
                   'a list or a number): write to a path spelled out in full') if raw and not path else None
-    why = read_only_why(cmd, raw, path) or declared_why(cmd, path)
+    why = first(None, [('read_only_why', lambda: read_only_why(cmd, raw, path)), ('declared_why', lambda: declared_why(cmd, path))])
     if why:
         return why
     ws = common.find_workspace(cwd) or (path and common.find_workspace(Path(path).parent)) or common.bound_workspace(cwd)
@@ -1321,18 +1347,18 @@ def gate_why(data):
         ws = common.sitting_workspace(data.get('session_id'), ws) if ws else away
     except OSError:
         pass
-    runtime = lambda: transcripts_why(cmd, path, cwd, data)
+    runtime = ('transcripts_why', lambda: transcripts_why(cmd, path, cwd, data))
     if not ws:
-        return worker_reach_why(None, data, path) or unreadable or runtime()
-    filed(ws, data.get('session_id'))
-    gated(ws, data.get('session_id'))
+        return first(None, [('worker_reach_why', lambda: worker_reach_why(None, data, path)), ('unreadable', lambda: unreadable), runtime])
+    guarded(ws, 'filed', lambda: filed(ws, data.get('session_id')))
+    guarded(ws, 'gated', lambda: gated(ws, data.get('session_id')))
     try:
         card = worker_item(ws, data)
         if card and data.get('tool_use_id'):
             event.qa_note(ws, data['tool_use_id'], card)
     except Exception as e:
         common.hook_log(ws, {'hook': 'qa-note', 'error': type(e).__name__})
-    reach = worker_reach_why(ws, data, path)
+    reach = guarded(ws, 'worker_reach_why', lambda: worker_reach_why(ws, data, path))
     if reach:
         return reach
     cfg = approval.approved_config(ws)
@@ -1348,7 +1374,7 @@ def gate_why(data):
     if guard == 'log':
         common.hook_log(ws, {'hook': 'worker-guard', 'would_block': True, 'tool': tool, 'session': data.get('session_id'),
                              'why': flagged[:200]})
-    launch = agent_launch_why(ws, data, cmd, path)
+    launch = guarded(ws, 'agent_launch_why', lambda: agent_launch_why(ws, data, cmd, path))
     launch_mode = hook_mode(ws, 'agent-launch', cfg=cfg) if launch else 'off'
     if launch_mode == 'block':
         return launch
@@ -1358,29 +1384,38 @@ def gate_why(data):
     mode = hook_mode(ws, 'gate', cfg=cfg)
     if mode == 'off':
         return None
+    team_copy = ('team_copy_why', lambda: team_copy_why(ws, data, cmd, path, cwd))
+    gated_action = ('gated_why', lambda: cmd and gated_why(ws, cfg, data, cmd))
     if away:
         # in a folder that is not the workspace's, only the team copy and the team's gated actions are its business: the
         # folder's own files, hooks and pushes are not
-        why = unreadable or runtime() or team_copy_why(ws, data, cmd, path, cwd) or (cmd and gated_why(ws, cfg, data, cmd))
+        why = first(ws, [('unreadable', lambda: unreadable), runtime, team_copy, gated_action])
         if why and mode == 'log':
             common.hook_log(ws, {'hook': 'gate', 'would_block': True, 'tool': tool, 'why': why[:200]})
             return None
         return why or None
-    why = unreadable or records_why(ws, cmd, path, tool) or ledger_why(ws, cmd, path) or runtime() or stub_why(ws, cmd, path, cwd) \
-        or (cmd and spawn_why(cmd, ws, cwd))
-    if not why and cmd and shellread.push_bypass(cmd):
-        why = ('this push skips git\'s own hooks, where the team\'s boundary check runs, or sets a variable that moves the runtime\'s or git\'s own configuration. '
-               'Push plainly; if the check refuses, fix what it names or hand it to an approver')
-    if not why and cmd and shellread.piped_push(cmd):
-        why = ('this push, or the pre-push check run by hand, is piped into another program, and the shell then reports that program\'s exit status, '
-               'so a refusal does not stop the line. Redirect the output to a file and read it in a second call, or run `set -o pipefail` first')
-    why = why or control_why(ws, data, cmd, path) or team_copy_why(ws, data, cmd, path, cwd) or (cmd and (journal_why(ws, data, cmd) or adopt_why(ws, data, cmd) or skip_close_why(ws, data, cmd) or review_yes_why(ws, data, cmd) or gated_why(ws, cfg, data, cmd))) \
-        or outside_why(ws, cfg, data, path)
+    why = first(ws, [
+        ('unreadable', lambda: unreadable),
+        ('records_why', lambda: records_why(ws, cmd, path, tool)),
+        ('ledger_why', lambda: ledger_why(ws, cmd, path)),
+        runtime,
+        ('stub_why', lambda: stub_why(ws, cmd, path, cwd)),
+        ('spawn_why', lambda: cmd and spawn_why(cmd, ws, cwd)),
+        ('push_bypass', lambda: cmd and shellread.push_bypass(cmd) and PUSH_BYPASS),
+        ('piped_push', lambda: cmd and shellread.piped_push(cmd) and PIPED_PUSH),
+        ('control_why', lambda: control_why(ws, data, cmd, path)),
+        team_copy,
+        ('journal_why', lambda: cmd and journal_why(ws, data, cmd)),
+        ('adopt_why', lambda: cmd and adopt_why(ws, data, cmd)),
+        ('skip_close_why', lambda: cmd and skip_close_why(ws, data, cmd)),
+        ('review_yes_why', lambda: cmd and review_yes_why(ws, data, cmd)),
+        gated_action,
+        ('outside_why', lambda: outside_why(ws, cfg, data, path)),
+    ])
     if why and mode == 'log':
         common.hook_log(ws, {'hook': 'gate', 'would_block': True, 'tool': tool, 'why': why[:200]})
         return None
     return why or None
-
 
 WRITERS = ('Edit', 'Write', 'MultiEdit', 'NotebookEdit')
 # hooks append these between turns, so a session cannot settle them before it stops
