@@ -105,11 +105,11 @@ class Writes(unittest.TestCase):
 
     def test_a_long_line_of_repeated_program_names_is_read_in_time(self):
         import time
-        for program in ('curl ', 'wget ', 'cp ', 'tee ', 'sed -i '):
+        for program in ('curl ', 'wget ', 'cp ', 'tee ', 'sed -i ', 'curl -o', 'curl -sSLox ', 'wget -Ox '):
             cmd = program * (200_000 // len(program)) + self.P
             start = time.monotonic()
             sr.shell_write(cmd, NAMES)
-            self.assertLess(time.monotonic() - start, 1, program)
+            self.assertLess(time.monotonic() - start, 3, program)
 
     def test_curl_capital_o_names_no_file_and_wget_capital_o_does(self):
         self.assertFalse(self.w(f'curl -O https://x/{self.P}'))

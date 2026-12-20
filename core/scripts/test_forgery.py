@@ -229,6 +229,26 @@ class WritesInOtherLanguages(Case):
             self.assertIsNone(self.bash(cmd), cmd)
 
 
+class JoinedOutputTargets(Case):
+    TARGETS = {'slots/tracker.md': 'control file', 'state/proof/qa.json': 'Read them, never change them',
+               'telemetry/events/r-1.jsonl': 'written only by event.py', '.claude/skills/deploy/SKILL.md': 'skills/deploy'}
+    SHAPES = ('curl -o{p} https://x', 'curl -sSLo{p} https://x', 'wget -O{p} https://x', 'wget -qO{p} https://x',
+              'wget -o{p} https://x', 'curl --output={p} https://x', 'wget --output-document={p} https://x',
+              'cd sub && curl -o{p} https://x')
+
+    def test_a_target_joined_to_the_output_option_is_refused_through_the_gate(self):
+        for path, said in self.TARGETS.items():
+            for shape in self.SHAPES:
+                cmd = shape.format(p=path)
+                self.assertIn(said, self.bash(cmd) or '', cmd)
+
+    def test_mentions_and_downloads_elsewhere_still_pass(self):
+        for cmd in ('grep -oslots/tracker.md notes.md', "git commit -q -m 'curl -oslots/tracker.md'", "echo 'curl -oslots/tracker.md'",
+                    'curl -O https://x/slots/tracker.md', 'curl -s https://x -o out.json', 'curl -oout.json https://x/slots/tracker.md',
+                    'wget -Oout.json https://x/slots/tracker.md', 'curl -sSLoout.json https://x && cat slots/tracker.md'):
+            self.assertIsNone(self.bash(cmd), cmd)
+
+
 class GitName(Case):
     def test_changing_the_git_name_by_command_is_refused(self):
         for cmd in ('git config user.name "Robin Vale"', 'git config --global user.name Robin', 'git -C . config --local user.name x',

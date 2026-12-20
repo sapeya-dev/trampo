@@ -340,7 +340,23 @@ def text_only(cmd, names, raw=False):
     return interpreter and not form and not write_rules(cmd, names, raw, by_target=True)[1]
 
 
+DOWNLOADER = re.compile(r'^\s*(?:\w+=\S*\s+)*(?:(?:sudo|env|command|nohup|time)\s+)*(?:\S*/)?(curl|wget)\b')
+JOINED_OUTPUT = {'curl': re.compile(r'(?<=\s)(-[a-zA-Z]*?o)(?=\S)'), 'wget': re.compile(r'(?<=\s)(-[a-zA-Z]*?[oO])(?=\S)')}
+
+
+def joined_outputs_split(cmd):
+    """The command with a download's output option and a value joined to it (`curl -sSLo<path>`) spaced apart, so a
+    name that must start a word is seen as the target it is. Only a part that runs curl or wget is changed: the same
+    words in a message or in echo text are not a download."""
+    out = []
+    for part in re.split(r'([;&|\n])', cmd):
+        m = DOWNLOADER.search(part)
+        out.append(part[:m.end()] + JOINED_OUTPUT[m.group(1)].sub(r'\1 ', part[m.end():]) if m else part)
+    return ''.join(out)
+
+
 def write_rules(cmd, names, raw=False, by_target=False):
+    cmd = joined_outputs_split(cmd)
     name = '(?:' + '|'.join(names if raw else map(re.escape, names)) + ')'
     if not re.search(name, cmd):
         return False, False
@@ -466,13 +482,13 @@ def write_texts(cmd):
     shell.append(cmd[at:])
     line = ''.join(shell)
     if UNMODELLED.search(line) or comment_or_open_quote(line):
-        return cmd + '\n' + '\n'.join(' '.join(w) for w in words(cmd))
+        return joined_outputs_split(cmd + '\n' + '\n'.join(' '.join(w) for w in words(cmd)))
     out = []
     for seg, into_pipe in zip(segments(line), feeds_a_pipe(line)):
         if piped or into_pipe or WRITES_FILE.search(UNQUOTED(seg)) or OUTPUT_OPTION.search(seg) or not ONLY_READS.search(seg) \
                 or RUNS_INSIDE.search(seg) or RUNS_TEXT.search(seg):
             out.extend([seg, *(' '.join(w) for w in words(seg))])
-    return '\n'.join(out + bodies)
+    return joined_outputs_split('\n'.join(out + bodies))
 
 
 def spoken(cmd):
