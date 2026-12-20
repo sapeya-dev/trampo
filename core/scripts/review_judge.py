@@ -347,6 +347,7 @@ def benchmark(ws, name, now):
     got, spent, why, single_big = {}, 0.0, '', 0.0
     import review_agent
     import review_check
+    import severity
     for review, findings in history:
         head = next(iter(findings.values()))[0]
         confirmed = Counter(c for _, c, label in findings.values() if label in event.PRECISE)
@@ -370,6 +371,7 @@ def benchmark(ws, name, now):
                 raised = [f for f in json.loads(Path(found).read_text(encoding='utf-8'))['findings'] if isinstance(f, dict)]
                 if kind == 'lens':
                     raised = review_agent.verified(raised, host_diff(ws, review), [], review_check.marks(ws))[0]
+                    raised = review_agent.merged_duplicates(raised, severity.table(ws, review_check.CODE))[0]
                 raised = [f.get('category') for f in raised]
             except (OSError, ValueError, KeyError, TypeError):
                 why = f'the findings file of the {kind} replay of {shown(review, 40)} could not be read'
