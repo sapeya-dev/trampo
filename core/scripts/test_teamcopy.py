@@ -188,6 +188,28 @@ class Refused(Case):
             with self.subTest(cmd):
                 self.assertIsNone(self.bash(cmd), cmd)
 
+    SCRIPT_NOTE = 'an interpreter on this line could write any file the line names'
+
+    def test_a_script_that_only_names_a_ref_file_is_refused_and_says_why(self):
+        cmd = "python3 - <<'EOF'\nopen('report.md', 'w').write('parked: grep -v packed-refs')\nEOF"
+        why = self.bash(cmd) or ''
+        self.assertIn("it writes into git's refs or config", why)
+        self.assertIn(self.SCRIPT_NOTE, why)
+        self.assertIn('needs a yes for team copy', why)
+
+    def test_a_direct_write_to_a_ref_file_keeps_the_plain_message(self):
+        for cmd in ('echo x > .git/packed-refs', "sed -i '' s/a/b/ .git/packed-refs",
+                    "python3 - <<'EOF'\nopen('a.md', 'w').write('x')\nEOF\necho x > .git/packed-refs",
+                    "python3 -c \"open('.git/refs/heads/main','w').write('x')\"",
+                    "python3 - <<'EOF'\nopen('.git/packed-refs', 'w').write('x')\nEOF",
+                    "python3 -c \"import shutil; shutil.copy('a','.git/packed-refs')\"",
+                    "node -e \"require('fs').writeFileSync('.git/packed-refs','x')\""):
+            with self.subTest(cmd):
+                why = self.bash(cmd) or ''
+                self.assertIn("it writes into git's refs or config", why)
+                self.assertNotIn(self.SCRIPT_NOTE, why)
+        self.assertNotIn(self.SCRIPT_NOTE, self.gate('Write', {'file_path': str(self.ws / '.git/packed-refs'), 'content': 'x'}) or '')
+
     def test_a_file_tool_write_into_the_git_folder_waits(self):
         for rel in ('.git/refs/remotes/origin/main', '.git/packed-refs', '.git/config', '.git/refs/replace/0123abc'):
             with self.subTest(rel):

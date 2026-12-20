@@ -68,15 +68,15 @@ class Writes(unittest.TestCase):
         self.assertTrue(sr.shell_write(holds, [rel], by_target=True))
         self.assertTrue(sr.shell_write(f"python3 -c \"open('{self.ws_rel(rel)}','a').write('x')\"", [rel], by_target=True))
 
-    def test_only_the_interpreter_rule_is_told_apart_from_a_direct_write(self):
+    def test_a_name_only_in_a_scripts_text_is_told_apart_from_a_write_to_it(self):
         heredoc = "python3 - <<'PY'\nopen('notes.md','a').write('x')\nPY"
         for cmd in (f'{heredoc}\ngit status --short state/approvals.jsonl',
-                    "python3 -c \"open('state/approvals.jsonl','a').write('x')\""):
+                    "python3 - <<'PY'\nopen('notes.md','a').write('see state/approvals.jsonl')\nPY"):
             self.assertTrue(self.w(cmd), cmd)
-            self.assertTrue(sr.interpreter_only(cmd, NAMES), cmd)
+            self.assertTrue(sr.text_only(cmd, NAMES), cmd)
         for cmd in ('echo x >> state/approvals.jsonl', f'{heredoc}\necho x | tee -a state/approvals.jsonl',
-                    'cat state/approvals.jsonl', heredoc):
-            self.assertFalse(sr.interpreter_only(cmd, NAMES), cmd)
+                    "python3 -c \"open('state/approvals.jsonl','a').write('x')\"", 'cat state/approvals.jsonl', heredoc):
+            self.assertFalse(sr.text_only(cmd, NAMES), cmd)
 
     def ws_rel(self, rel):
         return f'/work/space/{rel}'

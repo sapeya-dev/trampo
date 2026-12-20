@@ -103,6 +103,13 @@ class SelfApproval(Case):
             self.assertNotIn(self.APART, said, cmd)
         self.assertNotIn(self.APART, hooks.ledger_why(self.ws, None, str(self.ws / self.LEDGER)))
 
+    def test_an_interpreter_that_really_writes_the_ledger_keeps_the_plain_refusal(self):
+        for cmd in (f"python3 -c \"open('{self.LEDGER}','a').write('x')\"",
+                    f"python3 - <<'PY'\nopen('{self.LEDGER}', 'a').write('x')\nPY"):
+            said = hooks.ledger_why(self.ws, cmd, None)
+            self.assertIn(self.PLAIN, said, cmd)
+            self.assertNotIn(self.APART, said, cmd)
+
     def test_a_commit_of_the_ledger_alone_still_passes(self):
         self.assertIsNone(self.bash(f'git commit -q -m m -- {self.LEDGER}'))
 
