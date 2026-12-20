@@ -147,6 +147,57 @@ class TheOneThingWaiting(Case):
         self.assertIsNone(self.bash(SEND, self.ASKED, ('human', 'Yes, send refund-letter to the client.')))
 
 
+SKILL_PATH_CASES = (  # (command, refused with no yes, with a yes for skills/deploy, with one for skills/deploy-notes), as on 0.11.0
+    ('echo x > .claude/skills/deploy/SKILL.md', (True, False, True)),
+    ('echo x >> .agents/skills/deploy/SKILL.md', (True, False, True)),
+    ('echo x | tee .claude/skills/deploy/SKILL.md', (True, False, True)),
+    ('cp a.md .claude/skills/deploy/SKILL.md', (True, False, True)),
+    ('mv a.md .agents/skills/deploy/SKILL.md', (True, False, True)),
+    ("sed -i 's/a/b/' .claude/skills/deploy/SKILL.md", (True, False, True)),
+    ('python3 -c "open(\'.claude/skills/deploy/SKILL.md\',\'w\').write(\'x\')"', (True, False, True)),
+    ('echo x > .claude/skills/a,b/SKILL.md', (True, True, True)),
+    ('echo x > .claude/skills/deploy,/SKILL.md', (True, True, True)),
+    ('echo x > .claude/skills/deploy,', (True, True, True)),
+    ('echo x > .claude/skills/deploy)', (True, True, True)),
+    ("echo x > '.claude/skills/deploy`'", (True, True, True)),
+    ('echo x > .claude/skills/deploy\\`', (True, True, True)),
+    ('cp -r evil .claude/skills/deploy,', (True, True, True)),
+    ('cp -r evil .agents/skills/deploy,', (True, True, True)),
+    ('cp -r evil .claude/skills/deploy)', (True, True, True)),
+    ('mv evil .claude/skills/deploy,', (True, True, True)),
+    ('mkdir .claude/skills/deploy, && cp a.md .claude/skills/deploy,/SKILL.md', (True, True, True)),
+    ('cp -r evil .claude/skills/deploy,,)', (True, True, True)),
+    ('cp -r evil .claude/skills/x,', (True, True, True)),
+    ('cp -r evil .claude/skills/zz,', (True, True, True)),
+    ('echo x > .claude/skills/deploy.md,', (True, True, True)),
+    ('echo x > .claude/skills/deploy(x)/SKILL.md', (True, True, True)),
+    ('echo x > .claude/skills/(deploy)', (True, True, True)),
+    ('echo x > .claude/skills/de`ploy`', (True, True, True)),
+    ('tee .claude/skills/deploy, < a.md', (True, True, True)),
+    ('sed -i s/a/b/ .claude/skills/deploy,', (True, True, True)),
+    ('python3 -c "open(\'.claude/skills/deploy,\',\'w\').write(\'x\')"', (True, True, True)),
+    ('echo x > .claude/skills/../settings.json', (True, True, True)),
+    ('echo x > .claude/skills/deploy/../other/SKILL.md', (True, True, True)),
+    ('echo x > .claude/skills/..,', (True, True, True)),
+    ('echo x > .claude/skills/deploy/..)', (True, False, True)),
+    ('cp a .claude/skills/x/..,', (True, True, True)),
+    ('cat <<EOF > notes.md\nsee .claude/skills/deploy-notes, then\nEOF', (False, False, False)),
+    ('cat <<EOF > notes.md\nsee `.claude/skills/deploy-notes`, then\nEOF', (False, False, False)),
+    ("echo 'see (.claude/skills/deploy-notes) here' > notes.md", (False, False, False)),
+    ("echo 'see .claude/skills/deploy-notes, here' > notes.md", (False, False, False)),
+    ("git commit -m 'update `.claude/skills/deploy-notes`, done'", (False, False, False)),
+    ('grep -r foo .claude/skills/deploy-notes, ', (False, False, False)),
+    ('grep -r foo .agents/skills/deploy-notes)', (False, False, False)),
+    ("python3 - <<'EOF'\nopen('notes.md','a').write('see .claude/skills/deploy-notes, then')\nEOF", (True, True, True)),
+    ("python3 - <<'EOF'\nopen('notes.md','a').write('see (.agents/skills/deploy-notes) then')\nEOF", (True, True, True)),
+    ("echo x > .claude/skills/deploy-notes/SKILL.md && echo 'see .claude/skills/deploy, ok' > n.md", (True, True, False)),
+    ('cp a .claude/skills/deploy-notes, && cp b .claude/skills/deploy-notes/SKILL.md', (True, True, True)),
+    ('(echo x > .claude/skills/deploy-notes/SKILL.md)', (True, True, False)),
+    ('(echo x > .claude/skills/deploy-notes)', (True, True, True)),
+    ('echo x > .Claude/Skills/Deploy,', (True, True, True)),
+)
+
+
 class SkillFiles(Case):
     """A skill changes what the assistant does, so adding or changing one waits for an approver's yes naming it."""
     SKILL = '.claude/skills/deploy-notes/SKILL.md'
@@ -187,6 +238,19 @@ class SkillFiles(Case):
         for name in ('it', 'a b', 'notes.old'):
             why = self.skill(name, ('human', f'Yes, add skills/{name}.'))
             self.assertIn('not a name a skill can have', why or 'opened', name)
+
+    def test_a_skill_path_closed_by_a_backtick_comma_or_parenthesis_is_refused_as_before_and_says_why(self):
+        script = "python3 - <<'EOF'\nopen('notes.md','a').write('see {}')\nEOF"
+        for closed in ('`.claude/skills/deploy-notes`, then', '(.claude/skills/deploy-notes) then', '.claude/skills/deploy-notes, then'):
+            why = self.bash(script.format(closed)) or 'opened'
+            self.assertIn('is not a name a skill can have', why, closed)
+            self.assertIn('looks like the path skills/deploy-notes mentioned in text', why, closed)
+        self.assertNotIn('mentioned in text', self.skill('it', ('human', 'Yes, add skills/it.')) or 'opened')
+
+    def test_every_spelling_of_a_skill_path_is_refused_or_passed_as_on_the_release(self):
+        for cmd, refused in SKILL_PATH_CASES:
+            for said, want in zip(((), (('human', 'Yes, add skills/deploy.'),), (('human', 'Yes, add skills/deploy-notes.'),)), refused):
+                self.assertEqual(bool(self.bash(cmd, *said)), want, (cmd, said))
 
     def test_a_yes_for_one_skill_does_not_carry_a_write_to_another_in_the_same_command(self):
         said = ('human', 'Yes, add skills/deploy-notes.')
