@@ -10,7 +10,10 @@ that delivery runs only once both checks it relies on are in place.
 | Release | Adds | Why it is here |
 | --- | --- | --- |
 | 0.6.x | Hardening | The differences from the practice it was built from, listed under "Known differences" in the 0.6.0 entry of `CHANGELOG.md` |
-| 0.11 | PR and QA: the recommended setup in `docs/review-and-qa.md` | Issue #81, in build order: T131 the reviewer reads the verification evidence; T132 the self review and QA leave proof; T133 measures people can trust, and a way to share them; T134 the lens reviewer, its cost cap and its estimate; T135 after release; T136 setup suggests the settings; T137 intake (#74) |
+| 0.11 | One plugin, the parts switch, the lens reviewer (released in 0.11.0 and 0.11.1) | Issue #130 and T134. T136, setup suggesting the settings (issue #81), is still open |
+| 0.12 | Security: the secret-read check, then the write check's joined forms | Issues #131 and #94 wait on an owner decision on the redesign. Security comes first |
+| 0.12 | Readiness that a run does not have to repeat | Issue #153: probe each worker tool in its sandbox before dispatch. Issue #154: settle every open domain value before a run, and count the concept questions a run still asks |
+| 0.12 | Quality, open to outside contributors | Issues #144 (lens duplicates), #147 (no comments by default, held by a check), #151 (stop early under an old Python) and #93 (flow step labels), each with a test that says when it is done |
 
 ## On trial: unattended delivery for low-risk work (released in 0.9.0)
 
