@@ -40,6 +40,7 @@ import re
 import contextlib
 import io
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -52,6 +53,7 @@ import approval
 import card_check
 import claims
 import common
+import mask
 import outward
 from untrusted import held_text, shown, walked
 
@@ -674,6 +676,116 @@ def item_hosts(run, item):
     return None
 
 
+PROBES = '## Probes'
+PROBE_RUNNER = ('srt', '--settings', '{settings}', '-c', '{command}')
+FIXES = ((re.compile(r'(?i)could not resolve host:?\s*([\w.-]+)|getaddrinfo \w+ ([\w.-]+)|ENOTFOUND ([\w.-]+)'),
+          'list {0} under run: allowed_domains and on the item\'s line under ## Hosts'),
+         (re.compile(r'(?i)(\S+\.sock)\b'), 'list the socket {0} under run: unix_sockets'),
+         (re.compile(r'(?i)(\S+?):? *(?:operation not permitted|permission denied|read-only file system)'),
+          'a tool writes {0}: list its folder under run: writable_dirs if it must'))
+# the runner's own refusal of its settings says nothing about the tool, so it is a probe that could not run
+RUNNER_REFUSED = re.compile(r'(?i)refusing to run|invalid (?:settings|config)|settings file')
+# what a probe keeps of the environment it is started from, beside the variables the worker's settings give it
+PROBE_BASE_ENV = ('PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'LANG', 'LC_ALL', 'TERM')
+
+
+def item_probes(run, item):
+    """The commands the run's readiness record lists for the item under its Probes heading."""
+    f = run.dir / 'readiness.md'
+    part = re.search(rf'(?ms)^{PROBES}\s*$(.*?)(?=^## |\Z)', f.read_text(encoding='utf-8') if f.is_file() else '')
+    found = (re.fullmatch(r'\s*[-*]\s*(\S+?):\s+(.+)', line.rstrip()) for line in (part.group(1) if part else '').splitlines())
+    return [m.group(2) for m in found if m and m.group(1) == item]
+
+
+def probe_settings(box):
+    """The part of a worker's sandbox the probe runner reads: its file system and network rules, unchanged."""
+    net = box['network']
+    out = {'filesystem': box['filesystem'],
+           'network': {'allowedDomains': net['allowedDomains'], 'deniedDomains': [],
+                       **{k: net[k] for k in ('allowUnixSockets', 'allowLocalBinding') if k in net}}}
+    if box.get('enableWeakerNetworkIsolation'):
+        out['enableWeakerNetworkIsolation'] = True
+    return out
+
+
+def fix_for(err):
+    return next((hint.format(next(g for g in m.groups() if g)) for rx, hint in FIXES for m in [rx.search(err)] if m), None)
+
+
+def worker_hosts(run, item):
+    """The hosts an item's worker may dial, as dispatch and its probes give them, or Refused."""
+    hosts = item_hosts(run, item)
+    if hosts is None:
+        raise Refused(f'sessions/{run.name}/readiness.md lists no hosts for {item} under {HOSTS}: one line "- {item}: <host>, '
+                      f'<host>" naming the hosts its work dials and no more, or "- {item}: none"')
+    team = hosts_of(worker_config(run.ws), 'allowed_domains')
+    bad = [f'{h} is not under run: allowed_domains: an approver lists it there first, or the readiness line drops it'
+           for h in hosts if h not in team]
+    if bad:
+        raise Refused('; '.join(bad))
+    return hosts
+
+
+def probe(run, item, worktree):
+    """(command, verdict, detail) for each probe the item declares, run under its worker's sandbox."""
+    apart(run, item)
+    hosts = worker_hosts(run, item)
+    tree = work_area(run.ws, worktree, item)
+    probes = item_probes(run, item)
+    if not probes:
+        return []
+    runner = [str(a) for a in common.listed(worker_config(run.ws), 'probe_runner')] or list(PROBE_RUNNER)
+    if '{command}' not in runner:
+        raise Refused('run: probe_runner names no {command}, so a probe would run nothing it declares: give the runner '
+                      'its settings file as {settings} and the probe as {command}')
+    start = settings(run.ws, item, tree, hosts)
+    env = {**{k: os.environ[k] for k in PROBE_BASE_ENV if k in os.environ}, **start['env']}
+    work = run.dir / 'workers'
+    work.mkdir(parents=True, exist_ok=True)
+    conf = work / f'{item}.probe-settings.json'
+    conf.write_text(json.dumps(probe_settings(start['sandbox']), indent=1), encoding='utf-8')
+    out = []
+    for cmd in probes:
+        argv = [cmd if a == '{command}' else a.replace('{settings}', str(conf)) for a in runner]
+        if not shutil.which(argv[0]):
+            out.append((cmd, 'cannot-run', f'the probe runner {argv[0]} is not on this machine'))
+            continue
+        try:
+            done = subprocess.run(argv, cwd=tree, env=env, capture_output=True, text=True, errors='replace',
+                                  timeout=PROBE_SECONDS, stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            out.append((cmd, 'fail', f'timed out after {PROBE_SECONDS} s'))
+            continue
+        except OSError as e:
+            out.append((cmd, 'cannot-run', f'the probe runner could not start ({type(e).__name__})'))
+            continue
+        if done.returncode == 0:
+            out.append((cmd, 'pass', ''))
+            continue
+        said = mask.mask(done.stderr, run.ws)
+        tail = '\n'.join(said.strip().splitlines()[-5:])
+        if RUNNER_REFUSED.search(done.stderr):
+            out.append((cmd, 'cannot-run', f'the probe runner refused its settings (exit {done.returncode}): {tail}'))
+            continue
+        fix = fix_for(said)
+        out.append((cmd, 'fail', f'exited {done.returncode}: {tail}' + (f'. Fix: {fix}' if fix else '')))
+    return out
+
+
+def probe_report(item, rows, ws=None):
+    rows = [(mask.mask(c, ws), v, d) for c, v, d in rows]
+    if not rows:
+        return [f'no probes declared for {item} under {PROBES} in the readiness record: nothing ran']
+    said = [f'pass: {shown(c, 120)}' for c, v, _ in rows if v == 'pass']
+    asks = [r for r in rows if r[1] != 'pass']
+    said += [f'{n}. {item}: "{shown(c, 120)}" ' + ('could not run, so it proves nothing: ' if v == 'cannot-run' else 'failed, ')
+             + d for n, (c, v, d) in enumerate(asks, 1)]
+    if asks:
+        said.append('Put these in the one readiness ask, before any dispatch: a probe that fails or cannot run is a gate, '
+                    'never a pass')
+    return said
+
+
 def sandbox(ws, item, tree, hosts=(), git=None):
     """The sandbox a worker on this item runs in. The spawn check compares a start's settings with this, so a file
     edited after dispatch wrote it starts nothing. `git` is the binding's record of git_folders; None asks git."""
@@ -875,15 +987,7 @@ def dispatch(run, item, brief, worktree):
         why = card_check.refusal(run.ws, item)
         if why:
             raise Refused(f'{item} cannot start: {why}')
-    hosts = item_hosts(run, item)
-    if hosts is None:
-        raise Refused(f'sessions/{run.name}/readiness.md lists no hosts for {item} under {HOSTS}: one line "- {item}: <host>, '
-                      f'<host>" naming the hosts its work dials and no more, or "- {item}: none"')
-    team = hosts_of(worker_config(run.ws), 'allowed_domains')
-    bad = [f'{h} is not under run: allowed_domains: an approver lists it there first, or the readiness line drops it'
-           for h in hosts if h not in team]
-    if bad:
-        raise Refused('; '.join(bad))
+    hosts = worker_hosts(run, item)
     if run.phases().get(item, 'Open') not in ('Open', 'parked'):
         raise Refused(f'{item} is at {run.phases()[item]}: a worker already has it. Send it back to that worker')
     waits = run.waiting_on(item)
@@ -1273,6 +1377,9 @@ def main(argv=None):
     d.add_argument('item')
     d.add_argument('--brief', required=True)
     d.add_argument('--worktree', required=True)
+    pr = sub.add_parser('probe')
+    pr.add_argument('item')
+    pr.add_argument('--worktree', required=True)
     sub.add_parser('publish').add_argument('item')
     sub.add_parser('confirm').add_argument('item')
     sub.add_parser('validate').add_argument('review')
@@ -1321,6 +1428,10 @@ def main(argv=None):
             print('\n'.join(merge(run, a.item)))
         elif a.cmd == 'dispatch':
             print(dispatch(run, a.item, a.brief, a.worktree))
+        elif a.cmd == 'probe':
+            rows = probe(run, a.item, a.worktree)
+            print('\n'.join(probe_report(a.item, rows, run.ws)))
+            return 1 if any(v != 'pass' for _, v, _ in rows) else 0
         elif a.cmd == 'publish':
             word, said = publish(run, a.item)
             print('\n'.join(said))
