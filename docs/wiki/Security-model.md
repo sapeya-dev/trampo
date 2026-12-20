@@ -179,8 +179,9 @@ These are stated in `core/protocols/gates.md` as known ways past the hooks.
 - A hook that reads a command is passed by rewording it: quoting, a variable, a wrapper script, a function,
   command substitution, a tool the wiring does not list.
 - A hook that times out or throws lets the call through. Every hook lets the call through when it cannot tell.
-  Inside the gate, each check runs on its own: one that throws is skipped and logged by name in
-  `.trampo/state/hook-log.jsonl`, and the checks after it still run and may refuse.
+  Inside the gate, each check runs on its own: one that throws is skipped, and the checks after it still run and may
+  refuse. The skip is logged by name in the workspace's `.trampo/state/hook-log.jsonl` when the call is in a workspace
+  the hook can find; outside one, nothing is logged.
   The one check that refuses when unsure is git's pre-push hook.
 - The transcript and the records a yes is read from are ordinary files on the machine, and so is git's hook file.
   The guard on them is a hook that reads commands, so it can be passed the same way.

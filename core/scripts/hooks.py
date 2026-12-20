@@ -1300,10 +1300,15 @@ def _mode_or_block(ws, name):
 
 def guarded(ws, name, check):
     """One gate check run alone. A check that raises says nothing, so the checks after it still decide; its name and the
-    exception's class are logged, never the call."""
+    exception's class are logged, never the call. `ws` may be a callable, looked up only to log: a lookup that raises
+    must not run ahead of a check."""
     try:
         return check()
     except Exception as e:
+        try:
+            ws = ws() if callable(ws) else ws
+        except Exception:
+            ws = None
         if ws:
             common.hook_log(ws, {'hook': 'gate', 'skipped': name, 'error': type(e).__name__})
         return None
@@ -1328,7 +1333,8 @@ def gate_why(data):
     """Why this tool call must not run yet, or None."""
     tool, given = str(data.get('tool_name') or ''), data.get('tool_input') or {}
     cwd = data.get('cwd') or os.getcwd()
-    why = guarded(common.find_workspace(cwd), 'secret_why', lambda: secret_why(data, cwd))
+    here = lambda: common.find_workspace(cwd)
+    why = guarded(here, 'secret_why', lambda: secret_why(data, cwd))
     if why:
         return why
     cmd, raw = shell_text(tool, given), file_tool_path(tool, given)
@@ -1337,7 +1343,7 @@ def gate_why(data):
     path = normal_path(raw, cwd) if raw else None
     unreadable = ('this file tool names a path that does not read as one file on this machine (another host, an encoded slash, '
                   'a list or a number): write to a path spelled out in full') if raw and not path else None
-    why = first(None, [('read_only_why', lambda: read_only_why(cmd, raw, path)), ('declared_why', lambda: declared_why(cmd, path))])
+    why = first(here, [('read_only_why', lambda: read_only_why(cmd, raw, path)), ('declared_why', lambda: declared_why(cmd, path))])
     if why:
         return why
     ws = common.find_workspace(cwd) or (path and common.find_workspace(Path(path).parent)) or common.bound_workspace(cwd)

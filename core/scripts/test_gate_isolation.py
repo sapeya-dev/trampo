@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
 """One gate check that raises is skipped alone: the checks after it still run and may refuse (#135)."""
+import inspect
 import json
+import os
+import re
+import shutil
 import subprocess
+import tempfile
 import sys
 import unittest
 from pathlib import Path
@@ -77,6 +82,46 @@ class ThroughTheEntry(Case):
                            capture_output=True, cwd=self.ws, timeout=60)
         self.assertEqual(r.returncode, 2, (r.stdout, r.stderr))
         self.assertIn('needs a yes', r.stderr)
+
+
+class TheTestListsEveryCheck(unittest.TestCase):
+    def test_every_named_check_before_the_gated_action_is_in_the_list(self):
+        names = re.findall(r"\(\s*'(\w+)',\s*lambda", inspect.getsource(hooks.gate_why))
+        names += re.findall(r"guarded\([^,]+,\s*'(\w+)'", inspect.getsource(hooks.gate_why))
+        order = inspect.getsource(hooks.gate_why)
+        before = {n for n in names if order.index(f"'{n}'") < order.index("'gated_why'")}
+        # these give no verdict that a raise could hide, or are the gate's own inputs
+        before -= {'unreadable'}
+        self.assertEqual(before - set(BEFORE_GATED) - set(SHELLREAD), set())
+
+
+class AnUnreadableFolder(unittest.TestCase):
+    """A workspace lookup that raises (Path.exists raises for EACCES and long names on 3.12 and 3.13) must not run ahead
+    of the checks that need no workspace."""
+
+    def run_entry(self, py, cwd):
+        data = {'tool_name': 'Bash', 'tool_input': {'command': 'git config user.name x'}, 'cwd': cwd, 'session_id': 's1'}
+        return subprocess.run([py, '-B', str(HERE / 'hooks.py'), 'gate'], input=json.dumps(data), text=True,
+                              capture_output=True, timeout=60, env={**os.environ, 'GIT_CONFIG_GLOBAL': os.devnull})
+
+    def test_a_cwd_under_a_closed_folder_is_still_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / 'lock'
+            (lock / 'inner').mkdir(parents=True)
+            lock.chmod(0)
+            try:
+                for py in filter(None, (shutil.which('python3.12'), shutil.which('python3.13'), sys.executable)):
+                    with self.subTest(py=py):
+                        r = self.run_entry(py, str(lock / 'inner'))
+                        self.assertEqual(r.returncode, 2, (r.stdout, r.stderr))
+            finally:
+                lock.chmod(0o700)
+
+    def test_a_lookup_that_raises_does_not_skip_the_checks_before_it(self):
+        with mock.patch.object(hooks.common, 'find_workspace', side_effect=PermissionError):
+            why = hooks.gate_why({'tool_name': 'Bash', 'tool_input': {'command': 'git config user.name x'}, 'cwd': '/nowhere',
+                                  'session_id': 's1'})
+        self.assertTrue(why)
 
 
 if __name__ == '__main__':
