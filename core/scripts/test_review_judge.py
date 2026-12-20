@@ -507,7 +507,8 @@ class Benchmark2(ReplayWorld):
     def test_a_money_finding_the_verifier_marked_dropped_still_counts_and_a_confirmed_pre_existing_drop_does_not(self):
         self.program('[{"category": "correctness"}, {"category": "money", "path": "src/app.py", "line": 12, "lens": "general", '
                      '"verifier": {"drop": "intended", "quote": "kept on purpose for refunds"}}, '
-                     '{"category": "style", "path": "src/other.py", "line": 40, "lens": "general", "verifier": {"drop": "pre-existing"}}]')
+                     '{"category": "style", "severity": "MINOR", "path": "src/other.py", "line": 40, "lens": "general", '
+                     '"verifier": {"drop": "pre-existing"}}]')
         with mock.patch.object(review_judge, 'host_diff', lambda ws, ref: self.HOSTED):
             said = self.bench()
         self.assertIn('lens: confirmed 3, noise 3, 1.00 USD per change', said)

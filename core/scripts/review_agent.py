@@ -111,11 +111,13 @@ Run four passes over the whole diff, each by itself, then a fifth that verifies:
 4. security: the security pass of your brief, exactly as in a single review.
 5. verifier: re-read every finding of the four passes against the diff and the files at head, as a reader who did not write it.
 
-Every finding in the findings file carries "lens": one of {', '.join(LENSES)}. A finding that names no lens is set aside.
+Every finding in the findings file carries "lens": one of {', '.join(LENSES)}. A finding that names no known lens is kept and
+read as general (a security one as security), and the summary counts it.
 
 The verifier marks a finding it would drop with "verifier": {{"drop": "intended", "quote": "<words copied from an added line of the
 diff or from the item's criteria that say this behaviour is wanted>"}} or {{"drop": "pre-existing"}}. Mark pre-existing only
-when the lines the finding cites are not changed by the diff. Never mark a finding of data loss, money, security or a crash
+when the lines the finding cites are not changed by the diff and the change does not cause the problem; a contracts finding, a
+BLOCKER or MAJOR, and a finding of any class but a low-risk one stay posted whatever you mark. Never mark a finding of data loss, money, security or a crash
 as intended. Keep every marked finding in the file: the tick checks each drop in code, and a drop it cannot confirm leaves
 the finding standing.
 """
@@ -879,13 +881,22 @@ def intended_allowed(f, areas, marks):
     return not protected(f, areas, marks)
 
 
+def pre_existing_allowed(f, areas, marks):
+    """Whether a finding may be dropped as pre-existing. Unchanged lines are not enough: a change breaks code it leaves alone,
+    and the contracts lens looks for exactly that. So the drop stands only outside the contracts lens, for a severity that
+    ranks medium or low on the shipped scale (a missing or unmapped one ranks critical), and for a category intended_allowed
+    accepts."""
+    rank = severity.rank(f.get('severity'), severity.table(None, review_check.CODE), set())
+    return f.get('lens') != 'contracts' and severity.RANKS[rank] in ('medium', 'low') and intended_allowed(f, areas, marks)
+
+
 def verified(findings, hosted, sections, marks):
     """(the findings that stay, the summary's sentences) of a lens review once the verifier's drops are checked. A drop stands
     only when it holds, and never for a path that is not `canonical`, nor for a `protected` finding. As intended: the category
     is a low-risk one (intended_allowed), the file is one the diff touches, the cited range is at most MAX_CITED lines, and the
     quote (12 characters or more) is in the added lines of that file, in the hunk nearest the cited lines and within 20 lines
-    of them, or in one acceptance criteria section. As pre-existing: no line from the first cited to the last is added or beside
-    a removal in the code host's diff, which must be there. Any other drop leaves the finding in. A finding in no known lens is
+    of them, or in one acceptance criteria section. As pre-existing: pre_existing_allowed holds, and no line from the first cited
+    to the last is added or beside a removal in the code host's diff, which must be there. Any other drop leaves the finding in. A finding in no known lens is
     kept as general and counted, a security one in the security lens. Only an entry that is not a dict is set aside."""
     slug = lambda w: re.sub(r'[\s_]+', '-', str(w or '').strip().lower())
     added, touched, spans = scanned(hosted) if hosted is not None else ({}, {}, {})
@@ -919,7 +930,7 @@ def verified(findings, hosted, sections, marks):
         elif kind == 'pre-existing':
             path = pnorm(f.get('path'))
             moved = [n for n, _, _ in added.get(path, [])] + sorted(touched.get(path, ()))
-            ok = (hosted is not None and plain and canonical(f.get('path')) and not protected(f, areas, marks)
+            ok = (hosted is not None and plain and canonical(f.get('path')) and pre_existing_allowed(f, areas, marks)
                   and not any(first <= n <= last for n in moved))
         else:
             keep.append(f)

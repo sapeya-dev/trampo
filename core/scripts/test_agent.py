@@ -5730,7 +5730,7 @@ class ReviewLens(ReviewAgentWorld):
         self.assertEqual(len(texts), 2)
         self.assertIn('refused 1 drop', texts[0])
         self.new_head(self.ref)
-        texts = self.review(self.lens(verifier={'drop': 'pre-existing'}))[2:]
+        texts = self.review(self.lens(verifier={'drop': 'pre-existing'}, severity='MINOR'))[2:]
         self.assertIn('dropped 1 as pre-existing', texts[0])
 
     def test_a_pre_existing_drop_needs_the_code_hosts_diff_to_show_the_lines_unchanged(self):
@@ -5823,7 +5823,7 @@ class VerifierRules(unittest.TestCase):
     MARKS = review_check.marks(None)
 
     def found(self, **kw):
-        return {'path': 'src/app.py', 'line': 12, 'category': 'performance', 'lens': 'general', **kw}
+        return {'path': 'src/app.py', 'line': 12, 'severity': 'MINOR', 'category': 'performance', 'lens': 'general', **kw}
 
     def verify(self, *findings, doc=None):
         sections = review_agent.criteria_sections(self.DOC if doc is None else doc)
@@ -5834,6 +5834,38 @@ class VerifierRules(unittest.TestCase):
         verifier = {'drop': kind, **({'quote': quote} if quote else {})}
         kept, said = self.verify(self.found(verifier=verifier, **kw))
         return not kept, ' '.join(said)
+
+    CALLER_DIFF = ('--- a/lib/report.py\n+++ b/lib/report.py\n@@ -1,6 +1,6 @@\n def total(items):\n'
+                   '-    return sum(i.width for i in items)\n+    return sum(i.width for i in items) if items else None\n \n \n'
+                   ' def render(items):\n     size = total(items) * 100\n')
+
+    def caller(self, **kw):
+        f = {'path': 'lib/report.py', 'line': 6, 'end_line': 6, 'severity': 'BLOCKER', 'category': 'crash', 'lens': 'contracts',
+             'title': 'total() now returns None, so render() raises on an empty list', 'verifier': {'drop': 'pre-existing'}, **kw}
+        kept, _ = review_agent.verified([f], self.CALLER_DIFF, [], self.MARKS)
+        return bool(kept)
+
+    def test_a_crash_the_change_causes_in_an_unchanged_caller_is_never_dropped_as_pre_existing(self):
+        self.assertTrue(self.caller())
+
+    def test_a_pre_existing_drop_is_refused_for_every_class_an_intended_drop_may_not_cover(self):
+        for category in ('crash', 'crashes', 'data loss', 'Data-Loss', 'money', 'payments', 'billing', 'correctness', 'security',
+                         None, 7, '', ['style']):
+            with self.subTest(category=category):
+                self.assertTrue(self.caller(category=category, severity='MINOR', lens='general'))
+
+    def test_a_pre_existing_drop_is_refused_for_a_blocker_a_major_and_a_severity_that_maps_to_no_rank(self):
+        for sev in ('BLOCKER', 'MAJOR', 'blocker', 'critical', 'high', 'severe', None, 3):
+            with self.subTest(severity=sev):
+                self.assertTrue(self.caller(category='style', severity=sev, lens='general'))
+        for sev in ('MINOR', 'NIT', 'minor', 'low'):
+            with self.subTest(severity=sev):
+                self.assertFalse(self.caller(category='style', severity=sev, lens='general'))
+
+    def test_a_contracts_finding_is_never_dropped_as_pre_existing_whatever_its_class_or_severity(self):
+        for category, sev in (('style', 'NIT'), ('docs', 'MINOR'), ('crash', 'BLOCKER')):
+            with self.subTest(category=category, severity=sev):
+                self.assertTrue(self.caller(category=category, severity=sev, lens='contracts'))
 
     def test_a_quote_beside_the_cited_line_stands_and_so_does_one_from_the_criteria_section(self):
         self.assertTrue(self.dropped('intended', quote='kept on purpose for the cases')[0])

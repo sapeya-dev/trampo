@@ -263,8 +263,7 @@ def judge(ws, name, now):
 
 # The tokens one review pass reads per changed line, and what it writes as a share of that, are this framework's own
 # assumption, not a measurement: the diff line itself is about 12 tokens, and a pass also reads each changed file and the callers
-# around it, taken as ten times the line. The team's own figure replaces it: finished reviews' `usage` lines give the real cost
-# per changed line, and the estimate is an upper bound because it applies no cache discount.
+# around it, taken as ten times the line. The estimate is an upper bound because it applies no cache discount.
 TOKENS_PER_LINE = 120
 OUTPUT_SHARE = 0.05
 SINGLE_PASSES = 1
