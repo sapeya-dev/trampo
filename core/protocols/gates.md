@@ -142,8 +142,9 @@ a shell or an interpreter. An entry with no pattern gates nothing, and the healt
 
 Each check has a mode under `hooks:` in `workspace.yaml`: `block`, `log` or `off`. A new check starts as `log`: it
 writes what it would have refused to `.trampo/state/hook-log.jsonl`, and blocks once its hit rate is known. Every
-hook lets the call through when it cannot tell, because a failing hook must never stop a session. The one check that
-refuses when unsure is git's pre-push hook.
+hook lets the call through when it cannot tell, because a failing hook must never stop a session. Inside the gate,
+each check runs on its own: one that fails is skipped, logged by name when the call is in a workspace, and the checks
+after it still run. The one check that refuses when unsure is git's pre-push hook.
 
 ## Every hook is a check against a confused assistant
 
