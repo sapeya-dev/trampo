@@ -6,6 +6,8 @@ was built from. Unless an entry says more, upgrading means setting `core_version
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-20
+
 ### Added
 - The lens reviewer, `reviewer: lens` on the review agent (`single` stays the default, and the health check validates it). One worker, briefed through `sessions/<review>/review-lens.md`, runs three finders (general, failure paths, contracts) and the security pass, then a verifier; every posted finding names its lens. The verifier's drops are checked in code: an intended drop needs a quote from the change's added lines or the item's criteria and is never allowed for data loss, money, security or a crash, and a pre-existing drop needs lines the code host's diff leaves unchanged, and either kind stands only for a MINOR or NIT finding of a low-risk category outside the contracts lens, since the change's author writes the quote and a change can break a caller it leaves alone. `review_daily_cost_cap` in `workspace.yaml` (dollars, the UTC day's review sessions at the team's prices) sends later reviews that day to the single pass with a notice, the security pass always runs, and the health check warns when no prices let it be read. `agent.py estimate <name>` prints the estimated cost per review of each type, and `agent.py benchmark <name>` runs both types on recent reviewed changes through the replay runner under `replay_cost_cap` and prints confirmed findings, noise and cost per change with `n=`.
 
