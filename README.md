@@ -62,8 +62,9 @@ source is in [extras/video/](extras/video/README.md).
 
 1. **One person maps how the team works**, usually the tech lead: the systems, the steps, the checks.
 2. **The whole team then works through it.** Each piece of work teaches the developer and the agent at the same time.
-3. **People give the directions.** An outward or irreversible action waits for an approver's yes. Unattended agents
-   act alone only on what the team's colour rules mark Green. Work is not done until an independent check passes.
+3. **People give the directions.** An outward or irreversible action waits for an approver's yes. The card agent
+   takes only work the colour rules mark Green; the other agents (review, monitors) act only within their approved
+   definitions. Work is not done until an independent check passes.
 4. **One shared memory, in plain files.** Lessons go into one place, then into runbooks for each system.
 5. **It keeps the why.** Each session records its decisions, its findings and every approval, so when someone leaves
    their knowledge stays.
@@ -82,8 +83,8 @@ leaves, how a project was done a year ago, and who approved a change.
 ## Measured on the reference system
 
 Measured on the workflow this framework was built from (the reference system): one team, 2 October to 20 November
-2026. Not measured on Trampo itself, and with no baseline from before the team adopted the workflow. Absolute counts
-are left out on purpose.
+2026, with the weekly counts running from 5 October to 22 November (ISO weeks 41 to 47). Not measured on Trampo
+itself, and with no baseline from before the team adopted the workflow. Absolute counts are left out on purpose.
 
 | Measure | Change |
 | --- | --- |
@@ -105,7 +106,8 @@ each practice was kept or dropped on the numbers.
 
 Every part ships in the one `trampo` plugin. A workspace turns on the parts it uses in `parts:` in `workspace.yaml`:
 setup writes the list. When the list leaves out a mode or the runbooks part, and no listed part depends on it,
-that part's skills stop and say how a person turns it on. Planning and practices always run.
+that part's skills stop and say how a person turns it on. An empty list, or a workspace with only `modes:`, turns
+nothing off. Planning and practices always run.
 
 - [x] **Core**: rules, approval gates, hooks, session record and ledger, memory, setup, health check, retro. [Core rules](core/constitution.md)
 - [x] **Runbooks**: system and flow runbooks, a first load from code, replay. [Runbooks](modules/runbooks/README.md)
@@ -116,7 +118,11 @@ that part's skills stop and say how a person turns it on. Planning and practices
 - [x] **Review**: one change reviewed read-only, with evidence rules checked in code.
 - [x] **Epic runs**: a controller drives several cards with one worker each. [Controllers and agents](docs/wiki/Controllers-and-agents.md)
 - [x] **Unattended agents**: card agent, review agent that learns from corrections, agents monitor, release monitor, card triage. A person still releases.
-- [ ] **Unattended delivery for low-risk work.** [Roadmap](ROADMAP.md)
+- [x] **Lens review** (optional): the review agent can run three finder passes, the security pass and a verifier
+  (`reviewer: lens`), under a daily cost cap (`review_daily_cost_cap`), with a cost estimate per review type
+  (`agent.py estimate`). [Agents](docs/agents.md)
+- [x] **Unattended delivery for low-risk work, on trial**: the card agent takes Green work to ready for release, and a
+  person still signs every release. It is kept or dropped on the measured results. [Roadmap](ROADMAP.md)
 
 A tracker, a chat tool, a code host, monitoring, an evidence store, the team's findings and a package's published
 versions are seven core slots the team fills with its own programs. Until then each slot is a stub, and the
