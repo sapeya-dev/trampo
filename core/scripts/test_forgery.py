@@ -242,8 +242,18 @@ class JoinedOutputTargets(Case):
                 cmd = shape.format(p=path)
                 self.assertIn(said, self.bash(cmd) or '', cmd)
 
+    WRAPPED = ('echo https://x | xargs curl -o{p}', 'x=$(curl -o{p} https://x)', 'x=`curl -o{p} https://x`', '( curl -o{p} https://x )',
+               'timeout 5 curl -o{p} https://x', 'if curl -o{p} https://x; then :; fi', 'env -i curl -o{p} https://x',
+               '{{ curl -o{p} https://x; }}', 'sudo -u r curl -o{p} https://x', 'nice curl -o{p} https://x', 'exec curl -o{p} https://x')
+
+    def test_a_joined_target_is_refused_however_curl_is_wrapped(self):
+        for path, said in self.TARGETS.items():
+            for shape in self.WRAPPED:
+                cmd = shape.format(p=path)
+                self.assertIn(said, self.bash(cmd) or '', cmd)
+
     def test_mentions_and_downloads_elsewhere_still_pass(self):
-        for cmd in ('grep -oslots/tracker.md notes.md', "git commit -q -m 'curl -oslots/tracker.md'", "echo 'curl -oslots/tracker.md'",
+        for cmd in ('grep -oslots/tracker.md notes.md', 'grep -E "curl|wget -Oslots/tracker.md" notes.md', "git commit -q -m 'curl -oslots/tracker.md'", "echo 'curl -oslots/tracker.md'",
                     'curl -O https://x/slots/tracker.md', 'curl -s https://x -o out.json', 'curl -oout.json https://x/slots/tracker.md',
                     'wget -Oout.json https://x/slots/tracker.md', 'curl -sSLoout.json https://x && cat slots/tracker.md'):
             self.assertIsNone(self.bash(cmd), cmd)
