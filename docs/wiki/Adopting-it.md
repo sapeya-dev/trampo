@@ -193,6 +193,12 @@ its path with the slash ("Yes, change slots/"), or by the path of the file being
 no longer opens anything. `doctor` fails while the workspace pins a
 `core_version` other than the installed core.
 
+Moving from 0.10.x to 0.11.0, park running workers first, or resume them with `--plugin-dir` set to the install root:
+a worker started with `--plugin-dir <install>/core` keeps that root, and its hooks then block every tool. The first
+health check after that upgrade reads every runbook, including ones an older install skipped, so expect new FAILs for
+runbooks without a stamp or step label; they are not caused by the upgrade. The
+[CHANGELOG](../../CHANGELOG.md) entry for 0.11.0 gives the full steps.
+
 ## Troubleshooting
 
 Run `doctor` first: it names what is wrong and what to fix. If something still fails and you want to report it, ask

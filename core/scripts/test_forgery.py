@@ -18,6 +18,7 @@ import approval  # noqa: E402
 import common  # noqa: E402
 import doctor  # noqa: E402
 import event  # noqa: E402
+import hooks  # noqa: E402
 import shellread  # noqa: E402
 from test_approval import Case, grant  # noqa: E402
 
@@ -83,6 +84,44 @@ class SelfApproval(Case):
             self.assertIn('written only by', self.gate(CTX, {'language': 'shell', 'code': cmd}), cmd)
         self.assertIn('written only by', self.gate('mcp__plugin_context-mode_context-mode__ctx_batch_execute',
                                                     {'commands': [{'label': 'x', 'command': f'echo x >> {ledger}'}]}))
+
+    LEDGER = 'telemetry/events/r-1.jsonl'
+    HEREDOC = "python3 - <<'PY'\nopen('notes.md','a').write('x')\nPY"
+    PLAIN = 'Read it, never write it'
+    APART = 'as separate calls'
+
+    def test_an_interpreter_line_that_names_the_ledger_says_why_and_how_to_split_it(self):
+        said = self.bash(f'{self.HEREDOC}\ngit status --short {self.LEDGER}')
+        self.assertIn('the session ledger is written only by event.py', said)
+        self.assertIn('an interpreter on this line could write any file the line names', said)
+        self.assertIn(self.APART, said)
+
+    def test_a_direct_write_keeps_the_plain_refusal(self):
+        for cmd in (f'echo x >> {self.LEDGER}', f'{self.HEREDOC}\necho x | tee -a {self.LEDGER}'):
+            said = hooks.ledger_why(self.ws, cmd, None)
+            self.assertIn(self.PLAIN, said, cmd)
+            self.assertNotIn(self.APART, said, cmd)
+        self.assertNotIn(self.APART, hooks.ledger_why(self.ws, None, str(self.ws / self.LEDGER)))
+
+    def test_a_commit_of_the_ledger_alone_still_passes(self):
+        self.assertIsNone(self.bash(f'git commit -q -m m -- {self.LEDGER}'))
+
+    def test_which_lines_the_ledger_check_refuses_is_unchanged(self):
+        L, H = self.LEDGER, self.HEREDOC
+        refused_on_main = {
+            f'{H}\ngit status --short {L}': True, f'echo x >> {L}': True, f'git commit -q -m m -- {L}': False,
+            f'git add {L} && git commit -m m': False, f'git status --short {L}': False,
+            f"python3 -c \"open('{L}','a').write('x')\"": True,
+            f"python3 -c \"open('notes.md','a').write('x')\" && echo x | tee -a {L}": True,
+            f"sed -i '' s/a/b/ notes.md && git status --short {L}": False, H: False,
+            f'echo x >> notes.md && git status --short {L}': False, f'cp /tmp/a {L}': True,
+            f'cat {L} | grep approve': False, f'{H}\ngit commit -m x -- {L}': True,
+        }
+        for cmd, refused in refused_on_main.items():
+            said = hooks.ledger_why(self.ws, cmd, None)
+            self.assertEqual(refused, bool(said), cmd)
+            if said:
+                self.assertTrue(said.startswith('the session ledger is written only by event.py'), cmd)
 
     def test_reading_the_ledger_and_the_scripts_that_write_it_pass(self):
         self.assertIsNone(self.bash(f'cat telemetry/events/{self.sid}.jsonl | grep approve'))

@@ -328,9 +328,19 @@ def shell_write(cmd, names, raw=False, by_target=False):
     call. A variable assigned the name counts as the name. Reads pass. `raw` takes the names as patterns.
     `by_target` is for saying who wrote a file, not for a gate: an interpreter counts only when the name is a whole
     string of its own, so a script that writes prose mentioning the path does not count as writing it."""
+    return any(write_rules(cmd, names, raw, by_target))
+
+
+def interpreter_only(cmd, names, raw=False):
+    """Whether shell_write holds the command only because an interpreter and a write call share its line."""
+    form, interpreter = write_rules(cmd, names, raw)
+    return interpreter and not form
+
+
+def write_rules(cmd, names, raw=False, by_target=False):
     name = '(?:' + '|'.join(names if raw else map(re.escape, names)) + ')'
     if not re.search(name, cmd):
-        return False
+        return False, False
     held = re.findall(rf'(?:^|[\s;&(])(\w+)={TOKEN}{name}{END}', cmd)
     target = f'(?:{TOKEN}{name}{END}' + ''.join(rf'''|["']?\$\{{?{v}\}}?{END}''' for v in held) + ')'
     seg = r'[^;&|\n]*'
@@ -341,7 +351,7 @@ def shell_write(cmd, names, raw=False, by_target=False):
              rf'(?<![\w-])truncate\b{seg}\s{target}',
              rf'>&\s*{target}', rf'\s--outp[a-z]*(?:=|\s+){target}')
     named = re.search(rf'''["'][^\s"']*{name}["']''', cmd) if by_target else True
-    return any(re.search(f, cmd, re.M) for f in forms) or bool(named and INTERPRETER.search(cmd) and WRITE_API.search(cmd))
+    return any(re.search(f, cmd, re.M) for f in forms), bool(named and INTERPRETER.search(cmd) and WRITE_API.search(cmd))
 
 
 # ponytail: no parse ends the list of spellings (an alias, a pipe into a shell, another language's exec), so a line
