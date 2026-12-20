@@ -436,11 +436,15 @@ def heredoc_data(cmd):
     message_only = (not piped and not RUNS_TEXT.search(bare) and len(HEREDOC.findall(cmd)) == 1
                     and all(INERT_PART.search(s) or COMMIT.search(s) for s in segments(bare))
                     and not any(WRITES_FILE.search(UNQUOTED(s)) or re.match(r'\s*tee\b', s) for s in segments(bare)))
+    # an opener inside a string an earlier line opened is no heredoc, so that string's substitutions run
+    masks = (quoted(cmd)[0], plain_quoted(cmd)[0])
 
     def data(m):
         body = m.group(0).split('\n')[1:-1]
         fed = segments(m.group(1))[-1] + m.group(4)
+        at = m.start() + len(m.group(1))
         return (m.group(2) and re.match(r'(?:$|[\s<>|;&])', m.group(4)) and not re.search(r'''["'#]|<<|<$''', m.group(1))
+                and not any(mask[at] for mask in masks) and not comment_or_open_quote(m.group(1) + m.group(4))
                 and not any(line.strip() == m.group(3) for line in body)
                 and (inert and re.search(r'^\s*(?:cat|tee)\b', fed) or message_only and COMMIT.search(fed)))
     return data

@@ -11,6 +11,7 @@ was built from. Unless an entry says more, upgrading means setting `core_version
 
 ### Fixed
 - A command substitution (backticks or `$(...)`) inside a heredoc body that is data is no longer read as one by the `secret-read` check (issue #94). A body is data when its delimiter is quoted and it is fed to `cat`, `tee` or a commit message on a line where nothing else runs text, the rule the write checks already use. So a note that names `env` in backticks is no longer refused as printing the whole environment. An unquoted heredoc, and one fed to a shell, an interpreter or `eval`, are still read.
+- A heredoc opener that sits inside a string an earlier line opened (`echo "` on one line, then `cat <<'EOF'`), or on a line that leaves a quote open after it, is no longer read as a data heredoc by the write checks. In bash, that text is part of the string, and its substitutions run. Those checks now read its body, so such a line may be refused where it was let through before.
 
 ## [0.11.1] - 2026-12-20
 

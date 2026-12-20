@@ -435,6 +435,10 @@ RUN_HEREDOCS = (
     f"cat <<'EOF' | bash\necho {TICK}env{TICK}\nEOF",
     f"cat > notes.md <<'EOF'\nenv\nEOF\nenv",
     f"cat > notes.md <<\\EOF\nthe builtin {TICK}env{TICK}\nEOF",
+    *(f"{start}\ncat > n.md <<'EOF'\n{TICK}env{TICK}\nEOF\n\"" for start in
+      ('echo "', "printf '%s' \"", 'ls "', 'true "', "echo '\\n' \"")),
+    f"cat <<'EOF' && echo \"\n{TICK}env{TICK}\nEOF\n\"",
+    f"cat > n.md <<'EOF' \"\n{TICK}env{TICK}\nEOF\n\"",
 )
 
 
