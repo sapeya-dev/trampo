@@ -5685,6 +5685,20 @@ class ReviewLens(ReviewAgentWorld):
         self.assertIn('A typo in the lens', body)
         self.assertIn('2 findings named no known lens', texts[0])
 
+    def test_the_same_finding_from_three_lenses_is_posted_once_and_the_cap_holds_the_distinct_ones(self):
+        texts = self.review(self.finding(11, lens='general'), self.finding(11, lens='failure-paths'),
+                            self.finding(11, lens='contracts'),
+                            *[self.finding(n, lens='general', severity='MINOR', title=f'Distinct finding {n}')
+                              for n in range(12, 23)])
+        self.assertIn('Posted 12 of 12 findings', texts[0])
+        self.assertEqual(len(texts), 13)
+        self.assertEqual(sum('The total is doubled' in t for t in texts), 1)
+        for n in range(12, 23):
+            self.assertTrue(any(f'Distinct finding {n}' in t for t in texts), n)
+        merged = next(t for t in texts if 'The total is doubled' in t)
+        for lens in ('general', 'failure-paths', 'contracts'):
+            self.assertIn(lens, merged)
+
     def test_a_security_finding_with_no_lens_is_posted_under_the_security_lens(self):
         texts = self.review(self.finding(15, category='security', title='Input reaches a shell'))
         self.assertIn('Lens: security.', texts[1])
@@ -6030,7 +6044,8 @@ class VerifierRules(unittest.TestCase):
         self.assertFalse(self.dropped('intended', quote='nearby hunk words are these', line=19)[0])
 
     def test_a_finding_in_no_known_lens_is_kept_as_general_and_counted_and_only_a_non_dict_is_set_aside(self):
-        kept, said = self.verify(self.found(lens='failure-path'), self.found(lens=None), self.found(category='security', lens=None))
+        kept, said = self.verify(self.found(lens='failure-path'), self.found(line=13, lens=None),
+                                 self.found(line=14, category='security', lens=None))
         self.assertEqual([f['lens'] for f in kept], ['general', 'general', 'security'])
         self.assertIn('3 findings named no known lens', ' '.join(said))
         kept, _ = review_agent.verified([self.found(), 'text'], self.DIFF, [], self.MARKS)
