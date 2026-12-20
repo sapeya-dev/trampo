@@ -894,6 +894,34 @@ def drop_allowed(f, lens, areas, marks):
     return severity.RANKS[rank] in ('medium', 'low') and intended_allowed(f, areas, marks)
 
 
+def merged_duplicates(findings):
+    """(the findings with same-run duplicates merged, how many copies went): findings that name the same path, overlapping
+    lines and the same category are one finding reported by several lenses, so they post once, at the highest severity any
+    lens gave it, naming every lens that found it. The kept copy is that lens's own, so its cited lines and quote stay as
+    written. A finding whose lines do not read as a range merges with nothing."""
+    slug = lambda w: re.sub(r'[\s_]+', '-', str(w or '').strip().lower())
+    rank = lambda f: severity.rank(f.get('severity'), severity.table(None, review_check.CODE), set()) \
+        if isinstance(f.get('severity'), str) else 0
+    span = lambda f: (f.get('line'), f.get('end_line', f.get('line')))
+    out, gone = [], 0
+    for f in findings:
+        first, last = span(f)
+        plain = all(type(n) is int for n in (first, last)) and first <= last
+        at = next((i for i, kept in enumerate(out) if plain and pnorm(kept.get('path')) == pnorm(f.get('path'))
+                   and slug(kept.get('category')) == slug(f.get('category'))
+                   and all(type(n) is int for n in span(kept)) and span(kept)[0] <= last and first <= span(kept)[1]), None)
+        if at is None:
+            out.append(f)
+            continue
+        gone += 1
+        kept = out[at]
+        lenses = kept.get('lenses') or [kept['lens']]
+        if f['lens'] not in lenses:
+            lenses = [*lenses, f['lens']]
+        out[at] = {**(f if rank(f) < rank(kept) else kept), 'lenses': lenses}
+    return out, gone
+
+
 def verified(findings, hosted, sections, marks):
     """(the findings that stay, the summary's sentences) of a lens review once the verifier's drops are checked. A drop stands
     only when it holds, and never for a path that is not `canonical`, nor for a `protected` finding. As intended: the category
@@ -902,7 +930,8 @@ def verified(findings, hosted, sections, marks):
     of them, or in one acceptance criteria section. As pre-existing: no line from the first cited to the last is added or beside
     a removal in the code host's diff, which must be there. Either kind also needs drop_allowed. Any other drop leaves the
     finding in. A finding in no known lens is
-    kept as general and counted, a security one in the security lens. Only an entry that is not a dict is set aside."""
+    kept as general and counted, a security one in the security lens. Only an entry that is not a dict is set aside. What
+    stays is then merged across lenses (merged_duplicates), so copies of one finding take one place under the comment cap."""
     slug = lambda w: re.sub(r'[\s_]+', '-', str(w or '').strip().lower())
     added, touched, spans = scanned(hosted) if hosted is not None else ({}, {}, {})
     touched_files = {pnorm(e[1]) for e in review_check.walk(hosted or '') if e[0] == 'file'}
@@ -946,7 +975,10 @@ def verified(findings, hosted, sections, marks):
         else:
             refused += 1
             keep.append(f)
+    keep, duplicates = merged_duplicates(keep)
     out = ['Lens review: three finders, the security pass and a verifier.']
+    out += [f'{duplicates} duplicate finding{"s" * (duplicates > 1)} from several lenses '
+            f'{"were" if duplicates > 1 else "was"} merged into one before the comment cap.'] if duplicates else []
     out += [f"The verifier dropped {' and '.join(f'{n} as {k}' for k, n in gone.items())}."] if gone else []
     out += [f'The code refused {refused} drop{"s" * (refused > 1)}, so the finding{"s" * (refused > 1)} stand{"s" * (refused == 1)}.'] if refused else []
     out += [f'{unnamed} finding{"s" * (unnamed > 1)} named no known lens and {"were" if unnamed > 1 else "was"} read as general.'] if unnamed else []
@@ -1022,7 +1054,7 @@ def checked(ws, rec, findings, diff, labels, now, hold=False):
     lens_said += [rec['notice']] if rec.get('notice') else []
     summary = (f"Reviewed at {shown(data.get('head_commit'), 40)}: {shown(data.get('summary'), 1500)} Posted {len(kept)} of "
                f"{len(rows)} findings.{holding} {' '.join(unchecked + passed + unlinked + lens_said)} This is not an approval.")
-    lensed = lambda f: f" Lens: {f['lens']}." if rec.get('reviewer') == 'lens' and f.get('lens') else ''
+    lensed = lambda f: f" Lens: {', '.join(f.get('lenses') or [f['lens']])}." if rec.get('reviewer') == 'lens' and f.get('lens') else ''
     paragraphs = [f"severity: {said(f)}\n{shown(f.get('category'), 30)}: {shown(f.get('title'), 160)}. "
                   f"{shown(f.get('body'), 1200)}{lensed(f)} ({shown(f.get('path'), 160)}:{f['line']})" for f in kept] + found
     rec['paths'] = sorted(review_check.changed(diff))
