@@ -7,7 +7,7 @@ was built from. Unless an entry says more, upgrading means setting `core_version
 ## [Unreleased]
 
 ### Fixed
-- In lens mode, the same finding reported by several lenses (same path, overlapping lines, same category) is merged into one before the 12-comment cap, at the highest severity and naming every lens that found it, so copies no longer crowd distinct findings over the cap (issue #144).
+- In lens mode, copies of the same finding reported by several lenses (same path and category, and the same first line or overlapping lines under the same title; security findings never merge) are merged into one after each copy is checked against the evidence rules and before the 12-comment cap, at the worst severity the team's mapping can read and naming every lens that found it, so copies no longer crowd distinct findings over the cap and a refused copy cannot hide a valid one (issue #144).
 
 ## [0.11.0] - 2026-12-20
 
