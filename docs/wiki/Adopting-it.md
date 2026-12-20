@@ -46,11 +46,11 @@ flowchart TD
    - the team and its code repositories
    - storage: `git` (recommended) or `files`, for a team with no git on a shared folder. Never both
    - who is at the keyboard, and who the approvers are
-   - which installed modes to start with
+   - which parts to start with (`parts:`; the core is always on)
    - which actions are gated, and the backstop outside the hook for each
    - whether the team's changes pass a review before they take effect
    - whether direct pushes to the team branch are refused on the code host
-   - the slots the chosen modes use: setup copies a stub into each. Fill one later, or choose the mock for a trial
+   - the slots the chosen parts use: setup copies a stub into each. Fill one later, or choose the mock for a trial
    - the periodic review, the size prompts, the team's own rules, and the shared repository's address
 
 5. **Read the summary.** Setup shows one summary of what the control files will say.
@@ -98,8 +98,8 @@ telemetry/events/        one ledger file per session, written by the scripts and
 Someone on your team ran setup and shared the workspace. You join it; you do not run setup again (it refuses where
 a workspace already exists).
 
-1. **Install Trampo.** The one plugin carries every part the workspace's `modes:` list and its `runbooks/` folder
-   use:
+1. **Install Trampo.** The one plugin carries every part the workspace's `parts:` list (or the older `modes:`)
+   and its `runbooks/` folder use:
 
    ```bash
    claude plugin marketplace add trampo-framework/trampo

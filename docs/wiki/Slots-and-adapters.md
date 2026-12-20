@@ -36,7 +36,7 @@ With more than one repository under `repositories:`, an adapter receives `<repos
 verb that takes a review, the repository a declared one's short name (the last part of its folder or address, without
 `.git`). `run.py write` and `run.py validate` refuse a bare id there, `run.py confirm` lists one already recorded, and a merge of one is refused. An id naming a short name two declared repositories share is refused the same way, and the doctor warns about the shared name.
 
-A workspace uses only the slots the core and the parts of its modes declare in their `module.md`, each needed or
+A workspace uses only the slots the core and the parts it lists under `parts:` declare in their `module.md`, each needed or
 optional, and the team's own. A team with no code host never has a code-host slot copied, called or warned on.
 
 ## A slot of the team's own

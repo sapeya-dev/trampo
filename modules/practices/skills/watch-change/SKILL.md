@@ -1,6 +1,6 @@
 ---
 name: watch-change
-description: Watch a change after it lands, at checkpoints 1 h, 3 h and 12 h from now by default, polling a per-change check every 10 minutes. On an issue, fix it test first and restart the whole schedule, until one full clean pass or three restarts. Use for "watch this change", "monitor this for 1h, 3h, 12h", "watch it overnight", "keep an eye on this change", "monitor for a day", "soak this", or after shipping a job, deploy or automation change whose failures only show up over time.
+description: Watch a change after it lands at checkpoints (1 h, 3 h, 12 h by default), fixing any issue test first and restarting the schedule. Use for "watch this change", "monitor this for 1h, 3h, 12h", "watch it overnight", "keep an eye on this change", "monitor for a day", "soak this", or after shipping a job, deploy or automation change.
 ---
 
 # watch-change

@@ -181,8 +181,8 @@ class SlotsDeclared(unittest.TestCase):
                 'docs/parts.md': "Each part's `module.md` declares the slot verbs it calls",
                 'docs/writing-a-module.md': 'Its manifest declares every slot verb it calls',
                 'docs/wiki/Slots-and-adapters.md': 'Setup writes a stub for each slot in use',
-                'docs/wiki/The-parts.md': 'setup writes a stub only into the slots the chosen modes and the core use',
-                'docs/wiki/Adopting-it.md': 'the slots the chosen modes use: setup copies a stub into each',
+                'docs/wiki/The-parts.md': 'setup writes a stub only into the slots the chosen parts and the core use',
+                'docs/wiki/Adopting-it.md': 'the slots the chosen parts use: setup copies a stub into each',
                 'docs/wiki/Lite-setup.md': 'a stub under `slots/` for each slot the card mode and the core use'}
         for rel, line in said.items():
             text = ' '.join((ROOT / rel).read_text().split())

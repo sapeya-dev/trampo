@@ -21,7 +21,7 @@ mode-<name>/
   written as `slot.py . <slot> <verb>`, with a verb the contract describes. It names no product. A test fails
   otherwise.
 - **Its manifest declares every slot verb it calls**, under `slots:` those it needs and under `optional_slots:` those
-  it works without (`tracker: read claim comment`). A workspace uses the slots its modes declare, so a team without a
+  it works without (`tracker: read claim comment`). A workspace uses the slots its listed parts declare, so a team without a
   code host never meets one. A test fails on a call the manifest does not declare.
 - **An agent kind it ships is declared in its manifest**, under `agent_kinds:` one line per kind, the kind's name and
   the file in the part that holds its `tick` and `FIELDS` (`findings: scripts/findings_agent.py`). The core runs it once

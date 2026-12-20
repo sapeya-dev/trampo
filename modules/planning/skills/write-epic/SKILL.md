@@ -1,6 +1,6 @@
 ---
 name: write-epic
-description: Break a project, plan or investigation into an epic and the list of items it bundles. Use whenever someone wants to draft an epic with its items, phrased as "write an epic for this", "break this plan into items", "turn this investigation into an epic", "slice this project" or "what items does this epic need". It writes the epic body (why, goals, done when) and a slice list (one title and a short description per item, with type, points and what each waits on). It writes no acceptance criteria and creates nothing in a tracker. It decides WHICH items exist; write-acceptance-criteria, write-task-description and estimate-story-points then write and size each one.
+description: Break a project, plan or investigation into an epic and its list of items (title, type, points, what each waits on). Use for "write an epic for this", "break this plan into items", "turn this investigation into an epic", "slice this project", "what items does this epic need". Writes no acceptance criteria and creates nothing in a tracker.
 ---
 
 # Write epic

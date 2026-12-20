@@ -321,7 +321,7 @@ class TurningOff(Case):
 
 class Setup(Case):
     def answers(self, **extra):
-        return {'team': 'T', 'storage': 'git', 'branch': 'main', 'approvers': ['Robin Vale'], 'modes': [], 'repositories': [],
+        return {'team': 'T', 'storage': 'git', 'branch': 'main', 'approvers': ['Robin Vale'], 'parts': [], 'repositories': [],
                 'rules': [], 'gated_commands': {}, 'backstops': {}, 'findings': '', 'timezone': 'Europe/Paris', **extra}
 
     def test_the_step_says_it_plainly_shows_a_sample_and_asks_with_no_as_the_default(self):

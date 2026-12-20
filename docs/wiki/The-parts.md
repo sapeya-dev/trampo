@@ -54,12 +54,13 @@ The diagram leaves out some arrows to stay readable. The table is complete.
 | mode-agents | `modules/mode-agents/` | core, planning, tracker, ask and code-host slots, monitoring for the release monitor, findings and packages optional, mode-card for the card worker, mode-review for the review worker. The review agent's tick lists changes and comments through the code-host slot | card agent, review agent, agents monitor, release monitor, card triage |
 
 Each part declares the slots and verbs it calls in its `module.md`, and setup writes a stub only into the slots the
-chosen modes and the core use. The stub answers exit status `3` to every verb, and the assistant then asks
+chosen parts and the core use. The stub answers exit status `3` to every verb, and the assistant then asks
 the person to do the step and tell it the result. A team that chose the mock at setup can run a part against the
 mock instead. A part never reaches an outside system except through a slot. See [Slots and adapters](Slots-and-adapters.md).
 
 Every part ships in the one `trampo` plugin, at the core's version. Installing it once gives every skill; a
-workspace uses the modes its setup chose. Planning and practices need nothing: their skills work in any project,
+workspace uses the parts its setup chose, listed under `parts:` in `workspace.yaml`: a mode's or the runbooks part's
+skill stops, and says the line to add, in a workspace whose list leaves its part out. Planning and practices need nothing: their skills work in any project,
 with or without a workspace. They ship only skills a mode calls as a step, so the modes in the diagram that point to
 them need them.
 
@@ -81,7 +82,7 @@ modes. Check with `/trampo:doctor`.
 ### Recipe 2: the core plus runbooks
 
 You get a place for what the team knows about its systems, and a first load that reads code and documents and
-drafts runbooks. It needs no slot and no mode. In an empty folder run `/trampo:setup` and choose no modes. Then run
+drafts runbooks. It needs no slot and no mode. In an empty folder run `/trampo:setup` and choose only the runbooks part. Then run
 `/trampo:first-load`.
 
 What to know before you rely on it:

@@ -1,6 +1,6 @@
 ---
 name: write-task-description
-description: Write the description of a Task or a Bug in the team's house style, lean, context first, and no heavier than the work demands. Use whenever someone wants to draft, write or tidy up the body of a Task or Bug, phrased as "write a task description for", "draft a task for this", "write up this bug", "turn this into a task", "describe this item" or "clean up this description". It produces the description body only. For a user-facing Story, or when the person mainly wants acceptance criteria, use write-acceptance-criteria instead.
+description: Write the description of a Task or a Bug in the house style, lean and context first. Use for "write a task description for", "draft a task for this", "write up this bug", "turn this into a task", "describe this item", "clean up this description". For a user-facing Story or acceptance criteria, use write-acceptance-criteria.
 ---
 
 # Write task or bug description

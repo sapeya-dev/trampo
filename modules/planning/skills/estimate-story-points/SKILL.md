@@ -1,6 +1,6 @@
 ---
 name: estimate-story-points
-description: Propose story points for a Story or Task from its text, on the house scale (by default 0.5, 1, 2, 3, with 5 meaning "split required"). Use when someone asks "estimate this item", "how many points is this", "size this", "is this a 5", "point this story", or when write-task-description or write-acceptance-criteria finishes a draft. Returns points, one line each on complexity, uncertainty and surface, and the nearest reference items; a 5 returns split lines instead of a number. Proposes only; it writes nothing to a tracker and creates nothing.
+description: Propose story points for a Story or Task on the house scale (0.5, 1, 2, 3; 5 means "split required"). Use for "estimate this item", "how many points is this", "size this", "is this a 5", "point this story", or when a drafted task or acceptance criteria are done. Proposes only; writes nothing to a tracker.
 ---
 
 # Estimate story points

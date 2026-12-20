@@ -1,6 +1,6 @@
 ---
 name: readiness
-description: Before work starts, collect from the owner every decision, access, value and approval the work will need to reach done, in one numbered list with a default on each, so nobody is asked again mid-work. Runs before an epic run, at a card's intake, on a draft before it is shown for approval, and when a run finds a gap. Use for "is this run ready", "is this card ready", "what do you need from me", "ask me everything now".
+description: Before work starts, collect from the owner every decision, access, value and approval it needs, in one numbered list with a default on each. Runs before an epic run, at card intake, and when a run finds a gap. Use for "is this run ready", "is this card ready", "what do you need from me", "ask me everything now".
 ---
 
 # Readiness: ask once, then work to done

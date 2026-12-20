@@ -1,7 +1,9 @@
 ---
 name: first-load
-description: Load a team's systems into runbooks on day one, from the code repositories and document folders a person points at, read-only. Writes an inventory, one draft system runbook per system, draft flows for the main features, the questions it could not settle, the access a replay would need, and skill suggestions. Use for "load our systems", "first load", "write runbooks from this repository", "what skills would help us".
+description: Load a team's systems into draft runbooks on day one, read-only, from the code repositories and document folders a person points at. Use for "load our systems", "first load", "write runbooks from this repository", "what skills would help us".
 ---
+
+First run `python3 ${CLAUDE_PLUGIN_ROOT}/core/scripts/parts.py --ws . check runbooks`. If it exits non-zero, tell the person what it printed and stop: the workspace has not turned this part on, and only a person turns it on.
 
 Run in the workspace. If `runbooks/README.md` is missing, copy `${CLAUDE_PLUGIN_ROOT}/modules/runbooks/seeds/` over the workspace
 first. Open through the core `session` skill (kind `adhoc`, subject `first-load`), start the record from

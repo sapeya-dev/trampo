@@ -259,6 +259,13 @@ def listed(cfg, key):
     return [str(v) for v in value] if isinstance(value, list) else []
 
 
+def chosen_parts(cfg):
+    """The parts a workspace lists, by part name: `parts:`, or while it names none the older `modes:`, which named
+    modes without their `mode-` prefix. An empty `parts:` beside a filled `modes:` is a copy of the seed's line, not a
+    choice of no parts."""
+    return listed(cfg, 'parts') or [f'mode-{m}' for m in listed(cfg, 'modes')]
+
+
 REVIEW_ID = re.compile(r'([A-Za-z0-9_][A-Za-z0-9_.-]{0,79})#([0-9]{1,20})', re.ASCII)
 UNNAMED_REVIEW = 'name the repository: <repository>#<number>'
 
