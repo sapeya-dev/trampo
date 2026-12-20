@@ -259,6 +259,115 @@ class TimeZone(Case):
 
 
 
+class PartsList(Case):
+    """The parts list in workspace.yaml: the doctor warns when it reads differently from what a person meant. It only
+    warns: the check each part's skills run lets a part run whenever it cannot tell."""
+
+    def add(self, text):
+        (self.ws / 'workspace.yaml').write_text((self.ws / 'workspace.yaml').read_text() + text)
+        return self.check()
+
+    def parts_warns(self, text):
+        fails, warns = self.add(text)
+        self.assertEqual(fails, [])
+        return [w for w in warns if 'parts:' in w or 'modes:' in w]
+
+    def test_a_block_list_of_shipped_parts_is_clean(self):
+        self.assertEqual(self.add('parts:\n  - mode-card\n  - runbooks\n'), ([], []))
+
+    def test_an_empty_list_is_clean(self):
+        for text in ('parts: []\n', 'parts:\n', 'parts: ""\n'):
+            with self.subTest(text=text):
+                self.setUp()
+                self.assertEqual(self.add(text), ([], []))
+
+    def test_a_list_on_one_line_warns_and_shows_the_block_form(self):
+        warns = self.parts_warns('parts: [mode-card, runbooks]\n')
+        self.assertEqual(len(warns), 1, warns)
+        self.assertIn('one "- name" per line', warns[0])
+        self.assertIn('`  - mode-card`', warns[0])
+        self.assertIn('`  - runbooks`', warns[0])
+
+    def test_a_bare_name_warns_like_a_list_on_one_line(self):
+        warns = self.parts_warns('parts: mode-card\n')
+        self.assertEqual(len(warns), 1, warns)
+        self.assertIn('`  - mode-card`', warns[0])
+
+    def test_a_number_warns_with_no_suggested_name(self):
+        warns = self.parts_warns('parts: 5\n')
+        self.assertEqual(len(warns), 1, warns)
+        self.assertNotIn('`  - ', warns[0])
+
+    def test_modes_on_one_line_warns_and_suggests_parts_with_the_prefix(self):
+        warns = self.parts_warns('modes: [card, run]\n')
+        self.assertEqual(len(warns), 1, warns)
+        self.assertIn('modes:', warns[0])
+        self.assertIn('`  - mode-card`', warns[0])
+        self.assertIn('`  - mode-run`', warns[0])
+
+    def test_a_long_list_on_one_line_suggests_at_most_twenty_names(self):
+        names = ', '.join(f'mode-x{i}' for i in range(500))
+        warns = self.parts_warns(f'parts: [{names}]\n')
+        self.assertEqual(len(warns), 1)
+        self.assertLessEqual(warns[0].count('`  - '), 20)
+        self.assertLess(len(warns[0]), 2000)
+
+    def test_a_name_that_is_not_safe_is_not_put_in_a_suggested_line(self):
+        warns = self.parts_warns('parts: [mode-card, $(rm -rf x), `y`]\n')
+        self.assertEqual(len(warns), 1, warns)
+        self.assertIn('`  - mode-card`', warns[0])
+        self.assertNotIn('- $(rm', warns[0])
+        self.assertNotIn('- `y`', warns[0])
+
+    def test_a_mode_name_without_its_prefix_warns_and_suggests_the_part(self):
+        warns = self.parts_warns('parts:\n  - card\n')
+        self.assertEqual(len(warns), 1, warns)
+        self.assertIn('card', warns[0])
+        self.assertIn('mode-card', warns[0])
+
+    def test_a_typo_suggests_the_closest_part(self):
+        warns = self.parts_warns('parts:\n  - mode-crad\n')
+        self.assertEqual(len(warns), 1, warns)
+        self.assertIn('mode-card', warns[0])
+
+    def test_a_name_like_no_part_warns_without_a_suggestion(self):
+        warns = self.parts_warns('parts:\n  - zzzzzz\n')
+        self.assertEqual(len(warns), 1, warns)
+        self.assertNotIn('did you mean', warns[0])
+
+    def test_many_unknown_names_give_a_bounded_number_of_lines(self):
+        names = ''.join(f'  - zz{i}\n' for i in range(3000))
+        warns = self.parts_warns('parts:\n' + names)
+        self.assertLessEqual(len(warns), doctor.SUGGESTED_MAX + 1)
+        self.assertIn_any('2980 more', warns)
+        self.assertLess(sum(map(len, warns)), 20000)
+
+    def test_the_core_listed_is_harmless(self):
+        self.assertEqual(self.add('parts:\n  - core\n  - mode-card\n'), ([], []))
+
+    def test_a_broken_install_skips_the_name_check(self):
+        with mock.patch('setup.installed_parts', return_value={}):
+            self.assertEqual(doctor.parts_warnings({'parts': ['card']}), [])
+        with mock.patch('setup.installed_parts', side_effect=OSError('gone')):
+            self.assertEqual(doctor.parts_warnings({'parts': ['card']}), [])
+
+    def test_only_modes_warns_once_with_the_lines_to_write(self):
+        for text in ('modes:\n  - card\n  - run\n', 'parts: []\nmodes:\n  - card\n  - run\n'):
+            with self.subTest(text=text):
+                self.setUp()
+                warns = self.parts_warns(text)
+                self.assertEqual(len(warns), 1, warns)
+                self.assertIn('one release', warns[0])
+                self.assertIn('`  - mode-card`', warns[0])
+                self.assertIn('`  - mode-run`', warns[0])
+
+    def test_modes_beside_a_filled_parts_list_does_not_warn(self):
+        self.assertEqual(self.add('parts:\n  - mode-card\nmodes:\n  - run\n'), ([], []))
+
+    def test_a_listed_part_whose_dependency_is_not_listed_is_clean(self):
+        # the check script and the slots treat every part a listed part depends on as on
+        self.assertEqual(self.add('parts:\n  - mode-run\n'), ([], []))
+
 class Unshared(Case):
     """A git workspace whose team branch never reached origin: the doctor says so, and names control-file commits the
     first push would let through unread."""

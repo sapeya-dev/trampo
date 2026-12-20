@@ -60,7 +60,7 @@ mock instead. A part never reaches an outside system except through a slot. See 
 
 Every part ships in the one `trampo` plugin, at the core's version. Installing it once gives every skill; a
 workspace uses the parts its setup chose, listed under `parts:` in `workspace.yaml`: a mode's or the runbooks part's
-skill stops, and says the line to add, in a workspace whose list leaves its part out. Planning and practices need nothing: their skills work in any project,
+skill stops, and says the line to add, in a workspace whose list leaves its part out. The health check warns when the list reads differently from what a person meant: written on one line (`parts: [mode-card]`), naming a part this install does not ship (`card` for `mode-card`), or still only the older `modes:`. Planning and practices need nothing: their skills work in any project,
 with or without a workspace. They ship only skills a mode calls as a step, so the modes in the diagram that point to
 them need them.
 
