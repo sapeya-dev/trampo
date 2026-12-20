@@ -12,21 +12,28 @@ means "optional, or needed for one feature only".
 ```mermaid
 flowchart TD
   core["core"]
-  runbooks["runbooks"] --> core
+  runbooks["runbooks"]
   planning["planning"]
   practices["practices"]
+  adhoc["mode-adhoc"]
+  card["mode-card"]
+  triage["mode-triage"]
+  review["mode-review"]
+  run["mode-run"]
+  agents["mode-agents"]
+  runbooks --> core
+  adhoc --> core
+  card --> core
   card --> planning
   card --> practices
+  triage --> core
   triage --> planning
+  review --> core
+  run --> core
   run --> planning
   run --> practices
+  agents --> core
   agents --> planning
-  adhoc["mode-adhoc"] --> core
-  card["mode-card"] --> core
-  triage["mode-triage"] --> core
-  review["mode-review"] --> core
-  run["mode-run"] --> card
-  agents["mode-agents"] --> card
   card --> tracker["tracker slot"]
   review --> codehost["code-host slot"]
   card --> codehost
