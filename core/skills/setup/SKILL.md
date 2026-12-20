@@ -61,8 +61,9 @@ for an approver"). Write down the person's words.
    name.
 5. **Parts:** which parts to start with, by folder name: the modes (`mode-adhoc`, `mode-card`, `mode-triage`,
    `mode-review`, `mode-run`, `mode-agents`), `runbooks`, `planning` and `practices`. The core is always on. Setup adds
-   every part a chosen one depends on. A part left out has its skills stop and say how to turn it on; a person adds it
-   to `parts:` in `workspace.yaml` later, on an approver's approval.
+   every part a chosen one depends on. A mode or the runbooks part left out has its skills stop and say how to turn it
+   on; a person adds it to `parts:` in `workspace.yaml` later, on an approver's approval. Planning and practices always
+   run: they work without the core and never check the list.
 6. **Gated actions:** which actions must wait for an approver. Offer the strong actions as examples, by their effect
    (send outside the team, publish, change live data, delete data, release, create a tracker item), each in the team's
    own work: a report sent to a client, a figure published on a site, a change to a live table, deleting survey answers,

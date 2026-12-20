@@ -1,6 +1,6 @@
 ---
 name: write-acceptance-criteria
-description: Write new acceptance criteria for a story or work item in the house format, LEAN by default ("high level", "keep it lean", "just the card") or a FULL contract for money, people decisions, regulated output, personal data or cross-system work. Use for "draft ACs for this", "write acceptance criteria for", "write the Gherkin for this story", "turn this item into ACs", "give me Given/When/Then for". Does not check existing code against criteria.
+description: Write new acceptance criteria for a story or work item in the house format, LEAN by default ("high level", "keep it lean", "just the card", "lean") or a FULL contract for money, people decisions, regulated output, personal data or cross-system work. Use for "draft ACs for this", "write acceptance criteria for", "write the Gherkin for this story", "turn this item into ACs", "give me Given/When/Then for", "help me spec the criteria on this item". Does not check existing code against criteria.
 ---
 
 # Write acceptance criteria

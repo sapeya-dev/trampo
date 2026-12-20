@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""A part's skills start by asking parts.py whether the workspace turned the part on. It answers off only when the
-workspace's `parts:` list clearly leaves the part out, and lets the skill go on whenever it cannot tell."""
+"""A mode's or the runbooks part's skills start by asking parts.py whether the workspace turned the part on. It
+answers off only when the workspace's `parts:` list clearly leaves the part out, and lets the skill go on whenever it
+cannot tell."""
 import os
 import re
 import subprocess
