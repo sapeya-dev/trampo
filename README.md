@@ -23,271 +23,163 @@
   <a href="ROADMAP.md">Roadmap</a>
 </p>
 
-https://github.com/user-attachments/assets/6d1bbd68-c45c-45df-bc00-5a1e85d4d3ab
-
-The intro video, 2 minutes 28 seconds, narrated in plain words. It tells the same story as this page, in the same
-order. The full-size file is on the
-[video-1 release](https://github.com/trampo-framework/trampo/releases/download/video-1/trampo-intro.mp4). Its source and rebuild command are in [extras/video/](extras/video/README.md).
-
-Most AI tools give you pieces: a component, a plugin, a bot. None is a way of working your team builds. And what
-the AI learns gets lost: in one chat, on one laptop.
-
-Trampo is a toolbox your team builds as it needs, reusing the tools you already have. It runs inside Claude Code. It
-starts small and grows into how your team already works.
+Trampo is for a tech lead and a team who work with coding agents in Claude Code. It gives them one shared way of
+working, kept as plain files in their own git repository: what the agents know about each system, the steps they
+follow, the checks they must pass, and the record of every decision. It starts with one project and grows as the
+team does.
 
 ## Get started
 
 You need Claude Code, Python 3.12 or later and git 2.31 or later, on macOS or Linux ([what is supported](docs/supported.md)).
-
-**1. Install.**
-
-Add the marketplace and install the one plugin, which carries the core and every part:
 
 ```bash
 claude plugin marketplace add trampo-framework/trampo
 claude plugin install trampo@trampo
 ```
 
-**2. Set up.** Make an empty folder for your team's workspace, start Claude Code in it, and run `/trampo:setup`.
-It asks whether this is lite (one person, one project) or full (a whole team). Answer lite, and it asks three
-questions, one at a time:
+Then, in Claude Code:
 
-1. The team or workspace name.
-2. The code repository you work in: the full path of its folder on this machine.
-3. The approver: you. Setup reads your git user name, and asks for your name only if git has none.
+1. **Set up.** In an empty folder for the workspace, run `/trampo:setup` and answer **lite** (one person, one
+   project). It asks four questions, one at a time: the workspace name, the code repository's folder, the approver
+   (you, from your git user name) and telemetry (off unless you say yes). Agree to the summary, and it builds the
+   workspace. `/trampo:doctor` should then report 0 failures.
+2. **Map your project.** Run `/trampo:first-load` and name the repository. It reads the code, runs nothing, and drafts
+   a runbook (a playbook) for each system and each main flow.
+3. **Run your first task.** Run `/trampo:card` with a piece of work, for example "run card demo-1". It checks the
+   task, asks its questions once, and waits for your yes before it starts.
 
-It shows one summary. Type your agreement, for example "Yes, go ahead with the setup.", and it builds the workspace
-and makes its first commit. Run `/trampo:doctor`: it should report 0 failures.
+Next: [Lite setup](docs/wiki/Lite-setup.md) for the tech lead,
+[joining a workspace](docs/wiki/Adopting-it.md#joining-a-workspace-that-is-already-set-up) for a teammate, and
+[Adopting it](docs/wiki/Adopting-it.md) for a whole team with the full interview.
 
-**3. Map your project.** Run `/trampo:first-load` and name your code repository. It reads the code, runs
-nothing, and drafts a playbook for each system and each main flow.
+https://github.com/user-attachments/assets/6d1bbd68-c45c-45df-bc00-5a1e85d4d3ab
 
-**4. Run your first task.** Run `/trampo:card` and name a piece of work, for example "run card demo-1".
-It checks the task, asks its questions once, and waits for your yes before it starts.
+The intro video, 2 minutes 28 seconds. The full-size file is on the
+[video-1 release](https://github.com/trampo-framework/trampo/releases/download/video-1/trampo-intro.mp4), and its
+source is in [extras/video/](extras/video/README.md).
 
-Then, in the [wiki](docs/wiki/Home.md):
+## How it works
 
-| You are | Read |
+1. **One person maps how the team works**, usually the tech lead: the systems, the steps, the checks.
+2. **The whole team then works through it.** Each piece of work teaches the developer and the agent at the same time.
+3. **People give the directions.** An outward or irreversible action waits for an approver's yes. The card agent
+   takes only work the colour rules mark Green; the other agents (review, monitors) act only within their approved
+   definitions. Work is not done until an independent check passes.
+4. **One shared memory, in plain files.** Lessons go into one place, then into runbooks for each system.
+5. **It keeps the why.** Each session records its decisions, its findings and every approval, so when someone leaves
+   their knowledge stays.
+
+| The problem | What Trampo does |
 | --- | --- |
-| the tech lead mapping the first project | [Lite setup](docs/wiki/Lite-setup.md) |
-| a teammate joining a project that is already set up | [Joining a workspace](docs/wiki/Adopting-it.md#joining-a-workspace-that-is-already-set-up) |
-| teaching it a new playbook or skill | [Teaching it](docs/wiki/Adopting-it.md#teaching-it-a-new-playbook-or-skill) |
-| setting up a whole team with the full interview | [Adopting it](docs/wiki/Adopting-it.md) |
+| Agents and people repeat mistakes. | Work runs on runbooks, and every finished piece of work writes what it learned back into them. [Runbooks](modules/runbooks/README.md) |
+| The work keeps widening. | Anything found outside the task goes into the known-issues register, and people triage it later. Only something urgent goes to a person at once. [Found on the way](docs/wiki/How-it-works.md#found-on-the-way) |
+| Tech debt is invisible. | Every recorded defect has an entry and a decision: for review, accepted, declined or fixed. [Known issues](core/seeds/memory/shared/known-issues.md) |
+| Nobody remembers why. | Each session keeps a record of the decisions in the person's words, the findings with evidence and every approval, committed to the team's repository. |
+| Nobody knows if the process helps. | Every session is counted in a ledger, each correction becomes a lesson, and a periodic review checks whether a change helped. |
 
-## How it works, in plain words
-
-1. **One person maps how the team works.** Usually the tech lead: the systems, the steps, the checks. Start with one
-   project.
-2. **Then the whole team works through it, every day.** Each piece of work teaches the developer and the agent at
-   the same time.
-3. **You give the directions.** Nothing starts until you say yes. Not done until an independent check passes.
-4. **One shared memory, in plain files.** Every lesson goes into one shared place. One file becomes topics, then
-   playbooks for each system. Teach it a new skill, and it shows you more of your system.
-5. **It compounds.** More people using it means more knowledge, more playbooks, more fixes. Anything spotted on the
-   way is recorded and sorted later. Urgent items go to a person straight away.
-6. **It keeps the why.** Version control kept your code. This keeps the why: decisions, goals, how it was tested.
-   Someone leaves, their knowledge stays. Someone new starts from it.
-
-In the files, a playbook is called a runbook: what is true about one system, and numbered steps an agent can follow.
+More in [How it works](docs/wiki/How-it-works.md), including the questions a team asks: what happens when someone
+leaves, how a project was done a year ago, and who approved a change.
 
 ## Measured on the reference system
 
-These numbers were measured on the workflow this framework was built from (the reference system): one team, from
-2 October to 20 November 2026. They were not measured on Trampo itself, and there is no baseline from before the
-team adopted the workflow.
+Measured on the workflow this framework was built from (the reference system): one team, 2 October to 20 November
+2026, with the weekly counts running from 5 October to 22 November (ISO weeks 41 to 47). Not measured on Trampo
+itself, and with no baseline from before the team adopted the workflow. Absolute counts are left out on purpose.
 
 | Measure | Change |
 | --- | --- |
-| Agent coverage: runbooks the agents replay, 2 Oct to 20 Nov | 3.9 times (index 100 to 391); system runbooks 2.7 times, flow runbooks 5.2 times |
-| Share of card records that cite a runbook, weeks 41 to 43 against weeks 45 to 47 | about 29% to about 45% (+17 points) |
-| Card records whose systems all had a system runbook, 2 Oct against the end of week 47 | about 63% to about 89% (about 6 in 10 to nearly 9 in 10); systems named with a system runbook, about 1 in 3 to about 4 in 5 |
-| Card records whose systems all had a system runbook, by week end, weeks 1 to 7 of the window (weeks 41 to 47) | start 63%, then 74%, 77%, 80%, 80%, 83%, 86%, 89% |
-| Card records that recorded at least one finding outside their scope, 2 Oct to 20 Nov | about 57% |
-| Register entries first raised 2 Oct to 20 Nov that became a fix or planned work | about 1 in 6 (16%); about 1 in 20 recorded as fixed |
+| Runbooks the agents replay, 2 Oct to 20 Nov | 3.9 times (index 100 to 391) |
+| Card records whose systems all had a system runbook, 2 Oct against the end of week 47 | about 63% to about 89% |
+| Share of card records that cite a runbook, weeks 41 to 43 against weeks 45 to 47 | about 29% to about 45% |
+| Done card sessions per ISO week, week 41 to week 47 | 2.8 times (index 100 to 280) |
+| Done card sessions with no human turn, weeks 41 to 43 against weeks 45 to 47 | about 42% to about 52% |
 | Open dependency upgrade backlog, same scope at the first and last count | 86% smaller (index 100 to 14) |
-| Review findings per review | flat |
-| Median time for an unattended card to reach ready for release | about 2.3 times slower (the peak, in the second window, was about 6 times the first run) |
-| Done card sessions per ISO week, week 41 to week 47 (5 Oct to 22 Nov) | 2.8 times (index 100 to 280), about 180% more |
-| Share of done card sessions run by the unattended agent, weeks 41 to 43 against weeks 45 to 47 | about 70% to about 78% (+8.2 points) |
-| Done card sessions with no human turn, weeks 41 to 43 against weeks 45 to 47 | about 42% to about 52% (about 4 in 10 to about half) |
+| Review findings per review, 2 Oct to 20 Nov | flat |
+| Median time for an unattended card to reach ready for release, 9 to 20 Nov against the first run | about 2.3 times slower |
 
-A person still reviewed and approved every release. Absolute counts are left out on purpose: only the relative
-change is shown.
-
-**What we learned**
-
-- Coverage grows one runbook at a time. Each runbook lets the agents work on and check one more system or flow,
-  and the defects they met on the way were written down as found, so each one has an entry a person can decide on.
-- A stricter review raised rework and lead time. That is the cost of catching more, and quality per review stayed
-  flat rather than improving.
-- Measure from day one. Without a before-baseline, none of these numbers can say what the workflow changed.
-
-Bugs after release and reverts were not measured. The detail, the caveats and
-the charts are in [Measured results](docs/wiki/Measured-results.md).
-
-Each practice in the reference system began as an experiment, kept or dropped on the numbers. [How the reference
-system was built](docs/wiki/How-it-was-built.md) tells that story and says which parts Trampo ships.
-
-## Start small
-
-After a while it runs itself: the memory, the plans and the checks all grow in one place. It is all yours: plain
-files in your own git repository. Stop any time and keep everything. Start small, with one project:
-[Get started](#get-started).
-
-## The problems it answers
-
-Teams that work with coding agents hit the same problems. Each row says what Trampo does about one, and where to
-see it.
-
-| The problem | What Trampo does | See it |
-| --- | --- | --- |
-| **Agents and people repeat mistakes.** What worked last time lives in someone's head. | Work runs on runbooks: what is true about each system, and numbered steps an agent can follow. Every finished piece of work writes what it learned back into them. | [Runbooks](modules/runbooks/README.md) |
-| **The work keeps widening.** An agent finds a defect next to its task and starts fixing it. | Anything found outside the task is recorded in the known-issues register, or added as a sighting to the entry already there, and people triage it later. Only something urgent goes to a person at once, and it is still not fixed inside the task. | [Found on the way](docs/wiki/How-it-works.md#found-on-the-way) |
-| **Tech debt is invisible.** Nobody can list what is known to be broken. | Every recorded defect has an entry and a decision: for review, accepted, declined or fixed. | [Known issues](core/seeds/memory/shared/known-issues.md) |
-| **Nobody remembers why.** The decision was made in a chat that is gone. | Each session keeps a record as it goes: the decisions in the person's words, the findings with evidence, and every approval. All of it is committed to the team's repository. | [How it works](docs/wiki/How-it-works.md) |
-| **Knowledge leaves with people.** A developer goes, and so does how things are done. | Memory, runbooks and session records are plain files in the team's repository, with an index that says when to read what. | [Core rules](core/constitution.md) |
-| **Nobody knows if the process is helping.** | Every session is counted in a telemetry ledger, each correction becomes a lesson, and a periodic review checks whether a change helped. | [Measured results](docs/wiki/Measured-results.md) |
-
-## Questions a team asks
-
-**What happens when someone leaves?** What they learned while working is already in the shared repository: the
-memory entries they promoted, the runbooks they wrote or corrected, and the record of every session they ran. A new
-person, or a new agent, starts from the same files. Trampo has no onboarding course: a new person
-[joins the workspace](docs/wiki/Adopting-it.md#joining-a-workspace-that-is-already-set-up) and starts from its files.
-
-**How did we do this project a year ago?** Open the session record for it, or search for it. Records, memory and
-incidents are plain files, so the history is `grep` and `git log`:
-
-```bash
-grep -ril 'payment retries' sessions/ memory/ incidents/
-git log --follow -p sessions/<subject>/session.md
-```
-
-The record says what was done (Log), when (dated lines and commits) and why (Decisions, with the person's words).
-The assistant also looks up prior work before it starts new work, and triage scores each decision against the
-prior one it found.
-
-**Who approved that?** The gate hook writes each approval to the session's ledger, and a change to the files that
-set the assistant's limits needs an `Approved-by:` line tied to a recorded yes before git will push it.
-
-**What did we decide not to fix?** The known-issues register: each entry ends in a status, and a declined one says
-who declined it and why.
-
-## The life of a piece of work
-
-```mermaid
-flowchart LR
-  s1["1. Ask<br/>a person asks for work"] --> s2["2. Open a session<br/>record and ledger"]
-  s2 --> s3["3. Work<br/>record written as things happen"]
-  s3 --> s4{"4. Gated action?"}
-  s4 -->|"yes"| s5["Draft, show, wait"]
-  s5 --> s6["5. An approver's yes<br/>written to the ledger"]
-  s6 --> s7["6. Close<br/>goal checked, facts go to memory"]
-  s4 -->|"no"| s7
-  s7 --> s8["7. Share<br/>own paths committed and synced"]
-```
-
-The next session, by anyone, reads what this one wrote. More in [How it works](docs/wiki/How-it-works.md).
+A person still reviewed and approved every release. A stricter review raised rework and lead time, and bugs after
+release were not measured. Every measure, its caveats and the charts are in
+[Measured results](docs/wiki/Measured-results.md), and [How it was built](docs/wiki/How-it-was-built.md) tells how
+each practice was kept or dropped on the numbers.
 
 ## What ships
 
-- [x] **Core**: rules, approval gates, hooks, session record and ledger, memory layout, setup,
-  health check, retro. [Core rules](core/constitution.md)
-- [x] **Runbooks**: system and flow runbooks, a first load from code, replay.
-  [Runbooks](modules/runbooks/README.md)
-- [x] **Planning**: drafts an epic and its items, a task or bug description, acceptance criteria
-  and a size. Needs nothing, not even the core. [Planning](modules/planning/README.md)
-- [x] **Practices**: reproduce a bug before fixing it, design principles in a set order, watch a
-  change after it lands, and question a plan until every decision in it is agreed. Needs nothing, not even the core.
-  [Practices](modules/practices/README.md)
-- [x] **Card mode**: one work item from intake to done, with a premise check, slices built
-  test first, and an independent QA verdict the close checks.
-- [x] **Triage**: alarms and incidents, an index row for every triage, prior art first.
+Every part ships in the one `trampo` plugin. A workspace turns on the parts it uses in `parts:` in `workspace.yaml`:
+setup writes the list. When the list leaves out a mode or the runbooks part, and no listed part depends on it,
+that part's skills stop and say how a person turns it on. An empty list, or a workspace with only `modes:`, turns
+nothing off. Planning and practices always run.
+
+- [x] **Core**: rules, approval gates, hooks, session record and ledger, memory, setup, health check, retro. [Core rules](core/constitution.md)
+- [x] **Runbooks**: system and flow runbooks, a first load from code, replay. [Runbooks](modules/runbooks/README.md)
+- [x] **Planning**: an epic and its items, a task or bug description, acceptance criteria and a size. Needs nothing, not even the core. [Planning](modules/planning/README.md)
+- [x] **Practices**: reproduce a bug before fixing it, design principles, watch a change after it lands, question a plan. Needs nothing, not even the core. [Practices](modules/practices/README.md)
+- [x] **Card mode**: one work item from intake to done, slices built test first, and an independent QA verdict.
+- [x] **Triage**: alarms and incidents, prior art first.
 - [x] **Review**: one change reviewed read-only, with evidence rules checked in code.
-- [x] **Epic runs**: a controller drives several cards with one worker each.
-  [Controllers and agents](docs/wiki/Controllers-and-agents.md)
-- [x] **Unattended agents**: card agent, review agent, agents monitor, release monitor, card
-  triage. A person still releases.
-- [x] **Unattended review agent** that learns from corrections: a person's correction becomes a candidate lesson a
-  person accepts. [Controllers and agents](docs/wiki/Controllers-and-agents.md)
-- [ ] **Unattended delivery for low-risk work.** [Roadmap](ROADMAP.md)
+- [x] **Epic runs**: a controller drives several cards with one worker each. [Controllers and agents](docs/wiki/Controllers-and-agents.md)
+- [x] **Unattended agents**: card agent, review agent that learns from corrections, agents monitor, release monitor, card triage. A person still releases.
+- [x] **Lens review** (optional): the review agent can run three finder passes, the security pass and a verifier
+  (`reviewer: lens`), under a daily cost cap (`review_daily_cost_cap`), with a cost estimate per review type
+  (`agent.py estimate`). [Agents](docs/agents.md)
+- [x] **Unattended delivery for low-risk work, on trial**: the card agent takes Green work to ready for release, and a
+  person still signs every release. It is kept or dropped on the measured results. [Roadmap](ROADMAP.md)
 
-Every part ships in the one plugin; a workspace uses the parts its setup chose (`parts:` in `workspace.yaml`). A tracker, a chat tool, a code host, monitoring, an evidence store, the team's
-findings and a package's published versions are seven core slots the team fills with its own programs; until then each slot is a stub and the assistant
-asks a person to do that step. A workspace uses only the slots its parts declare, and a team may declare a slot of its own.
-[The parts](docs/wiki/The-parts.md) and [Slots and adapters](docs/wiki/Slots-and-adapters.md) say what each part
-needs.
-
-```mermaid
-flowchart TD
-  core["core, required<br/>rules, gates, hooks, setup, session, doctor"]
-  runbooks["runbooks<br/>needs only core"]
-  adhoc["mode-adhoc<br/>needs only core"]
-  card["mode-card<br/>needs the tracker and code-host slots"]
-  triage["mode-triage<br/>monitoring and evidence slots optional"]
-  review["mode-review<br/>needs the code-host slot"]
-  run["mode-run<br/>needs tracker, ask and code-host slots"]
-  agents["mode-agents<br/>needs tracker, ask and code-host slots, findings optional"]
-  core --> runbooks
-  core --> adhoc
-  core --> card
-  core --> triage
-  core --> review
-  card --> run
-  card --> agents
-```
+A tracker, a chat tool, a code host, monitoring, an evidence store, the team's findings and a package's published
+versions are seven core slots the team fills with its own programs. Until then each slot is a stub, and the
+assistant asks a person to do that step. A workspace uses only the slots its parts declare, and a team may declare a
+slot of its own. [The parts](docs/wiki/The-parts.md) and [Slots and adapters](docs/wiki/Slots-and-adapters.md) say
+what each part needs.
 
 ## What it does not do
 
 - **The hooks are a check against a confused assistant, not a wall.** An ordinary rewording of a command gets past
   any hook that reads commands, so every gated action names a backstop outside the hook (a credential the assistant
-  does not hold, a branch rule on the code host). Names are declared, never proven: there are no signatures.
-  [Security model](docs/wiki/Security-model.md)
-- **Several rules are prose only.** Opening a session at all, keeping a task list and verifying before saying
-  verified are not enforced by code. Each rule in [the constitution](core/constitution.md) says what checks it.
+  does not hold, a branch rule on the code host). Names are declared, never proven. [Security model](docs/wiki/Security-model.md)
+- **Several rules are prose only.** Opening a session, keeping a task list and verifying before saying verified are
+  not enforced by code. Each rule in [the constitution](core/constitution.md) says what checks it.
 - **The registers hold what sessions meet.** The known-issues register lists defects found during work; it does not
   scan a codebase for debt.
-- **Search is files and git.** There is no search service: the history is as good as the records sessions write.
-- **Other runtimes** can follow the rules, since the workspace is plain markdown with an `AGENTS.md` at its root,
-  but they get none of the hooks.
+- **Search is files and git.** There is no search service.
+- **Other runtimes** can read the workspace, which is plain markdown with an `AGENTS.md` at its root, but they get
+  none of the hooks.
 
-## Status
+## Status and upgrading
 
-Status: 0.10.6. The core, the person-run modes, epic runs, unattended agents, review, the findings agent, approval colours, the release gate and unattended delivery of Green work on trial, with a mock for each slot.
-Not yet published. Changes per version: [CHANGELOG.md](CHANGELOG.md). Planned next: [ROADMAP.md](ROADMAP.md).
+Status: 0.10.6. The core, the person-run modes, epic runs, unattended agents, review, the findings agent, approval
+colours, the release gate and unattended delivery of Green work on trial, with a mock for each slot. Not yet
+published. Changes per version: [CHANGELOG.md](CHANGELOG.md). Planned next: [ROADMAP.md](ROADMAP.md).
 
-After an upgrade, update the marketplace and the plugin, then start a new session:
+To upgrade, update the marketplace and the plugin, then start a new session:
 
 ```bash
 claude plugin marketplace update
 claude plugin update trampo@trampo
 ```
 
-`doctor` fails while the workspace pins a `core_version` other than the
-installed core.
+`doctor` fails while the workspace pins a `core_version` other than the installed one.
+
+An install from before the single plugin moves once: update the marketplace, uninstall each old per-part plugin,
+install `trampo@trampo`, start a new session and run `/trampo:doctor`. The [CHANGELOG](CHANGELOG.md) entry for the
+single plugin gives the exact commands and the workspace edits that go with it.
 
 ## Pages
 
 | Page | What it answers |
 | --- | --- |
-| [Lite setup](docs/wiki/Lite-setup.md) | the tech lead maps the first project: the core, the card mode, runbooks and a first card |
 | [Home](docs/wiki/Home.md) | where everything is |
+| [Lite setup](docs/wiki/Lite-setup.md) | the tech lead maps the first project |
 | [How it works](docs/wiki/How-it-works.md) | the life of a piece of work, end to end |
-| [The parts](docs/wiki/The-parts.md) | what each part adds and needs, and how to take only some |
+| [The parts](docs/wiki/The-parts.md) | what each part adds and needs |
 | [Adopting it](docs/wiki/Adopting-it.md) | a whole team from nothing, joining a workspace, teaching it more |
 | [Controllers and agents](docs/wiki/Controllers-and-agents.md) | an epic run and unattended agents |
 | [Security model](docs/wiki/Security-model.md) | who approves, what is gated, and the known limits |
-| [Several teams](docs/wiki/Several-teams.md) | more than one team on the same product, and what scale means here |
-| [Measured results](docs/wiki/Measured-results.md) | what was measured on the reference system, with its caveats |
-| [How it was built](docs/wiki/How-it-was-built.md) | how each practice was tried, and kept or dropped on the numbers |
+| [Several teams](docs/wiki/Several-teams.md) | more than one team on the same product |
 | [Slots and adapters](docs/wiki/Slots-and-adapters.md) | the core slots, a team's own, and how a team fills one |
-| [Review and QA](docs/review-and-qa.md) | the recommended PR and QA setup for a solo or team workspace, with the evidence behind each stage |
+| [Review and QA](docs/review-and-qa.md) | the recommended PR and QA setup, with the evidence behind each stage |
 
-The reference docs: `core/constitution.md` (the core rules, each with what checks it), `core/protocols/`
-(`read.md`, `write.md`, `gates.md`, `slots.md`), `docs/parts.md`, `docs/agents.md`, `docs/principles.md`,
-`docs/writing-a-module.md`, `docs/decisions.md`, `docs/runtime-findings.md` and [TELEMETRY.md](TELEMETRY.md) (what the issue reporter
-collects and masks, that nothing is sent on its own, and the opt-in telemetry a team can point at its own collector). To contribute, read
-[CONTRIBUTING.md](CONTRIBUTING.md).
+The reference docs are `core/constitution.md`, `core/protocols/`, `docs/parts.md`, `docs/agents.md`,
+`docs/decisions.md` and [TELEMETRY.md](TELEMETRY.md) (what the issue reporter collects and masks, and the opt-in
+telemetry). To contribute, read [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Licence
 
