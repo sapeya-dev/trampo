@@ -116,8 +116,9 @@ read as general (a security one as security), and the summary counts it.
 
 The verifier marks a finding it would drop with "verifier": {{"drop": "intended", "quote": "<words copied from an added line of the
 diff or from the item's criteria that say this behaviour is wanted>"}} or {{"drop": "pre-existing"}}. Mark pre-existing only
-when the lines the finding cites are not changed by the diff and the change does not cause the problem; a contracts finding, a
-BLOCKER or MAJOR, and a finding of any class but a low-risk one stay posted whatever you mark. Never mark a finding of data loss, money, security or a crash
+when the lines the finding cites are not changed by the diff and the change does not cause the problem. Either mark is checked
+in code and can only drop a MINOR or NIT finding of a low-risk class outside the contracts lens: a contracts finding, a BLOCKER
+or MAJOR, and a finding of any other class stay posted whatever you mark. Never mark a finding of data loss, money, security or a crash
 as intended. Keep every marked finding in the file: the tick checks each drop in code, and a drop it cannot confirm leaves
 the finding standing.
 """
@@ -881,13 +882,16 @@ def intended_allowed(f, areas, marks):
     return not protected(f, areas, marks)
 
 
-def pre_existing_allowed(f, areas, marks):
-    """Whether a finding may be dropped as pre-existing. Unchanged lines are not enough: a change breaks code it leaves alone,
-    and the contracts lens looks for exactly that. So the drop stands only outside the contracts lens, for a severity that
-    ranks medium or low on the shipped scale (a missing or unmapped one ranks critical), and for a category intended_allowed
-    accepts."""
-    rank = severity.rank(f.get('severity'), severity.table(None, review_check.CODE), set())
-    return f.get('lens') != 'contracts' and severity.RANKS[rank] in ('medium', 'low') and intended_allowed(f, areas, marks)
+def drop_allowed(f, lens, areas, marks):
+    """Whether a finding may be dropped at all, as intended or as pre-existing; each kind then needs its own evidence. A quote
+    can come from the change's own added lines, so its author controls it, and unchanged lines do not mean the change left
+    them working: a contracts finding is about exactly that. So a drop stands only for a lens that is a word other than
+    contracts (`lens` as the finding wrote it: anything else is read as contracts), a severity that ranks medium or low on
+    the shipped scale (a missing or unmapped one ranks critical), and a category intended_allowed accepts."""
+    if lens is not None and not isinstance(lens, str) or re.sub(r'[\s_]+', '-', str(lens or '').strip().lower()) == 'contracts':
+        return False
+    rank = severity.rank(f.get('severity'), severity.table(None, review_check.CODE), set()) if isinstance(f.get('severity'), str) else 0
+    return severity.RANKS[rank] in ('medium', 'low') and intended_allowed(f, areas, marks)
 
 
 def verified(findings, hosted, sections, marks):
@@ -895,8 +899,9 @@ def verified(findings, hosted, sections, marks):
     only when it holds, and never for a path that is not `canonical`, nor for a `protected` finding. As intended: the category
     is a low-risk one (intended_allowed), the file is one the diff touches, the cited range is at most MAX_CITED lines, and the
     quote (12 characters or more) is in the added lines of that file, in the hunk nearest the cited lines and within 20 lines
-    of them, or in one acceptance criteria section. As pre-existing: pre_existing_allowed holds, and no line from the first cited
-    to the last is added or beside a removal in the code host's diff, which must be there. Any other drop leaves the finding in. A finding in no known lens is
+    of them, or in one acceptance criteria section. As pre-existing: no line from the first cited to the last is added or beside
+    a removal in the code host's diff, which must be there. Either kind also needs drop_allowed. Any other drop leaves the
+    finding in. A finding in no known lens is
     kept as general and counted, a security one in the security lens. Only an entry that is not a dict is set aside."""
     slug = lambda w: re.sub(r'[\s_]+', '-', str(w or '').strip().lower())
     added, touched, spans = scanned(hosted) if hosted is not None else ({}, {}, {})
@@ -907,7 +912,8 @@ def verified(findings, hosted, sections, marks):
     for f in findings:
         if not isinstance(f, dict):
             continue
-        lens = slug(f.get('lens'))
+        written = f.get('lens')
+        lens = slug(written)
         if lens not in LENSES:
             unnamed += 1
             lens = 'security' if slug(f.get('category')) == 'security' else 'general'
@@ -926,11 +932,11 @@ def verified(findings, hosted, sections, marks):
             hunks = {nearest: [t for n, t, h in added.get(path, []) if h == nearest and first - NEAR_QUOTE <= n <= last + NEAR_QUOTE]}
             places = [review_check.norm(' '.join(ts)).casefold() for ts in hunks.values()] + criteria
             ok = (len(quote) >= QUOTE_MIN and plain and last - first <= MAX_CITED and canonical(f.get('path')) and path in touched_files
-                  and intended_allowed(f, areas, marks) and any(quote in t for t in places))
+                  and drop_allowed(f, written, areas, marks) and any(quote in t for t in places))
         elif kind == 'pre-existing':
             path = pnorm(f.get('path'))
             moved = [n for n, _, _ in added.get(path, [])] + sorted(touched.get(path, ()))
-            ok = (hosted is not None and plain and canonical(f.get('path')) and pre_existing_allowed(f, areas, marks)
+            ok = (hosted is not None and plain and canonical(f.get('path')) and drop_allowed(f, written, areas, marks)
                   and not any(first <= n <= last for n in moved))
         else:
             keep.append(f)

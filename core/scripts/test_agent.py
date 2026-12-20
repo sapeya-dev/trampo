@@ -5690,7 +5690,7 @@ class ReviewLens(ReviewAgentWorld):
         self.assertIn('Lens: security.', texts[1])
 
     def test_an_intended_drop_whose_quote_is_in_the_changes_added_lines_removes_the_finding(self):
-        texts = self.review(self.lens(verifier={'drop': 'intended', 'quote': self.WHY}))
+        texts = self.review(self.lens(verifier={'drop': 'intended', 'quote': self.WHY}, severity='MINOR'))
         self.assertEqual(len(texts), 1)
         self.assertIn('dropped 1 as intended', texts[0])
         self.assertIn('Posted 0 of 0 findings', texts[0])
@@ -5703,7 +5703,7 @@ class ReviewLens(ReviewAgentWorld):
 
     def test_an_intended_drop_may_quote_the_items_criteria(self):
         self.link('## Notes\n\nNothing here.\n\n## Acceptance criteria\n\n- a refund shows the total twice on the statement.\n')
-        texts = self.review(self.lens(verifier={'drop': 'intended', 'quote': 'a refund shows the total twice'}))
+        texts = self.review(self.lens(verifier={'drop': 'intended', 'quote': 'a refund shows the total twice'}, severity='MINOR'))
         self.assertIn('dropped 1 as intended', texts[0])
         self.assertFalse(any('The total is doubled' in t for t in texts))
 
@@ -5866,6 +5866,42 @@ class VerifierRules(unittest.TestCase):
         for category, sev in (('style', 'NIT'), ('docs', 'MINOR'), ('crash', 'BLOCKER')):
             with self.subTest(category=category, severity=sev):
                 self.assertTrue(self.caller(category=category, severity=sev, lens='contracts'))
+
+    WANTED_DIFF = ('--- a/lib/report.py\n+++ b/lib/report.py\n@@ -1,6 +1,6 @@\n def total(items):\n'
+                   '-    return sum(i.width for i in items)\n'
+                   '+    return sorted_twice_on_purpose(sum(i.width for i in items))  # rescan every item on each call, as wanted\n'
+                   ' \n \n def render(items):\n     size = total(items) * 100\n')
+    EVIDENCE = {'intended': {'line': 2, 'verifier': {'drop': 'intended', 'quote': 'rescan every item on each call'}},
+                'pre-existing': {'line': 6, 'verifier': {'drop': 'pre-existing'}}}
+
+    def wanted(self, kind, **kw):
+        """Whether a finding marked `kind` stays, on a change whose own added comment carries the quote."""
+        f = {'path': 'lib/report.py', 'title': 't', 'severity': 'MINOR', 'category': 'style', 'lens': 'general',
+             **self.EVIDENCE[kind], **kw}
+        kept, _ = review_agent.verified([f], self.WANTED_DIFF, [], self.MARKS)
+        return bool(kept)
+
+    def test_the_authors_own_comment_never_drops_a_major_a_blocker_or_a_contracts_finding_as_intended(self):
+        self.assertTrue(self.wanted('intended', severity='MAJOR', category='performance'))
+        self.assertTrue(self.wanted('intended', severity='BLOCKER', category='tests', lens='failure-paths'))
+        self.assertTrue(self.wanted('intended', severity='MAJOR', category='docs', lens='contracts'))
+
+    def test_both_drop_kinds_share_one_allowlist_of_severity_lens_and_category(self):
+        for kind in self.EVIDENCE:
+            with self.subTest(kind=kind, case='allowed'):
+                self.assertFalse(self.wanted(kind))
+            for sev in ('BLOCKER', 'MAJOR', ' major ', 'critical', 'high', 'severe', None, 3, ['MINOR']):
+                with self.subTest(kind=kind, severity=sev):
+                    self.assertTrue(self.wanted(kind, severity=sev))
+            for sev in ('MINOR', 'NIT', 'minor', 'low', 'medium'):
+                with self.subTest(kind=kind, severity=sev):
+                    self.assertFalse(self.wanted(kind, severity=sev))
+            for lens in ('contracts', 'Contracts ', ['contracts'], ['general'], 7, {'lens': 'general'}):
+                with self.subTest(kind=kind, lens=lens):
+                    self.assertTrue(self.wanted(kind, lens=lens))
+            for category in ('crash', 'data loss', 'money', 'payments', 'correctness', 'security', None, 7, '', ['style']):
+                with self.subTest(kind=kind, category=category):
+                    self.assertTrue(self.wanted(kind, category=category))
 
     def test_a_quote_beside_the_cited_line_stands_and_so_does_one_from_the_criteria_section(self):
         self.assertTrue(self.dropped('intended', quote='kept on purpose for the cases')[0])
