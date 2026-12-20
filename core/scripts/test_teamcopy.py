@@ -199,7 +199,11 @@ class Refused(Case):
 
     def test_a_direct_write_to_a_ref_file_keeps_the_plain_message(self):
         for cmd in ('echo x > .git/packed-refs', "sed -i '' s/a/b/ .git/packed-refs",
-                    "python3 - <<'EOF'\nopen('a.md', 'w').write('x')\nEOF\necho x > .git/packed-refs"):
+                    "python3 - <<'EOF'\nopen('a.md', 'w').write('x')\nEOF\necho x > .git/packed-refs",
+                    "python3 -c \"open('.git/refs/heads/main','w').write('x')\"",
+                    "python3 - <<'EOF'\nopen('.git/packed-refs', 'w').write('x')\nEOF",
+                    "python3 -c \"import shutil; shutil.copy('a','.git/packed-refs')\"",
+                    "node -e \"require('fs').writeFileSync('.git/packed-refs','x')\""):
             with self.subTest(cmd):
                 why = self.bash(cmd) or ''
                 self.assertIn("it writes into git's refs or config", why)

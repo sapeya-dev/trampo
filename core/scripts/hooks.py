@@ -295,7 +295,7 @@ def ledger_why(ws, cmd, path):
     if (path and inside(path, Path(ws) / 'telemetry' / 'events')) or (cmd and shellread.shell_write(cmd, [LEDGER_FILE], raw=True)):
         why = ('the session ledger is written only by event.py and by the hooks that read a person\'s yes: a line a session '
                'wrote itself, an approve line most of all, would be a yes it gave itself. Read it, never write it')
-        if cmd and shellread.interpreter_only(cmd, [LEDGER_FILE], raw=True):
+        if cmd and shellread.text_only(cmd, [LEDGER_FILE], raw=True):
             why += script_note('the ledger')
         return why
     return None
@@ -370,7 +370,7 @@ REF_WORDS = r'''(?i:(?<![\w.-])(?:\.git/(?:refs/|packed-refs|config)|refs/(?:rem
 
 
 def store_write(ws, cwd, cmd, path):
-    """(a write form, an interpreter on the line) by which the call writes a ref, the packed refs or git's config: in a
+    """(whether the call writes a ref, the packed refs or git's config, whether only a script's text names one): in a
     `.git` folder, or in the folder the workspace's or this checkout's worktrees share, wherever it is kept and however
     the path to it is spelled."""
     runs = shellread.write_texts(cmd) if cmd and not path else ''
@@ -386,7 +386,8 @@ def store_write(ws, cwd, cmd, path):
     if path:
         return kept(str(path)), False
     # a part that only reads, such as a grep filtering a commit's output, names a ref file as a pattern, not a target
-    return shellread.write_rules(runs, [REF_WORDS, *(re.escape(t) for t in PATH_WORD.findall(runs) if kept(t))], raw=True)
+    names = [REF_WORDS, *(re.escape(t) for t in PATH_WORD.findall(runs) if kept(t))]
+    return shellread.shell_write(runs, names, raw=True), shellread.text_only(runs, names, raw=True)
 
 
 def team_copy_why(ws, data, cmd, path, cwd):
@@ -396,8 +397,8 @@ def team_copy_why(ws, data, cmd, path, cwd):
         return None
     did = cmd and shellread.moves_team_copy(cmd)
     if not did:
-        form, script = store_write(ws, cwd, cmd, path)
-        did = (form or script) and "it writes into git's refs or config" + ('' if form else script_note('the ref file'))
+        writes, text_only = store_write(ws, cwd, cmd, path)
+        did = writes and "it writes into git's refs or config" + (script_note('the ref file') if text_only else '')
     if not did:
         return None
     why = ask(ws, data, TEAM_COPY, TEAM_COPY, cmd or '', subject=subject_of_active(ws, data), path=str(path or ''))

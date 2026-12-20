@@ -331,10 +331,11 @@ def shell_write(cmd, names, raw=False, by_target=False):
     return any(write_rules(cmd, names, raw, by_target))
 
 
-def interpreter_only(cmd, names, raw=False):
-    """Whether shell_write holds the command only because an interpreter and a write call share its line."""
+def text_only(cmd, names, raw=False):
+    """Whether shell_write holds the command only because a script with a write call shares its line and the name sits
+    in other text, never as a string of its own the script could open."""
     form, interpreter = write_rules(cmd, names, raw)
-    return interpreter and not form
+    return interpreter and not form and not write_rules(cmd, names, raw, by_target=True)[1]
 
 
 def write_rules(cmd, names, raw=False, by_target=False):
