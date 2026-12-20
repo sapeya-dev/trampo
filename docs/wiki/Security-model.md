@@ -144,16 +144,34 @@ A standing grant is a written entry in `memory/shared/grants.md` that opens a ga
   or in a folder a recursive search walks. The walk starts for grep spelled `-r`, `-R`, `--recursive`,
   `--dereference-recursive`, `-d recurse`, `-drecurse` or `--directories=recurse` (and `--directories recurse`), and
   follows links for `-R` and `--dereference-recursive`; rg always walks, and counts a hidden file only with
-  `--hidden`, `-.`, or `-u` given twice (`-uu`, `-u -u`, `--unrestricted` twice). Abbreviated long options
-  (`--recur`, `--dir=recurse`, `--dereference`, `--unr`) and a `-d` placed after a letter that takes a value in the
-  same word (`-Td recurse`) are not recognised, so those calls pass, as on main. A path the shell would still expand (`"$PWD"`, `~`, a glob) is not walked. A shell search over more
-  than 5000 folders is not checked past that limit: it is judged by what the walk saw and otherwise let through, with
-  the sandbox as the hard stop (the Grep tool still refuses past the limit). rg's `-L` follows links and prints matches, so it is not read as grep's quiet
-  `-L`. A Grep glob is refused
-  when it names a `.env` or settings file (`settings.local.json`, `*.settings.json`), and is otherwise matched against
-  `.env` files only, so a broad glob such as `*.json` can reach a settings file; a Read or shell command naming one is
-  still refused. It reads the call's text, never its output, so it narrows the commonest leaks and is not a sandbox: a program
-  that reads the file itself, or a variable whose name says nothing, gets past it.
+  `--hidden`, `-.`, or `-u` given twice (`-uu`, `-u -u`, `--unrestricted` twice). rg's `-L` follows links and prints
+  matches, so it is not read as grep's quiet `-L`. A Grep glob is refused when it names a `.env` or settings file
+  (`settings.local.json`, `*.settings.json`), and is otherwise matched against `.env` files only, so a broad glob such
+  as `*.json` can reach a settings file; a Read or shell command naming one is still refused. A command substitution
+  inside a heredoc body that is data (a quoted delimiter, fed to `cat`, `tee` or a commit message, on a line where
+  nothing else runs text) is not read as one, since bash never expands it. It reads the call's text, never its output,
+  so it narrows the commonest leaks and is not a sandbox: a program that reads the file itself, or a variable whose
+  name says nothing, gets past it.
+- What stops a read the `secret-read` check lets through: in a person's own session, nothing from Trampo, since that
+  session runs with no sandbox Trampo sets. A worker runs in the sandbox, whose `denyRead` covers only the team's
+  declared `credential_dirs`, so a `.env` file in the worker's own tree is readable there too.
+- Known gaps of the `secret-read` check. Each of these calls passes:
+  - abbreviated long options: `grep --recur`, `grep --dir=recurse`, `grep --dereference`, `rg --unr --unr`;
+  - a `-d` after a letter that takes a value, in the same word: `grep -Td recurse PORT .`;
+  - brace expansion building the options: `grep {-r,PORT} ...`;
+  - a path the shell expands: `grep -r PORT "$PWD"`, `~`, or a glob such as `grep PORT .e*` or `.[e]nv*`;
+  - word splitting of a variable: `f="PORT .env"; grep $f`;
+  - file names that come from a pipe: `ls -a | xargs grep PORT`;
+  - a jq key path whose key word is not recognised as secret, such as `jq '.a[0].API_KEY' x.json`;
+  - `rg -L` following a link that sits inside a walked folder, which the walk does not follow;
+  - a secret file under `node_modules` or `.git`, which the walk skips;
+  - a link swapped between the check and the run, as for every file check;
+  - a shell search over more than 5000 folders, judged by what the walk saw (the Grep tool still refuses past the
+    limit).
+- A false refusal the check keeps: text that only names a secret file, such as a grep pattern for the runtime's
+  settings file or a script that mentions it, is refused as a read, since the check cannot tell that text from a real
+  read. The way around: search with the Grep tool, give the pattern after `-e` in quotes or in a pattern file, and
+  write a script that names the file with the file tool.
 - Another runtime that only reads `AGENTS.md` gets the rules as text and none of the hooks.
 
 ## The backstop each gated action must name

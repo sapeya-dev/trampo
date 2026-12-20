@@ -6,6 +6,12 @@ was built from. Unless an entry says more, upgrading means setting `core_version
 
 ## [Unreleased]
 
+### Changed
+- The security model lists every known gap of the `secret-read` check, each call that passes it, and what stops such a read (issue #131). A person's own session has no sandbox from Trampo, and a worker's sandbox denies reads only in the team's `credential_dirs`, so a `.env` in the worker's own tree is readable. It also names the false refusal the check keeps, text that only names a secret file, and the way around it (issue #94). An earlier line said the sandbox was the hard stop for a search past the walk limit, which held only for credential folders in a worker.
+
+### Fixed
+- A command substitution (backticks or `$(...)`) inside a heredoc body that is data is no longer read as one by the `secret-read` check (issue #94). A body is data when its delimiter is quoted and it is fed to `cat`, `tee` or a commit message on a line where nothing else runs text, the rule the write checks already use. So a note that names `env` in backticks is no longer refused as printing the whole environment. An unquoted heredoc, and one fed to a shell, an interpreter or `eval`, are still read.
+
 ## [0.11.1] - 2026-12-20
 
 ### Fixed
