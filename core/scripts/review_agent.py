@@ -10,7 +10,13 @@ its head commit, one worker per change, and comments; it never approves, merges,
 
 agents/NAME.yaml (kind: review): assignee (the name the code host shows on the agent's comments), cap, interval, launch
 (a program that makes a worktree for one review request, starts its worker, and prints the worktree as its last line),
-review_minutes, intake_hours, max_comments.
+review_minutes, intake_hours, max_comments, reviewer (single, the default, or lens).
+
+`reviewer: lens` briefs the one worker to run three finders (general, failure paths, contracts) and the security pass, then a
+verifier, through sessions/<review>/review-lens.md. The verifier's drops are checked here: a drop as intended needs words
+the change's added lines or the item's criteria hold, and is never allowed for data loss, money, security or a crash; a drop
+as pre-existing needs cited lines the code host's diff leaves unchanged. `review_daily_cost_cap` in workspace.yaml (dollars
+over the UTC day's review sessions) sends later reviews of the day to the single pass.
 
 A change whose diff touches a marked area (review_check.py --security) gets the security pass. The tick reads that diff
 from the code host, never the one a worker hands over: the worker traces each marked file, a secret in the diff is posted
@@ -25,6 +31,7 @@ no PASS naming the review's exact head.
 """
 import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -32,6 +39,7 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
+import approval
 import colours
 import comment_flags
 import event
@@ -41,6 +49,7 @@ import review_check
 import severity
 from agent import (DAY, NOT_A_PASS, answered, begin, candidate, day_ledger, findings_answer, finish, forget, heard, ledger, load, mark, memory_text, outside, quiet_for, say, settle,
                    share, spec, stamp, start, tell, unranked, when)
+import common
 from common import load_events, same
 from run import slot_rows
 from slot import diff_text
@@ -54,6 +63,7 @@ launch: agents/launch-{name}.sh
 review_minutes: 60
 intake_hours: 2
 max_comments: 20
+reviewer: single
 '''
 LESSONS = 'memory/review/lessons.md'
 SUPPRESSIONS = 'memory/review/suppressions.md'
@@ -83,6 +93,35 @@ STD01 = 'std-01'
 MEASURE_MAX = 8_000_000
 HEAD = re.compile(r'[0-9a-fA-F]{7,64}')
 NO_ITEM = 'No item names this change, so no verification evidence was read.'
+
+LENS_FILE = 'review-lens.md'
+LENSES = ('general', 'failure-paths', 'contracts', 'security')
+DAILY_CAP = 'review_daily_cost_cap'
+QUOTE_MIN = 12
+LENS_BRIEF = f"""# Lens review
+
+This change gets a lens review. Read review-evidence.md in this folder first and keep it open in every pass: the QA pass, the
+CI result and the runbooks it holds are inputs to each lens, not only the first.
+
+Run four passes over the whole diff, each by itself, then a fifth that verifies:
+
+1. general: correctness of what the change does, against the item's acceptance criteria.
+2. failure paths: what happens when a call fails, an input is missing or empty, a state is stale, or a step runs twice.
+3. contracts: what the change breaks for its callers, its data formats, its settings and its documented behaviour.
+4. security: the security pass of your brief, exactly as in a single review.
+5. verifier: re-read every finding of the four passes against the diff and the files at head, as a reader who did not write it.
+
+Every finding in the findings file carries "lens": one of {', '.join(LENSES)}. A finding that names no known lens is kept and
+read as general (a security one as security), and the summary counts it.
+
+The verifier marks a finding it would drop with "verifier": {{"drop": "intended", "quote": "<words copied from an added line of the
+diff or from the item's criteria that say this behaviour is wanted>"}} or {{"drop": "pre-existing"}}. Mark pre-existing only
+when the lines the finding cites are not changed by the diff and the change does not cause the problem. Either mark is checked
+in code and can only drop a MINOR or NIT finding of a low-risk class outside the contracts lens: a contracts finding, a BLOCKER
+or MAJOR, and a finding of any other class stay posted whatever you mark. Never mark a finding of data loss, money, security or a crash
+as intended. Keep every marked finding in the file: the tick checks each drop in code, and a drop it cannot confirm leaves
+the finding standing.
+"""
 
 
 class Unread(ValueError):
@@ -644,6 +683,8 @@ def tick(ws, name, now=None):
         rec['items'], rec['unlinked'], problems = item_of(ws, ref)
         rec['unchecked'] = unchecked_why(head) if rec['items'] else None
         notes += [f'{ref}: {p}' for p in problems] + give_evidence(ws, rec, row)
+        rec['reviewer'], rec['notice'] = reviewer_for(ws, cfg, now)
+        notes += give_lens(ws, rec)
         ok, said = start(ws, cfg, pool, ref, now)
         if ok:
             rec.update(state='working', at=now, tree=tree_of(ws, said) or tree_of(ws, (cfg.get('printed') or [''])[0]))
@@ -671,6 +712,245 @@ def without(value, secrets):
     if isinstance(value, dict):
         return {k: without(v, secrets) for k, v in value.items()}
     return value
+
+
+def host_diff(ws, ref):
+    """The code host's diff of a change as text, or None when it gives none."""
+    hosted = answered(ws, 'code-host', 'diff', ref)[0]
+    return diff_text(hosted)[0] if hosted is not None else None
+
+
+def listed_changes(ws):
+    return slot_rows(ws, 'code-host', 'list') or []
+
+
+def day_spend(ws, name, now):
+    """Dollars the agent's review sessions of the UTC day of `now` cost at the team's prices: the sessions its spawn lines of
+    that day's ledger name. A session that cannot be read (unpriced, unknown or still running) counts as the day's largest
+    priced one, and a day with sessions and none priced is at infinity, so the cap holds. So is a day whose ledger cannot be
+    read: a line that is not an event, bytes that do not decode, a folder, a link, a file that will not open, and a session
+    cost that is negative, not finite or not a number."""
+    import review_judge
+    sid = f'{name}-{datetime.fromtimestamp(now, timezone.utc):%Y%m%d}'
+    try:
+        rel = f'telemetry/events/{sid}.jsonl'
+        if os.path.lexists(Path(ws) / rel) and (common.path_problem(ws, rel) or not (Path(ws) / rel).is_file()):
+            return math.inf
+        events, bad = common.session_ledger(ws, sid)
+        if bad:
+            return math.inf
+        costs = [review_judge.session_cost(ws, e['worker']) if e.get('worker') else None for e in events if e.get('ev') == 'spawn']
+    except Exception:
+        return math.inf
+    priced = [c for c in costs if c is not None]
+    if any(isinstance(c, bool) or not isinstance(c, (int, float)) or not math.isfinite(c) or c < 0 for c in priced):
+        return math.inf
+    return sum(priced) + (len(costs) - len(priced)) * (max(priced) if priced else math.inf) if costs else 0
+
+
+def daily_cap(raw):
+    """The cap in dollars, or None when it is not a finite number above zero."""
+    if isinstance(raw, bool):
+        return None
+    try:
+        cap = float(str(raw))
+    except ValueError:
+        return None
+    return cap if math.isfinite(cap) and cap > 0 else None
+
+
+def reviewer_for(ws, cfg, now):
+    """(single or lens, a sentence for the summary or None). Under lens, a day that has spent the cap sends the review to the
+    single pass, and so does a cap that is set and cannot be read; no prices leave the review as configured and say so. A
+    single review is never noticed."""
+    if str(cfg.get('reviewer') or 'single') != 'lens':
+        return 'single', None
+    conf = approval.approved_config(ws)
+    if conf.get(DAILY_CAP) is None:
+        return 'lens', None
+    cap = daily_cap(conf[DAILY_CAP])
+    unread = ('The daily review cost cap could not be read (it needs a positive number of dollars and prices in workspace.yaml), '
+              'so this review ran %s.')
+    if cap is None:
+        return 'single', unread % 'the single pass'
+    if not isinstance(conf.get('prices'), dict) or not conf['prices']:
+        return 'lens', unread % 'as configured'
+    try:
+        spent = day_spend(ws, cfg['name'], now)
+    except Exception:
+        spent = math.inf
+    if spent >= cap:
+        said = f'{spent:g} spent on the UTC day' if math.isfinite(spent) else 'the day\'s spend could not be read or priced'
+        return 'single', (f'The daily review cost cap of {cap:g} dollars was reached ({said}, a session '
+                          'that cannot be read counted as the largest priced one), so this review ran the single pass; the '
+                          'security pass ran as always.')
+    return 'lens', None
+
+
+def give_lens(ws, rec):
+    """Write the lens brief for a lens review, or remove an earlier one; a lens review whose brief cannot be written runs
+    single. The tick's notes. Nothing is built from a reference that is not a plain folder name."""
+    ref = rec['ref']
+    if not colours.ITEM.fullmatch(ref):
+        if rec['reviewer'] == 'lens':
+            rec.update(reviewer='single', notice='The lens brief could not be written, so this review ran the single pass.')
+            return [f'{shown(ref, 60)}: its name is not a plain folder name, so it runs the single pass']
+        return []
+    if rec['reviewer'] == 'lens':
+        try:
+            state_note(ws, LENS_FILE, LENS_BRIEF, folder=('sessions', ref))
+            return []
+        except OSError as e:
+            rec.update(reviewer='single', notice='The lens brief could not be written, so this review ran the single pass.')
+            return [f'{ref}: the lens brief could not be written ({shown(e, 100)}), so it runs the single pass']
+    try:
+        fd = walked(ws, ('sessions', ref))
+        try:
+            os.unlink(LENS_FILE, dir_fd=fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+    return []
+
+
+CRITERIA = re.compile(r'^(#{1,6})\s+acceptance criteri', re.I)
+LOW_RISK = ('naming', 'formatting', 'style', 'preference', 'docs', 'documentation', 'comments', 'tests', 'performance')
+MAX_CITED = 50
+NEAR_QUOTE = 20
+
+
+def criteria_sections(text):
+    """[text] of each acceptance criteria section of an item's record: a heading naming them, to the next heading of the same
+    or a higher level. The rest of the record is never a place a quote may come from."""
+    out, level, lines = [], None, []
+    for line in str(text or '').splitlines():
+        m = re.match(r'^(#{1,6})\s', line)
+        if level is not None and m and len(m[1]) <= level:
+            out.append('\n'.join(lines))
+            level, lines = None, []
+        if level is None and CRITERIA.match(line):
+            level, lines = len(CRITERIA.match(line)[1]), []
+        elif level is not None:
+            lines.append(line)
+    return out + (['\n'.join(lines)] if level is not None else [])
+
+
+def pnorm(path):
+    return '/'.join(PurePosixPath(str(path or '')).parts).casefold()
+
+
+def canonical(path):
+    """Whether a finding's path is already written the way the diff writes it: relative, with no empty, `.` or `..` part, no
+    a/ or b/ prefix, no backslash and no surrounding space. A drop never stands for any other spelling."""
+    if not isinstance(path, str) or not path or path != path.strip() or '\\' in path:
+        return False
+    parts = path.split('/')
+    return not (path.startswith('/') or any(p in ('', '.', '..') for p in parts) or parts[0] in ('a', 'b') and len(parts) > 1)
+
+
+def protected(f, areas, marks):
+    """Whether a finding is in the security lens or category, or its file is in a marked area, by the diff's areas or by its own
+    name. No drop stands for it."""
+    path = pnorm(f.get('path'))
+    return (f.get('lens') == 'security' or re.sub(r'[\s_]+', '-', str(f.get('category')).strip().lower()) == 'security'
+            or any(path in {pnorm(p) for p in paths} for paths in areas.values()) or review_check.marked_path(f.get('path'), marks))
+
+
+def scanned(diff):
+    """({path: [(new line, text, hunk number)] of added lines}, {path: {new lines that are or touch a removal}}, {path: {hunk
+    number: (first new line, last)}}) of a diff as `review_check.walk` reads it, the path as pnorm reads it. A removal marks
+    the line before it and the one after."""
+    added, touched, spans = {}, {}, {}
+    for kind, path, at, text, hunk in review_check.walk(diff or ''):
+        key = pnorm(path)
+        if kind == 'hunk':
+            spans.setdefault(key, {})[hunk] = (at, at + max(text, 1) - 1)
+        elif kind == 'add':
+            added.setdefault(key, []).append((at, text, hunk))
+        elif kind == 'del':
+            touched.setdefault(key, set()).update((at - 1, at))
+    return added, touched, spans
+
+
+def intended_allowed(f, areas, marks):
+    """Whether a finding may be dropped as intended: its category is one of LOW_RISK and it is not `protected`. Any other
+    category, a missing one or one that is not text keeps the finding."""
+    category = f.get('category')
+    if not isinstance(category, str) or re.sub(r'[\s_]+', '-', category.strip().lower()) not in LOW_RISK:
+        return False
+    return not protected(f, areas, marks)
+
+
+def drop_allowed(f, lens, areas, marks):
+    """Whether a finding may be dropped at all, as intended or as pre-existing; each kind then needs its own evidence. A quote
+    can come from the change's own added lines, so its author controls it, and unchanged lines do not mean the change left
+    them working: a contracts finding is about exactly that. So a drop stands only for a lens that is a word other than
+    contracts (`lens` as the finding wrote it: anything else is read as contracts), a severity that ranks medium or low on
+    the shipped scale (a missing or unmapped one ranks critical), and a category intended_allowed accepts."""
+    if lens is not None and not isinstance(lens, str) or re.sub(r'[\s_]+', '-', str(lens or '').strip().lower()) == 'contracts':
+        return False
+    rank = severity.rank(f.get('severity'), severity.table(None, review_check.CODE), set()) if isinstance(f.get('severity'), str) else 0
+    return severity.RANKS[rank] in ('medium', 'low') and intended_allowed(f, areas, marks)
+
+
+def verified(findings, hosted, sections, marks):
+    """(the findings that stay, the summary's sentences) of a lens review once the verifier's drops are checked. A drop stands
+    only when it holds, and never for a path that is not `canonical`, nor for a `protected` finding. As intended: the category
+    is a low-risk one (intended_allowed), the file is one the diff touches, the cited range is at most MAX_CITED lines, and the
+    quote (12 characters or more) is in the added lines of that file, in the hunk nearest the cited lines and within 20 lines
+    of them, or in one acceptance criteria section. As pre-existing: no line from the first cited to the last is added or beside
+    a removal in the code host's diff, which must be there. Either kind also needs drop_allowed. Any other drop leaves the
+    finding in. A finding in no known lens is
+    kept as general and counted, a security one in the security lens. Only an entry that is not a dict is set aside."""
+    slug = lambda w: re.sub(r'[\s_]+', '-', str(w or '').strip().lower())
+    added, touched, spans = scanned(hosted) if hosted is not None else ({}, {}, {})
+    touched_files = {pnorm(e[1]) for e in review_check.walk(hosted or '') if e[0] == 'file'}
+    areas = review_check.marked(hosted, marks) if hosted is not None else {}
+    criteria = [review_check.norm(t).casefold() for t in sections]
+    keep, gone, refused, unnamed = [], Counter(), 0, 0
+    for f in findings:
+        if not isinstance(f, dict):
+            continue
+        written = f.get('lens')
+        lens = slug(written)
+        if lens not in LENSES:
+            unnamed += 1
+            lens = 'security' if slug(f.get('category')) == 'security' else 'general'
+        f = {**f, 'lens': lens}
+        v = f.get('verifier')
+        kind = slug(v.get('drop')) if isinstance(v, dict) else None
+        first, last = f.get('line'), f.get('end_line', f.get('line'))
+        if last is None:
+            last = first
+        plain = all(type(n) is int for n in (first, last)) and first <= last
+        if kind == 'intended':
+            quote = review_check.norm(v.get('quote', '')).casefold()
+            path = pnorm(f.get('path'))
+            gap = lambda h: max(spans[path][h][0] - last, first - spans[path][h][1], 0) if plain else None
+            nearest = min(spans.get(path, {}), key=lambda h: (gap(h), h), default=None) if plain else None
+            hunks = {nearest: [t for n, t, h in added.get(path, []) if h == nearest and first - NEAR_QUOTE <= n <= last + NEAR_QUOTE]}
+            places = [review_check.norm(' '.join(ts)).casefold() for ts in hunks.values()] + criteria
+            ok = (len(quote) >= QUOTE_MIN and plain and last - first <= MAX_CITED and canonical(f.get('path')) and path in touched_files
+                  and drop_allowed(f, written, areas, marks) and any(quote in t for t in places))
+        elif kind == 'pre-existing':
+            path = pnorm(f.get('path'))
+            moved = [n for n, _, _ in added.get(path, [])] + sorted(touched.get(path, ()))
+            ok = (hosted is not None and plain and canonical(f.get('path')) and drop_allowed(f, written, areas, marks)
+                  and not any(first <= n <= last for n in moved))
+        else:
+            keep.append(f)
+            continue
+        if ok:
+            gone[kind] += 1
+        else:
+            refused += 1
+            keep.append(f)
+    out = ['Lens review: three finders, the security pass and a verifier.']
+    out += [f"The verifier dropped {' and '.join(f'{n} as {k}' for k, n in gone.items())}."] if gone else []
+    out += [f'The code refused {refused} drop{"s" * (refused > 1)}, so the finding{"s" * (refused > 1)} stand{"s" * (refused == 1)}.'] if refused else []
+    out += [f'{unnamed} finding{"s" * (unnamed > 1)} named no known lens and {"were" if unnamed > 1 else "was"} read as general.'] if unnamed else []
+    return keep, out
 
 
 def comment_counts(tree, hosted, kept):
@@ -703,6 +983,12 @@ def checked(ws, rec, findings, diff, labels, now, hold=False):
         raise ValueError('the findings file holds no table with a list of findings')
     data['findings'] = [{**f, 'category': 'general'} if str(f.get('category')).strip().lower() == GAP else f
                         for f in data.get('findings', [])]
+    hosted, unread = answered(ws, 'code-host', 'diff', rec['ref'])
+    hosted, unread = diff_text(hosted) if hosted is not None else (None, unread)
+    lens_said = []
+    if rec.get('reviewer') == 'lens':
+        sections = [c for i in rec.get('items') or [] for c in criteria_sections(held_text(ws, ('sessions', i, 'session.md'))[0] or '')]
+        data['findings'], lens_said = verified(data['findings'], hosted, sections, review_check.marks(ws))
     rules_file = Path(ws) / SUPPRESSIONS
     rules = review_check.suppressions(rules_file.read_text(encoding='utf-8')) if rules_file.is_file() else []
     before = [{**p, 'open': not p.get('refuted')} for p in rec.get('posted', {}).values()]
@@ -713,8 +999,6 @@ def checked(ws, rec, findings, diff, labels, now, hold=False):
     rows, keep = review_check.check(data, rec['tree'], diff, before, POST_CAP, rules, severity.table(ws, review_check.CODE), labels,
                                     trusted=(gap,) if gap else ())
     # the worker read the change's own text, which can lead it to leave a file or a secret out of the diff it hands over
-    hosted, unread = answered(ws, 'code-host', 'diff', rec['ref'])
-    hosted, unread = diff_text(hosted) if hosted is not None else (None, unread)
     secrets = review_check.secrets(hosted or '')
     values = [s[3] for s in secrets + review_check.secrets(diff)]
     data, rows = without(data, values), [(i, without(f, values), why) for i, f, why in rows]
@@ -735,10 +1019,12 @@ def checked(ws, rec, findings, diff, labels, now, hold=False):
     holding = (f" Held {len(held)} findings: {', '.join(f'{n} {w}' for w, n in by.items())}. Findings are held while the agent starts "
                f"out: the first {HELD_REVIEWS} reviews post a summary only." if held else '')
     unlinked = [t for t in (rec.get('unlinked'), f"QA proof was not checked: {rec['unchecked']}." if rec.get('unchecked') else None) if t]
+    lens_said += [rec['notice']] if rec.get('notice') else []
     summary = (f"Reviewed at {shown(data.get('head_commit'), 40)}: {shown(data.get('summary'), 1500)} Posted {len(kept)} of "
-               f"{len(rows)} findings.{holding} {' '.join(unchecked + passed + unlinked)} This is not an approval.")
+               f"{len(rows)} findings.{holding} {' '.join(unchecked + passed + unlinked + lens_said)} This is not an approval.")
+    lensed = lambda f: f" Lens: {f['lens']}." if rec.get('reviewer') == 'lens' and f.get('lens') else ''
     paragraphs = [f"severity: {said(f)}\n{shown(f.get('category'), 30)}: {shown(f.get('title'), 160)}. "
-                  f"{shown(f.get('body'), 1200)} ({shown(f.get('path'), 160)}:{f['line']})" for f in kept] + found
+                  f"{shown(f.get('body'), 1200)}{lensed(f)} ({shown(f.get('path'), 160)}:{f['line']})" for f in kept] + found
     rec['paths'] = sorted(review_check.changed(diff))
     remember = {f"{f['path']}:{f['line']}": {'path': f['path'], 'line': f['line'], 'category': f.get('category'),
                                              'quote': f.get('evidence_quote', ''), 'head': rec.get('head'), 'keys': [] if f.get('category') == GAP else cited(rec, f)}

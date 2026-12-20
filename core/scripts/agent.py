@@ -335,7 +335,7 @@ def launch(ws, cfg, item, ports=(), brief=None, extra=None):
 
 AGENT_ENV = 'TRAMPO_AGENT'
 STARTS = ('run', 'tick', 'monitor', 'release', 'review', 'pause', 'resume', 'recover', 'close-watch')
-JUDGING = ('freeze', 'replay', 'judge')
+JUDGING = ('freeze', 'replay', 'judge', 'benchmark')
 QUIET_VERBS = ('new', 'reviewed', 'not-reviewed', 'wait', 'handover', 'last')
 
 
@@ -2359,12 +2359,13 @@ def main(argv=None):
     p = argparse.ArgumentParser(prog='agent.py')
     p.add_argument('--ws', default='.')
     p.add_argument('verb', choices=('run', 'new', 'tick', 'monitor', 'release', 'review', 'reviewed', 'not-reviewed', 'wait', 'close-watch',
-                                    'handover', 'pause', 'resume', 'last', 'questions', 'recover', 'let-go', *JUDGING))
+                                    'handover', 'pause', 'resume', 'last', 'questions', 'recover', 'estimate', 'let-go', *JUDGING))
     p.add_argument('name')
     p.add_argument('rest', nargs='*', help='new: KIND; wait: ITEM KEY; handover: ITEM; reviewed: REVIEW; not-reviewed: REVIEW WHY')
     for flag in ('--findings', '--diff'):
         p.add_argument(flag, help='reviewed: what the review worker wrote, in its worktree or sessions/REVIEW/')
     p.add_argument('--current', action='store_true', help='replay: a run of the reviewer as it stands, kept as one of the two the change is judged against')
+    p.add_argument('--lines', type=float, help='estimate: the typical change size in changed lines, when the code host lists none to measure')
     p.add_argument('--controller', help='recover: the id of this controller start; recovery runs once for each id')
     p.add_argument('--worktree', help='reviewed: ignored; the evidence is checked in the worktree the launch program named')
     p.add_argument('--dry-run', action='store_true', help='monitor, release: a trial tick that posts, shares and remembers nothing')
@@ -2414,6 +2415,9 @@ def main(argv=None):
             p.error('recover takes --controller ID (or TRAMPO_CONTROLLER): the id of this controller start')
         word, notes = recover(ws, a.name, controller)
         print('\n'.join(notes) if notes else word)
+    elif a.verb == 'estimate':
+        import review_judge
+        print(review_judge.estimate(ws, a.name, a.lines))
     elif a.verb in JUDGING:
         import review_judge
         print(getattr(review_judge, a.verb)(ws, a.name, time.time(), *([a.current] if a.verb == 'replay' else [])))

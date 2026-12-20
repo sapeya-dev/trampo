@@ -6,6 +6,7 @@
 Exit 1 on any FAIL. On storage: files the journal in telemetry/events/ is what a missing or changed memory file
 is checked against, and --rebuild puts back what is missing. Size and routing only warn: a team tunes the caps.
 """
+import math
 import os
 import re
 import sys
@@ -472,15 +473,15 @@ def check(ws, rebuild=False):
                      '`approvers:` with one name per line')
 
     for f in sorted((ws / 'agents').glob('*.yaml')):
-        agent_cfg = common.parse_yaml(f.read_text(encoding='utf-8'))
-        who = {f.stem, str(agent_cfg.get('assignee', ''))}
-        if agent_cfg.get('kind') == 'release':
-            fails += [f'agents/{f.name}: {why}' for why in (common.checkpoints(agent_cfg)[1], alert_hours_problem(agent_cfg)) if why]
-            if not listed(agent_cfg, 'systems'):
+        spec = common.parse_yaml(f.read_text(encoding='utf-8'))
+        who = {f.stem, str(spec.get('assignee', ''))}
+        if spec.get('kind') == 'release':
+            fails += [f'agents/{f.name}: {why}' for why in (common.checkpoints(spec)[1], alert_hours_problem(spec)) if why]
+            if not listed(spec, 'systems'):
                 fails.append(f'agents/{f.name}: a release agent lists no systems:, so its watch would read nothing and could never call a release passing')
-            points = common.checkpoints(agent_cfg)[0]
+            points = common.checkpoints(spec)[0]
             try:
-                gap = float(agent_cfg.get('interval', 15))
+                gap = float(spec.get('interval', 15))
             except (TypeError, ValueError):
                 gap = 15.0
             if any((b - a) * 60 < gap for a, b in zip(points, points[1:])):
@@ -488,6 +489,18 @@ def check(ws, rebuild=False):
                              'one tick would read them both, so the earlier is recorded as missed')
         fails += [f'{a} is an approver and also an agent (agents/{f.name}): an agent never gives the yes that gates its own actions'
                   for a in listed(cfg, 'approvers') if any(common.same(a, w) for w in who if w)]
+        if str(spec.get('kind')) == 'review' and spec.get('reviewer') is not None and str(spec['reviewer']) not in ('single', 'lens'):
+            fails.append(f"agents/{f.name}: reviewer: is {shown(spec['reviewer'], 40)}, and must be single or lens")
+    if 'review_daily_cost_cap' in cfg:
+        try:
+            positive = math.isfinite(float(str(cfg['review_daily_cost_cap']))) and float(str(cfg['review_daily_cost_cap'])) > 0
+        except ValueError:
+            positive = False
+        if not positive:
+            fails.append('review_daily_cost_cap: in workspace.yaml must be a positive number of dollars; a person fixes it')
+        elif not isinstance(cfg.get('prices'), dict) or not cfg['prices']:
+            warns.append('review_daily_cost_cap: is set in workspace.yaml and no prices: are, so the day\'s review spend cannot be '
+                         'read and the cap holds nothing; a person adds the prices')
 
     files, links = walk(ws)
     fails += [f'{l.relative_to(ws).as_posix()} is a symbolic link. A link can point anywhere on the machine that opens it, so nothing '

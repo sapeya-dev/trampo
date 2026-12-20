@@ -20,7 +20,10 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import testenv  # noqa: E402
 import agent  # noqa: E402
+import approval  # noqa: E402
 import review_agent  # noqa: E402
+import review_check  # noqa: E402
+import review_judge  # noqa: E402
 import colours  # noqa: E402
 import common  # noqa: E402
 import hooks  # noqa: E402
@@ -5594,6 +5597,615 @@ class ReleaseAlerts(ReleaseMonitorWorld):
         self.assertIn('would tell', ' '.join(notes))
         self.assertEqual(self.records(), [])
         self.assertEqual(self.alarm_notes(), [])
+
+
+class ReviewLens(ReviewAgentWorld):
+    """`reviewer: lens`: three finders and a verifier in one worker's brief, every verifier drop checked in code, a daily cost cap
+    that sends later reviews to the single pass, and the security pass in both."""
+    ITEM = 'item9'
+    WHY = 'the total is doubled on purpose for the cases'
+    DIFF = f'--- a/app.py\n+++ b/app.py\n@@ -10,2 +10,3 @@\n context\n+# {WHY}\n context\n'
+    SECURITY_DIFF = '--- a/auth/login.py\n+++ b/auth/login.py\n@@ -1,1 +1,2 @@\n context\n+check = 1\n'
+
+    def setUp(self):
+        super().setUp()
+        self.ref = self.changes[0]
+        cfg = self.bot / 'agents/review-agent.yaml'
+        cfg.write_text(cfg.read_text().replace('cap: 1', 'cap: 5'))
+        self.reviewer('lens')
+        self.changed(self.DIFF)
+        self.now = time.time()
+        self.cost = {}
+        real = approval.approved_config
+        self.extra = {}
+        for p in (mock.patch.object(approval, 'approved_config', lambda ws: {**real(ws), **self.extra}),
+                  mock.patch.object(review_judge, 'session_cost', lambda ws, session: self.cost.get(session))):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def reviewer(self, kind):
+        cfg = self.bot / 'agents/review-agent.yaml'
+        cfg.write_text(''.join(l for l in cfg.read_text().splitlines(True) if not l.startswith('reviewer:')) + f'reviewer: {kind}\n')
+
+    def capped(self, cap, prices=True):
+        self.extra = {'review_daily_cost_cap': cap, **({'prices': {'m': '1 1 1 1'}} if prices else {})}
+
+    def spend(self, dollars, at=None, session='sess-spent'):
+        agent.diary(self.bot, 'review-agent', 'review', at or self.now, 'spawn', refs=['x'], worker=session)
+        self.cost[session] = dollars
+
+    def brief_file(self):
+        return self.bot / 'sessions' / self.ref / 'review-lens.md'
+
+    def review(self, *found, **more):
+        self.now += 60
+        self.go(self.now)
+        self.reviewed(self.ref, *found, **more)
+        return [c['text'] for c in self.comments(self.ref)]
+
+    def lens(self, lens='general', **kw):
+        return self.finding(15, lens=lens, **{'category': 'performance', **kw})
+
+    def link(self, criteria):
+        f = agent.kept(self.bot) / 'outward.json'
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps({self.ITEM: {'commit': 'c' * 40, 'review': self.ref}}))
+        s = self.bot / 'sessions' / self.ITEM / 'session.md'
+        s.parent.mkdir(parents=True, exist_ok=True)
+        s.write_text(criteria)
+
+    def test_a_lens_review_is_handed_the_lens_brief_with_the_evidence_and_a_single_review_is_not(self):
+        self.review()
+        text = self.brief_file().read_text()
+        for said in ('general', 'failure paths', 'contracts', 'security', 'verifier', 'review-evidence.md', 'Never mark a finding of data loss, money, security or a crash'):
+            self.assertIn(said, text)
+        self.reviewer('single')
+        self.new_head(self.ref)
+        self.now += 120
+        self.go(self.now)
+        self.assertFalse(self.brief_file().exists())
+
+    def test_the_single_reviewer_is_the_default_and_runs_the_single_pass_with_no_lens_text(self):
+        cfg = self.bot / 'agents/review-agent.yaml'
+        cfg.write_text(''.join(l for l in cfg.read_text().splitlines(True) if not l.startswith('reviewer:')))
+        texts = self.review(self.finding(15, lens='general', verifier={'drop': 'pre-existing'}))
+        self.assertFalse(self.brief_file().exists())
+        self.assertIn('Posted 1 of 1 findings', texts[0])
+        self.assertNotIn('Lens', ' '.join(texts))
+        self.assertNotIn('verifier', texts[0].lower())
+
+    def test_each_posted_lens_finding_names_its_lens_and_one_naming_none_stays_as_general_and_is_counted(self):
+        texts = self.review(self.lens('general'), self.finding(16, lens='failure-paths', title='A failed refund leaves a hold'),
+                            self.finding(17, lens='contracts', title='The return type changed'),
+                            self.finding(18, title='No lens named'), self.finding(19, lens='failure-path', title='A typo in the lens'))
+        body = '\n'.join(texts[1:])
+        for lens in ('general', 'failure-paths', 'contracts'):
+            self.assertIn(f'Lens: {lens}.', body)
+        self.assertIn('No lens named', body)
+        self.assertIn('A typo in the lens', body)
+        self.assertIn('2 findings named no known lens', texts[0])
+
+    def test_a_security_finding_with_no_lens_is_posted_under_the_security_lens(self):
+        texts = self.review(self.finding(15, category='security', title='Input reaches a shell'))
+        self.assertIn('Lens: security.', texts[1])
+
+    def test_an_intended_drop_whose_quote_is_in_the_changes_added_lines_removes_the_finding(self):
+        texts = self.review(self.lens(verifier={'drop': 'intended', 'quote': self.WHY}, severity='MINOR'))
+        self.assertEqual(len(texts), 1)
+        self.assertIn('dropped 1 as intended', texts[0])
+        self.assertIn('Posted 0 of 0 findings', texts[0])
+
+    def test_an_intended_drop_whose_quote_is_not_in_the_change_or_the_item_leaves_the_finding_standing(self):
+        texts = self.review(self.lens(verifier={'drop': 'intended', 'quote': 'this was always meant to happen'}))
+        self.assertEqual(len(texts), 2)
+        self.assertIn('Posted 1 of 1 findings', texts[0])
+        self.assertIn('refused 1 drop', texts[0])
+
+    def test_an_intended_drop_may_quote_the_items_criteria(self):
+        self.link('## Notes\n\nNothing here.\n\n## Acceptance criteria\n\n- a refund shows the total twice on the statement.\n')
+        texts = self.review(self.lens(verifier={'drop': 'intended', 'quote': 'a refund shows the total twice'}, severity='MINOR'))
+        self.assertIn('dropped 1 as intended', texts[0])
+        self.assertFalse(any('The total is doubled' in t for t in texts))
+
+    def test_a_quote_too_short_to_mean_anything_does_not_drop_a_finding(self):
+        texts = self.review(self.lens(verifier={'drop': 'intended', 'quote': 'on'}))
+        self.assertEqual(len(texts), 2)
+
+    def test_a_removed_line_is_not_the_change_saying_so(self):
+        self.changed('--- a/app.py\n+++ b/app.py\n@@ -10,3 +10,2 @@\n context\n-# the total is doubled on purpose for the cases\n context\n')
+        texts = self.review(self.lens(verifier={'drop': 'intended', 'quote': self.WHY}))
+        self.assertEqual(len(texts), 2)
+
+    def test_a_finding_of_data_loss_money_security_or_a_crash_marked_intended_stays_whatever_the_quote(self):
+        for n, category in enumerate(('data-loss', 'money', 'security', 'crash', 'Data Loss'), 1):
+            with self.subTest(category=category):
+                n > 1 and self.new_head(self.ref)
+                texts = self.review(self.lens(category=category, title=f'Class {n}', verifier={'drop': 'intended', 'quote': self.WHY}))
+                self.assertIn(f'Class {n}', texts[-1])
+                self.assertNotIn('dropped 1 as intended', [t for t in texts if 'Reviewed at' in t][-1])
+
+    def test_a_pre_existing_drop_on_a_changed_line_stays_and_on_an_unchanged_line_drops(self):
+        texts = self.review(self.finding(11, lens='general', verifier={'drop': 'pre-existing'},
+                                         evidence_quote='line 11'))
+        self.assertEqual(len(texts), 2)
+        self.assertIn('refused 1 drop', texts[0])
+        self.new_head(self.ref)
+        texts = self.review(self.lens(verifier={'drop': 'pre-existing'}, severity='MINOR'))[2:]
+        self.assertIn('dropped 1 as pre-existing', texts[0])
+
+    def test_a_pre_existing_drop_needs_the_code_hosts_diff_to_show_the_lines_unchanged(self):
+        run.slot_rows(self.lead, 'code-host', 'sim-rule', 'diff', 'off')
+        texts = self.review(self.lens(verifier={'drop': 'pre-existing'}))
+        self.assertTrue(any('Lens: general.' in t for t in texts))
+
+    def test_the_security_pass_runs_in_a_lens_review_as_in_a_single_one(self):
+        self.changed(self.SECURITY_DIFF)
+        texts = self.review()
+        self.assertIn('Security pass over sign-in and sessions', texts[0])
+        self.assertIn(f'{agent.NOT_A_PASS}: the worker reported no security pass', texts[0])
+
+    def test_a_lens_review_under_the_cap_is_unchanged_and_says_nothing_of_it(self):
+        self.capped(5.0)
+        self.spend(1.0)
+        texts = self.review(self.lens())
+        self.assertTrue(self.brief_file().exists())
+        self.assertNotIn('cost cap', texts[0])
+        self.assertIn('Lens: general.', texts[1])
+
+    def test_a_lens_review_after_the_day_reached_the_cap_runs_single_with_one_notice(self):
+        self.capped(5.0)
+        self.spend(3.0, session='sess-a')
+        self.spend(2.0, session='sess-b')
+        texts = self.review(self.lens(verifier={'drop': 'intended', 'quote': self.WHY}))
+        self.assertFalse(self.brief_file().exists())
+        self.assertEqual(texts[0].count('cost cap'), 1)
+        self.assertIn('single pass', texts[0])
+        self.assertIn('Posted 1 of 1 findings', texts[0])
+        self.assertNotIn('Lens', ' '.join(texts))
+
+    def test_the_security_pass_still_runs_when_the_cap_is_reached(self):
+        self.capped(1.0)
+        self.spend(2.0)
+        self.changed(self.SECURITY_DIFF)
+        texts = self.review()
+        self.assertIn('cost cap', texts[0])
+        self.assertIn('Security pass over sign-in and sessions', texts[0])
+        self.assertIn('the security pass ran as always', texts[0])
+
+    def test_only_the_utc_day_of_the_review_counts_toward_the_cap(self):
+        self.capped(5.0)
+        self.spend(9.0, at=self.now - 2 * agent.DAY)
+        texts = self.review(self.lens())
+        self.assertTrue(self.brief_file().exists())
+        self.assertNotIn('cost cap', texts[0])
+
+    def test_a_single_reviewer_is_never_stopped_or_noticed_by_the_cap(self):
+        self.reviewer('single')
+        self.capped(1.0)
+        self.spend(9.0)
+        texts = self.review(self.lens())
+        self.assertIn('Posted 1 of 1 findings', texts[0])
+        self.assertNotIn('cost cap', texts[0])
+
+    def test_with_no_prices_the_cap_cannot_be_read_and_the_review_runs_as_configured_with_a_notice(self):
+        self.capped(5.0, prices=False)
+        texts = self.review(self.lens())
+        self.assertTrue(self.brief_file().exists())
+        self.assertIn('could not be read', texts[0])
+        self.assertIn('Lens: general.', texts[1])
+
+    def test_no_cap_set_means_no_cap_and_no_notice(self):
+        self.extra = {'prices': {'m': '1 1 1 1'}}
+        self.spend(1000.0)
+        texts = self.review(self.lens())
+        self.assertTrue(self.brief_file().exists())
+        self.assertNotIn('cost cap', texts[0])
+
+    def test_the_review_agent_skill_points_the_worker_at_the_lens_brief(self):
+        skill = (HERE.parent.parent / 'modules/mode-agents/skills/review-agent/SKILL.md').read_text()
+        for said in ('review-lens.md', 'lens', 'verifier'):
+            self.assertIn(said, skill)
+
+    def test_a_new_review_definition_names_the_single_reviewer(self):
+        self.assertIn('reviewer: single', review_agent.FIELDS)
+
+
+class VerifierRules(unittest.TestCase):
+    """The verifier's drops, checked against the code host's diff and the item's acceptance criteria."""
+    DIFF = ('--- a/src/app.py\n+++ b/src/app.py\n@@ -10,3 +10,4 @@\n context\n+# kept on purpose for the cases\n+second added line here\n context\n'
+            '@@ -20,2 +25,3 @@\n context\n+nearby hunk words are these\n context\n'
+            '--- a/src/other.py\n+++ b/src/other.py\n@@ -1,1 +1,2 @@\n context\n+other file words here\n'
+            '--- a/pay/charge.py\n+++ b/pay/charge.py\n@@ -1,1 +1,2 @@\n context\n+rounded on purpose here\n'
+            '--- a/m.py\n+++ b/m.py\n@@ -5,3 +5,2 @@\n ctx a\n-removed check\n ctx b\n'
+            '--- a/package.json\n+++ b/package.json\n@@ -1,1 +1,2 @@\n context\n+a quiet tweak words\n'
+            '--- a/dash.py\n+++ b/dash.py\n@@ -1,1 +1,3 @@\n context\n+++ x\n+--- y\n')
+    DOC = '## Notes\n\nunrelated notes words here\n\n## Acceptance criteria\n\n- a refund shows the total twice\n\n## Later\n\nlater section words\n'
+    MARKS = review_check.marks(None)
+
+    def found(self, **kw):
+        return {'path': 'src/app.py', 'line': 12, 'severity': 'MINOR', 'category': 'performance', 'lens': 'general', **kw}
+
+    def verify(self, *findings, doc=None):
+        sections = review_agent.criteria_sections(self.DOC if doc is None else doc)
+        return review_agent.verified(list(findings), self.DIFF, sections, self.MARKS)
+
+    def dropped(self, kind, **kw):
+        quote = kw.pop('quote', None)
+        verifier = {'drop': kind, **({'quote': quote} if quote else {})}
+        kept, said = self.verify(self.found(verifier=verifier, **kw))
+        return not kept, ' '.join(said)
+
+    CALLER_DIFF = ('--- a/lib/report.py\n+++ b/lib/report.py\n@@ -1,6 +1,6 @@\n def total(items):\n'
+                   '-    return sum(i.width for i in items)\n+    return sum(i.width for i in items) if items else None\n \n \n'
+                   ' def render(items):\n     size = total(items) * 100\n')
+
+    def caller(self, **kw):
+        f = {'path': 'lib/report.py', 'line': 6, 'end_line': 6, 'severity': 'BLOCKER', 'category': 'crash', 'lens': 'contracts',
+             'title': 'total() now returns None, so render() raises on an empty list', 'verifier': {'drop': 'pre-existing'}, **kw}
+        kept, _ = review_agent.verified([f], self.CALLER_DIFF, [], self.MARKS)
+        return bool(kept)
+
+    def test_a_crash_the_change_causes_in_an_unchanged_caller_is_never_dropped_as_pre_existing(self):
+        self.assertTrue(self.caller())
+
+    def test_a_pre_existing_drop_is_refused_for_every_class_an_intended_drop_may_not_cover(self):
+        for category in ('crash', 'crashes', 'data loss', 'Data-Loss', 'money', 'payments', 'billing', 'correctness', 'security',
+                         None, 7, '', ['style']):
+            with self.subTest(category=category):
+                self.assertTrue(self.caller(category=category, severity='MINOR', lens='general'))
+
+    def test_a_pre_existing_drop_is_refused_for_a_blocker_a_major_and_a_severity_that_maps_to_no_rank(self):
+        for sev in ('BLOCKER', 'MAJOR', 'blocker', 'critical', 'high', 'severe', None, 3):
+            with self.subTest(severity=sev):
+                self.assertTrue(self.caller(category='style', severity=sev, lens='general'))
+        for sev in ('MINOR', 'NIT', 'minor', 'low'):
+            with self.subTest(severity=sev):
+                self.assertFalse(self.caller(category='style', severity=sev, lens='general'))
+
+    def test_a_contracts_finding_is_never_dropped_as_pre_existing_whatever_its_class_or_severity(self):
+        for category, sev in (('style', 'NIT'), ('docs', 'MINOR'), ('crash', 'BLOCKER')):
+            with self.subTest(category=category, severity=sev):
+                self.assertTrue(self.caller(category=category, severity=sev, lens='contracts'))
+
+    WANTED_DIFF = ('--- a/lib/report.py\n+++ b/lib/report.py\n@@ -1,6 +1,6 @@\n def total(items):\n'
+                   '-    return sum(i.width for i in items)\n'
+                   '+    return sorted_twice_on_purpose(sum(i.width for i in items))  # rescan every item on each call, as wanted\n'
+                   ' \n \n def render(items):\n     size = total(items) * 100\n')
+    EVIDENCE = {'intended': {'line': 2, 'verifier': {'drop': 'intended', 'quote': 'rescan every item on each call'}},
+                'pre-existing': {'line': 6, 'verifier': {'drop': 'pre-existing'}}}
+
+    def wanted(self, kind, **kw):
+        """Whether a finding marked `kind` stays, on a change whose own added comment carries the quote."""
+        f = {'path': 'lib/report.py', 'title': 't', 'severity': 'MINOR', 'category': 'style', 'lens': 'general',
+             **self.EVIDENCE[kind], **kw}
+        kept, _ = review_agent.verified([f], self.WANTED_DIFF, [], self.MARKS)
+        return bool(kept)
+
+    def test_the_authors_own_comment_never_drops_a_major_a_blocker_or_a_contracts_finding_as_intended(self):
+        self.assertTrue(self.wanted('intended', severity='MAJOR', category='performance'))
+        self.assertTrue(self.wanted('intended', severity='BLOCKER', category='tests', lens='failure-paths'))
+        self.assertTrue(self.wanted('intended', severity='MAJOR', category='docs', lens='contracts'))
+
+    def test_both_drop_kinds_share_one_allowlist_of_severity_lens_and_category(self):
+        for kind in self.EVIDENCE:
+            with self.subTest(kind=kind, case='allowed'):
+                self.assertFalse(self.wanted(kind))
+            for sev in ('BLOCKER', 'MAJOR', ' major ', 'critical', 'high', 'severe', None, 3, ['MINOR']):
+                with self.subTest(kind=kind, severity=sev):
+                    self.assertTrue(self.wanted(kind, severity=sev))
+            for sev in ('MINOR', 'NIT', 'minor', 'low', 'medium'):
+                with self.subTest(kind=kind, severity=sev):
+                    self.assertFalse(self.wanted(kind, severity=sev))
+            for lens in ('contracts', 'Contracts ', ['contracts'], ['general'], 7, {'lens': 'general'}):
+                with self.subTest(kind=kind, lens=lens):
+                    self.assertTrue(self.wanted(kind, lens=lens))
+            for category in ('crash', 'data loss', 'money', 'payments', 'correctness', 'security', None, 7, '', ['style']):
+                with self.subTest(kind=kind, category=category):
+                    self.assertTrue(self.wanted(kind, category=category))
+
+    def test_a_quote_beside_the_cited_line_stands_and_so_does_one_from_the_criteria_section(self):
+        self.assertTrue(self.dropped('intended', quote='kept on purpose for the cases')[0])
+        self.assertTrue(self.dropped('intended', quote='a refund shows the total twice')[0])
+
+    def test_only_a_heading_that_starts_with_acceptance_criteria_opens_the_section_a_quote_may_come_from(self):
+        doc = '## Why no acceptance criteria\n\nthe total is doubled on purpose here\n\n## Acceptance criteria\n\nthe real criteria text\n'
+        self.assertEqual(review_agent.criteria_sections(doc), ['\nthe real criteria text'])
+
+    def test_a_quote_from_another_file_another_hunk_or_an_unrelated_section_is_refused(self):
+        for quote in ('other file words here', 'nearby hunk words are these', 'unrelated notes words here', 'later section words'):
+            with self.subTest(quote):
+                self.assertFalse(self.dropped('intended', quote=quote)[0])
+
+    def test_a_quote_joined_across_files_or_across_the_diff_and_the_criteria_is_refused(self):
+        for quote in ('second added line here other file words here', 'second added line here a refund shows the total twice'):
+            with self.subTest(quote):
+                self.assertFalse(self.dropped('intended', quote=quote)[0])
+
+    def test_an_intended_drop_is_refused_for_every_spelling_of_a_never_dropped_class(self):
+        quote = 'kept on purpose for the cases'
+        for category in ('payments', 'crashes', ['money'], None, 'data loss', 'Data-Loss', 'billing', 'authentication', 'privacy',
+                         'personal data', 'SQL injection', 'security', 7, '', 'ssrf', 'token-leak', 'privilege', 'access', 'xss',
+                         'correctness'):
+            with self.subTest(category=category):
+                self.assertFalse(self.dropped('intended', quote=quote, category=category)[0])
+
+    def test_a_security_lens_finding_with_any_label_and_a_finding_in_a_money_file_are_never_dropped_as_intended(self):
+        for category in ('injection', 'auth', 'correctness'):
+            self.assertFalse(self.dropped('intended', quote='kept on purpose for the cases', category=category, lens='security')[0])
+        self.assertFalse(self.dropped('intended', quote='rounded on purpose here', path='pay/charge.py', line=2)[0])
+        self.assertFalse(self.dropped('intended', quote='a quiet tweak words', path='package.json', line=2)[0])
+
+    def test_only_a_short_list_of_low_risk_classes_may_be_dropped_as_intended(self):
+        for category in ('naming', 'style', 'Docs', 'performance', 'comments', 'tests', 'formatting'):
+            with self.subTest(category):
+                self.assertTrue(self.dropped('intended', quote='kept on purpose for the cases', category=category)[0])
+
+    def test_an_intended_drop_citing_a_long_range_is_refused_whatever_the_quote(self):
+        quote = 'kept on purpose for the cases'
+        self.assertFalse(self.dropped('intended', quote=quote, line=1, end_line=100000)[0])
+        self.assertFalse(self.dropped('intended', quote=quote, line=12, end_line=63)[0])
+        self.assertTrue(self.dropped('intended', quote=quote, line=12, end_line=62)[0])
+
+    def test_an_added_line_that_reads_like_a_file_header_stays_an_added_line_of_its_own_file(self):
+        added = [(p, n, t) for p, n, t, _ in review_check.walked_diff(self.DIFF)[1] if p == 'dash.py']
+        self.assertEqual(added, [('dash.py', 2, '++ x'), ('dash.py', 3, '--- y')])
+        self.assertFalse(self.dropped('pre-existing', path='dash.py', line=2)[0])
+        self.assertFalse(self.dropped('pre-existing', path='dash.py', line=3)[0])
+
+    def test_a_pre_existing_drop_with_a_huge_range_returns_at_once_and_is_refused(self):
+        import time
+        start = time.time()
+        gone, _ = self.dropped('pre-existing', end_line=10 ** 12)
+        self.assertLess(time.time() - start, 2)
+        self.assertFalse(gone)
+
+    def test_a_pre_existing_drop_needs_plain_whole_line_numbers_and_an_ordered_range(self):
+        for kw in ({'line': True}, {'line': 12.0}, {'end_line': 'x'}, {'end_line': 11}, {'line': '12'}):
+            with self.subTest(kw):
+                self.assertFalse(self.dropped('pre-existing', **kw)[0])
+
+    def test_a_pre_existing_drop_reads_the_path_as_the_checker_does_and_ignores_case(self):
+        for path in ('./src/app.py', 'SRC/app.py', 'src//app.py'):
+            with self.subTest(path):
+                self.assertFalse(self.dropped('pre-existing', path=path)[0])
+
+    def test_a_pre_existing_drop_on_a_line_beside_a_removed_line_is_refused_and_one_far_from_it_stands(self):
+        self.assertFalse(self.dropped('pre-existing', path='m.py', line=5)[0])
+        self.assertFalse(self.dropped('pre-existing', path='m.py', line=6)[0])
+        self.assertTrue(self.dropped('pre-existing', path='m.py', line=9)[0])
+        self.assertTrue(self.dropped('pre-existing', line=40)[0])
+
+    def test_a_character_that_python_splits_lines_on_does_not_hide_a_changed_line_from_the_pre_existing_check(self):
+        for sep in ('\u2028', '\x0c', '\x85', '\r', '\x1c'):
+            with self.subTest(sep=repr(sep)):
+                diff = '--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,4 @@\n ctx\n+x = "a%sb"\n+later = 1\n+more = 2\n ctx2\n' % sep
+                f = self.found(path='app.py', line=3, end_line=4, verifier={'drop': 'pre-existing'})
+                self.assertEqual(len(review_agent.verified([f], diff, [], self.MARKS)[0]), 1)
+
+    def test_a_drop_stands_only_for_a_path_already_written_in_its_canonical_form(self):
+        quote = 'kept on purpose for the cases'
+        for path in ('src/../src/app.py', './src/app.py', '/src/app.py', 'src/app.py ', ' src/app.py', 'b/src/app.py', 'a/src/app.py',
+                     'src\\app.py', 'src//app.py', 'src/./app.py', 'src/app.py/', '', None, 7):
+            with self.subTest(path=path):
+                self.assertFalse(self.dropped('intended', quote=quote, path=path)[0])
+                self.assertFalse(self.dropped('pre-existing', path=path, line=40)[0])
+        self.assertTrue(self.dropped('intended', quote=quote)[0])
+        self.assertTrue(self.dropped('pre-existing', line=40)[0])
+
+    def test_an_intended_drop_needs_a_path_the_diff_touches_whatever_the_quote_comes_from(self):
+        self.assertFalse(self.dropped('intended', quote='a refund shows the total twice', path='src/elsewhere.py')[0])
+        self.assertFalse(self.dropped('intended', quote='kept on purpose for the cases', path='src/elsewhere.py')[0])
+        self.assertTrue(self.dropped('intended', quote='a refund shows the total twice')[0])
+
+    def test_a_pre_existing_drop_on_a_canonical_path_the_diff_does_not_touch_may_stand(self):
+        self.assertTrue(self.dropped('pre-existing', path='src/elsewhere.py', line=3)[0])
+
+    def test_a_name_git_quotes_is_the_same_file_as_its_plain_path(self):
+        diff = '--- "a/caf\\303\\251.py"\n+++ "b/caf\\303\\251.py"\n@@ -1 +1 @@\n-a\n+b\n'
+        f = self.found(path='caf\u00e9.py', line=1, verifier={'drop': 'pre-existing'})
+        self.assertEqual(len(review_agent.verified([f], diff, [], self.MARKS)[0]), 1)
+
+    def test_a_pre_existing_drop_is_never_allowed_for_a_security_finding_or_a_file_in_a_marked_area(self):
+        for kw in ({'lens': 'security'}, {'category': 'security'}, {'category': 'Security'}, {'lens': 'security', 'category': 'style'},
+                   {'path': 'pay/charge.py', 'line': 1}, {'path': 'package.json', 'line': 1},
+                   {'path': 'auth/login.py', 'line': 3}, {'path': 'src/token_store.py', 'line': 3}):
+            with self.subTest(kw):
+                self.assertFalse(self.dropped('pre-existing', **{'line': 40, **kw})[0])
+        self.assertTrue(self.dropped('pre-existing', line=40, category='style')[0])
+
+    def test_a_category_that_only_contains_a_low_risk_word_is_not_low_risk(self):
+        for category in ('stylesheet injection', 'tests missing', 'docsify', 'performance-critical path', 'naming collision attack'):
+            with self.subTest(category):
+                self.assertFalse(self.dropped('intended', quote='kept on purpose for the cases', category=category)[0])
+
+    def test_a_quote_attaches_to_the_nearest_hunk_only_within_twenty_lines_of_the_cited_lines(self):
+        quote = 'nearby hunk words are these'
+        self.assertTrue(self.dropped('intended', quote=quote, line=46)[0])
+        self.assertFalse(self.dropped('intended', quote=quote, line=47)[0])
+        self.assertFalse(self.dropped('intended', quote=quote, line=60)[0])
+
+    def test_a_finding_on_the_last_line_of_a_hunk_counts_as_inside_it_when_the_hunks_are_compared(self):
+        quote = 'kept on purpose for the cases'
+        self.assertTrue(self.dropped('intended', quote=quote, line=19)[0])
+        self.assertFalse(self.dropped('intended', quote='nearby hunk words are these', line=19)[0])
+
+    def test_a_finding_in_no_known_lens_is_kept_as_general_and_counted_and_only_a_non_dict_is_set_aside(self):
+        kept, said = self.verify(self.found(lens='failure-path'), self.found(lens=None), self.found(category='security', lens=None))
+        self.assertEqual([f['lens'] for f in kept], ['general', 'general', 'security'])
+        self.assertIn('3 findings named no known lens', ' '.join(said))
+        kept, _ = review_agent.verified([self.found(), 'text'], self.DIFF, [], self.MARKS)
+        self.assertEqual(len(kept), 1)
+
+
+class LensSettings(ReviewAgentWorld):
+    """The cap's reading and the lens brief's folder, tried without a review."""
+
+    def setUp(self):
+        super().setUp()
+        self.now = time.time()
+        self.cost = {}
+        self.extra = {'prices': {'m': '1 1 1 1'}}
+        real = approval.approved_config
+        for p in (mock.patch.object(approval, 'approved_config', lambda ws: {**real(ws), **self.extra}),
+                  mock.patch.object(review_judge, 'session_cost', lambda ws, session: self.cost.get(session))):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def reviewer(self):
+        return review_agent.reviewer_for(self.bot, {'name': 'review-agent', 'reviewer': 'lens'}, self.now)
+
+    def spawn(self, worker, dollars=None):
+        agent.diary(self.bot, 'review-agent', 'review', self.now, 'spawn', refs=['x'], **({'worker': worker} if worker else {'note': 'session unknown'}))
+        if dollars is not None:
+            self.cost[worker] = dollars
+
+    def test_a_cap_that_is_set_and_cannot_be_read_runs_single_with_the_notice(self):
+        for bad in (0, '0', -1, '-1', 'abc', 'nan', '$5', True, '', 'inf', float('inf'), float('nan')):
+            with self.subTest(bad=bad):
+                self.extra['review_daily_cost_cap'] = bad
+                kind, notice = self.reviewer()
+                self.assertEqual(kind, 'single')
+                self.assertIn('could not be read', notice)
+
+    def test_a_session_that_cannot_be_read_counts_as_the_days_largest_priced_one(self):
+        self.extra['review_daily_cost_cap'] = 5
+        self.spawn('a', 2.0)
+        self.spawn('b')
+        self.spawn('c', None)
+        self.assertEqual(self.reviewer()[0], 'single')
+        self.assertEqual(review_agent.day_spend(self.bot, 'review-agent', self.now), 6.0)
+
+    def test_a_day_with_sessions_and_none_priced_counts_as_at_the_cap(self):
+        self.extra['review_daily_cost_cap'] = 5
+        self.spawn('a', None)
+        self.assertEqual(self.reviewer()[0], 'single')
+
+    def test_a_day_with_no_session_at_all_has_spent_nothing(self):
+        self.extra['review_daily_cost_cap'] = 5
+        self.assertEqual(self.reviewer(), ('lens', None))
+
+    def test_two_lens_reviews_started_in_one_tick_do_not_both_pass_a_cap_only_one_fits_under(self):
+        cfg = self.bot / 'agents/review-agent.yaml'
+        cfg.write_text(cfg.read_text().replace('cap: 1', 'cap: 5') + 'reviewer: lens\n')
+        self.extra['review_daily_cost_cap'] = 5
+        self.spawn('a', 3.0)
+        self.go(self.now)
+        held = agent.load(self.bot, 'review-agent', 'reviews')
+        self.assertEqual(sorted(held[r]['reviewer'] for r in self.changes), ['lens', 'single'])
+
+    def ledger(self):
+        return self.bot / 'telemetry' / 'events' / f"review-agent-{datetime.fromtimestamp(self.now, timezone.utc):%Y%m%d}.jsonl"
+
+    def priced_day(self):
+        self.extra['review_daily_cost_cap'] = 5
+        self.spawn('a', 1.0)
+        self.assertEqual(self.reviewer(), ('lens', None))
+
+    def test_a_ledger_the_cap_cannot_read_counts_as_the_cap_spent_and_never_reaches_the_tick(self):
+        cases = {'a truncated spawn line': lambda f: f.write_text(f.read_text() + '{"ev": "spawn", "wor\n'),
+                 'a line that is not json': lambda f: f.write_text(f.read_text() + 'not json at all\n'),
+                 'undecodable bytes': lambda f: f.write_bytes(b'\xff\xfe' + f.read_bytes())}
+        for name, damage in cases.items():
+            with self.subTest(name):
+                self.priced_day()
+                damage(self.ledger())
+                kind, notice = self.reviewer()
+                self.assertEqual(kind, 'single')
+                self.assertTrue(notice)
+                self.ledger().unlink()
+                self.cost.clear()
+
+    def test_a_ledger_that_is_a_folder_a_link_or_unreadable_counts_as_the_cap_spent(self):
+        import shutil
+        for name in ('folder', 'link', 'unreadable'):
+            with self.subTest(name):
+                self.priced_day()
+                f = self.ledger()
+                kept = f.read_text()
+                f.unlink()
+                if name == 'folder':
+                    f.mkdir()
+                elif name == 'link':
+                    real = f.parent / 'real.txt'
+                    real.write_text(kept)
+                    os.symlink(real, f)
+                else:
+                    if os.geteuid() == 0:
+                        self.skipTest('root reads any file')
+                    f.write_text(kept)
+                    os.chmod(f, 0)
+                try:
+                    self.assertEqual(self.reviewer()[0], 'single')
+                finally:
+                    if name == 'unreadable':
+                        os.chmod(f, 0o600)
+                    if f.is_dir():
+                        shutil.rmtree(f)
+                    else:
+                        f.unlink()
+                    self.cost.clear()
+
+    def test_a_session_cost_that_raises_or_is_negative_or_not_finite_counts_as_infinite_spend(self):
+        self.extra['review_daily_cost_cap'] = 5
+        self.spawn('a', 1.0)
+        self.spawn('b', -20.0)
+        self.assertEqual(self.reviewer()[0], 'single')
+        for bad in (float('nan'), float('inf'), -0.5):
+            self.cost['b'] = bad
+            self.assertEqual(self.reviewer()[0], 'single', bad)
+        self.cost['b'] = 1.0
+        self.assertEqual(self.reviewer(), ('lens', None))
+        with mock.patch.object(review_judge, 'session_cost', mock.Mock(side_effect=ZeroDivisionError)):
+            self.assertEqual(self.reviewer()[0], 'single')
+
+    def test_the_brief_is_removed_through_the_workspace_never_through_a_linked_folder(self):
+        top = Path(self.tmp.name)
+        outside = top / 'outside'
+        outside.mkdir()
+        (outside / 'review-lens.md').write_text('keep')
+        (self.bot / 'sessions').mkdir(exist_ok=True)
+        os.symlink(outside, self.bot / 'sessions' / 'item9')
+        review_agent.give_lens(self.bot, {'ref': 'item9', 'reviewer': 'single'})
+        self.assertTrue((outside / 'review-lens.md').exists())
+        rec = {'ref': 'item9', 'reviewer': 'lens'}
+        review_agent.give_lens(self.bot, rec)
+        self.assertEqual(rec['reviewer'], 'single')
+        self.assertEqual([p.name for p in outside.iterdir()], ['review-lens.md'])
+
+    def test_the_brief_of_a_single_review_is_removed_from_the_review_folder(self):
+        (self.bot / 'sessions' / 'item9').mkdir(parents=True, exist_ok=True)
+        review_agent.give_lens(self.bot, {'ref': 'item9', 'reviewer': 'lens'})
+        self.assertTrue((self.bot / 'sessions' / 'item9' / 'review-lens.md').exists())
+        review_agent.give_lens(self.bot, {'ref': 'item9', 'reviewer': 'single'})
+        self.assertFalse((self.bot / 'sessions' / 'item9' / 'review-lens.md').exists())
+
+    def test_the_day_is_the_utc_day_whatever_the_local_zone(self):
+        zone = os.environ.get('TZ')
+        def restore():
+            os.environ.pop('TZ', None) if zone is None else os.environ.__setitem__('TZ', zone)
+            time.tzset()
+        self.addCleanup(restore)
+        os.environ['TZ'] = 'Pacific/Kiritimati'
+        time.tzset()
+        self.now = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc).timestamp()
+        self.extra['review_daily_cost_cap'] = 5
+        self.spawn('a', 9.0)
+        self.assertEqual(self.reviewer()[0], 'single')
+        self.assertEqual(review_agent.day_spend(self.bot, 'review-agent', self.now), 9.0)
+
+    def test_a_single_review_never_deletes_a_file_outside_the_workspace_whatever_the_reference(self):
+        top = Path(self.tmp.name)
+        for ref, victim in (('../../victim', top.parent / 'victim'), (str(top / 'abs'), top / 'abs')):
+            with self.subTest(ref=ref):
+                victim.mkdir(exist_ok=True)
+                (victim / 'review-lens.md').write_text('keep')
+                review_agent.give_lens(self.bot, {'ref': ref, 'reviewer': 'single'})
+                self.assertTrue((victim / 'review-lens.md').exists())
+
+    def test_the_worker_is_told_in_its_skill_and_its_mode_text_to_read_the_lens_brief(self):
+        for rel in ('modules/mode-agents/skills/review-agent/SKILL.md', 'modules/mode-agents/seeds/modes/agents.md'):
+            text = ' '.join((HERE.parent.parent / rel).read_text().split())
+            self.assertRegex(text, r'(?i)read[^.]{0,60}review-lens\.md|review-lens\.md[^.]{0,80}(?:read|follow)', rel)
 
 
 if __name__ == '__main__':

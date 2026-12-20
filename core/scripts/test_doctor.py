@@ -414,5 +414,36 @@ class StalePaths(Case):
         self.assertEqual(doctor.check_stale_paths(self.ws, doctor.walk(self.ws)[0], home=self.tmp.name), [])
 
 
+class ReviewerSettings(Case):
+    def agent(self, text):
+        self.put('agents/review-agent.yaml', 'kind: review\nassignee: Tin Agent\nlaunch: agents/launch.sh\n' + text)
+
+    def test_a_reviewer_other_than_single_or_lens_fails(self):
+        self.agent('reviewer: triple\n')
+        self.assertIn_any('reviewer', self.check()[0])
+
+    def test_single_lens_and_no_setting_are_clean(self):
+        for text in ('', 'reviewer: single\n', 'reviewer: lens\n'):
+            self.agent(text)
+            self.assertEqual(self.check(), ([], []), text)
+
+    def test_a_daily_cap_that_is_not_a_positive_number_fails(self):
+        for bad in ('lots', '0', '-3', 'inf', 'nan', '1e999'):
+            with self.subTest(bad):
+                self.put('workspace.yaml', (self.ws / 'workspace.yaml').read_text().split('review_daily_cost_cap')[0] + f'review_daily_cost_cap: {bad}\n')
+                self.assertIn_any('review_daily_cost_cap', self.check()[0])
+
+    def test_a_daily_cap_with_no_prices_warns_that_it_cannot_be_read(self):
+        self.put('workspace.yaml', (self.ws / 'workspace.yaml').read_text() + 'review_daily_cost_cap: 20\n')
+        fails, warns = self.check()
+        self.assertEqual(fails, [])
+        self.assertIn_any('review_daily_cost_cap', warns)
+        self.assertIn_any('prices', warns)
+
+    def test_a_daily_cap_with_prices_is_clean(self):
+        self.put('workspace.yaml', (self.ws / 'workspace.yaml').read_text() + 'review_daily_cost_cap: 20\nprices:\n  m: 1 1 1 1\n')
+        self.assertEqual(self.check(), ([], []))
+
+
 if __name__ == '__main__':
     unittest.main()
