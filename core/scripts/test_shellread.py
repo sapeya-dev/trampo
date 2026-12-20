@@ -68,6 +68,16 @@ class Writes(unittest.TestCase):
         self.assertTrue(sr.shell_write(holds, [rel], by_target=True))
         self.assertTrue(sr.shell_write(f"python3 -c \"open('{self.ws_rel(rel)}','a').write('x')\"", [rel], by_target=True))
 
+    def test_only_the_interpreter_rule_is_told_apart_from_a_direct_write(self):
+        heredoc = "python3 - <<'PY'\nopen('notes.md','a').write('x')\nPY"
+        for cmd in (f'{heredoc}\ngit status --short state/approvals.jsonl',
+                    "python3 -c \"open('state/approvals.jsonl','a').write('x')\""):
+            self.assertTrue(self.w(cmd), cmd)
+            self.assertTrue(sr.interpreter_only(cmd, NAMES), cmd)
+        for cmd in ('echo x >> state/approvals.jsonl', f'{heredoc}\necho x | tee -a state/approvals.jsonl',
+                    'cat state/approvals.jsonl', heredoc):
+            self.assertFalse(sr.interpreter_only(cmd, NAMES), cmd)
+
     def ws_rel(self, rel):
         return f'/work/space/{rel}'
 

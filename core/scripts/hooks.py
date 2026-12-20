@@ -287,8 +287,13 @@ def stub_why(ws, cmd, path, cwd):
 
 def ledger_why(ws, cmd, path):
     if (path and inside(path, Path(ws) / 'telemetry' / 'events')) or (cmd and shellread.shell_write(cmd, [LEDGER_FILE], raw=True)):
-        return ('the session ledger is written only by event.py and by the hooks that read a person\'s yes: a line a session '
-                'wrote itself, an approve line most of all, would be a yes it gave itself. Read it, never write it')
+        why = ('the session ledger is written only by event.py and by the hooks that read a person\'s yes: a line a session '
+               'wrote itself, an approve line most of all, would be a yes it gave itself. Read it, never write it')
+        if cmd and shellread.interpreter_only(cmd, [LEDGER_FILE], raw=True):
+            why += ('. This line runs an interpreter with a write call, and an interpreter on this line could write any file '
+                    'the line names, so the call is refused whatever the rest of it does. If the interpreter writes another '
+                    'file, run it and the command that names the ledger as separate calls')
+        return why
     return None
 
 

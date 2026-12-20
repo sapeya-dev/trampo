@@ -161,6 +161,10 @@ claude plugin update trampo@trampo
 An install from before the single plugin moves once: update the marketplace, uninstall each old per-part plugin,
 install `trampo@trampo`, start a new session and run `/trampo:doctor`. The [CHANGELOG](CHANGELOG.md) entry for the
 single plugin gives the exact commands and the workspace edits that go with it.
+Park running workers before this move, or resume them with `--plugin-dir` set to the install root: a worker started
+with `--plugin-dir <install>/core` keeps that root, and its hooks then block every tool. After upgrading, the health
+check reads every runbook, including ones an older install skipped, so expect new FAILs for runbooks without a stamp
+or step label; they are not caused by the upgrade.
 
 ## Pages
 
