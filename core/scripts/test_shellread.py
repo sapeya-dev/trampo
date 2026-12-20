@@ -103,6 +103,19 @@ class Writes(unittest.TestCase):
             self.assertTrue(sr.shell_write(cmd, NAMES, by_target=True), cmd)
             self.assertFalse(sr.text_only(cmd, NAMES), cmd)
 
+    def test_a_long_line_of_repeated_program_names_is_read_in_time(self):
+        import time
+        for program in ('curl ', 'wget ', 'cp ', 'tee ', 'sed -i '):
+            cmd = program * (200_000 // len(program)) + self.P
+            start = time.monotonic()
+            sr.shell_write(cmd, NAMES)
+            self.assertLess(time.monotonic() - start, 1, program)
+
+    def test_curl_capital_o_names_no_file_and_wget_capital_o_does(self):
+        self.assertFalse(self.w(f'curl -O https://x/{self.P}'))
+        self.assertFalse(self.w(f'curl --remote-name https://x/{self.P}'))
+        self.assertTrue(self.w(f'wget -O {self.P} https://x'))
+
     def test_reads_and_downloads_elsewhere_in_those_languages_pass(self):
         P = self.P
         for cmd in (f"ruby -e \"puts File.read('{P}')\"", f'perl -ne print {P}', f"perl -e 'open(F, \"<\", \"{P}\")'",
