@@ -335,6 +335,13 @@ class PartsList(Case):
         self.assertEqual(len(warns), 1, warns)
         self.assertNotIn('did you mean', warns[0])
 
+    def test_many_unknown_names_give_a_bounded_number_of_lines(self):
+        names = ''.join(f'  - zz{i}\n' for i in range(3000))
+        warns = self.parts_warns('parts:\n' + names)
+        self.assertLessEqual(len(warns), doctor.SUGGESTED_MAX + 1)
+        self.assertIn_any('2980 more', warns)
+        self.assertLess(sum(map(len, warns)), 20000)
+
     def test_the_core_listed_is_harmless(self):
         self.assertEqual(self.add('parts:\n  - core\n  - mode-card\n'), ([], []))
 

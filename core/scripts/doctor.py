@@ -362,14 +362,15 @@ def parts_warnings(cfg):
         shipped = []
     if shipped:
         import difflib
-        for name in listed_parts:
-            if name == 'core' or name in shipped:
-                continue
+        unknown = [n for n in listed_parts if n != 'core' and n not in shipped]
+        for name in unknown[:SUGGESTED_MAX]:
             guess = f'mode-{name}' if f'mode-{name}' in shipped else next(iter(difflib.get_close_matches(name, shipped, 1)), None)
             warns.append(f'parts: in workspace.yaml lists {shown(name, 40)}, which is not a part this install ships, so it turns '
-                         'nothing on: the part it was meant to name stays off, and a mode\'s or the runbooks part\'s skills '
-                         'stop'
+                         'nothing on: the part it was meant to name stays off, unless another listed part depends on it, so a mode\'s '
+                         'or the runbooks part\'s skills stop'
                          + (f'; did you mean {guess}?' if guess else ''))
+        if len(unknown) > SUGGESTED_MAX:
+            warns.append(f'parts: in workspace.yaml lists {len(unknown) - SUGGESTED_MAX} more names this install does not ship')
     if modes and not listed_parts:
         lines = block_lines('parts', [f'mode-{m}' for m in modes])
         warns.append('modes: in workspace.yaml still works for one release, for the slots, but it turns no skill off. A person '
