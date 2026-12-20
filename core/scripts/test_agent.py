@@ -5699,6 +5699,62 @@ class ReviewLens(ReviewAgentWorld):
         for lens in ('general', 'failure-paths', 'contracts'):
             self.assertIn(lens, merged)
 
+    def test_a_copy_the_evidence_rules_refuse_does_not_take_the_valid_copy_down_with_it(self):
+        texts = self.review(self.finding(11, lens='general', evidence_quote='not the cited line'),
+                            self.finding(11, lens='contracts', severity='MINOR', body='The valid copy.'))
+        self.assertIn('Posted 1 of 2 findings', texts[0])
+        self.assertEqual(sum('The total is doubled' in t for t in texts), 1)
+        self.assertTrue(any('The valid copy.' in t for t in texts))
+        self.assertIn('Lens: contracts.', texts[1])
+
+    def test_two_distinct_findings_of_one_category_one_inside_the_others_lines_are_both_posted(self):
+        texts = self.review(self.finding(11, lens='general', end_line=13, evidence_quote='line 11\nline 12\nline 13'),
+                            self.finding(12, lens='contracts', title='The retry has no limit'))
+        self.assertIn('Posted 2 of 2 findings', texts[0])
+        self.assertTrue(any('The total is doubled' in t for t in texts))
+        self.assertTrue(any('The retry has no limit' in t for t in texts))
+
+    def test_two_security_findings_on_overlapping_lines_are_both_posted(self):
+        texts = self.review(self.finding(11, lens='security', category='security', end_line=13,
+                                         evidence_quote='line 11\nline 12\nline 13', title='Input reaches a shell'),
+                            self.finding(12, lens='security', category='security', title='The token is written to the log'))
+        self.assertIn('Posted 2 of 2 findings', texts[0])
+        self.assertTrue(any('Input reaches a shell' in t for t in texts))
+        self.assertTrue(any('The token is written to the log' in t for t in texts))
+
+    def test_copies_on_the_same_first_line_merge_and_the_absorbed_title_is_named(self):
+        texts = self.review(self.finding(11, lens='general'),
+                            self.finding(11, lens='contracts', severity='MINOR', title='A refund doubles the charge'))
+        self.assertIn('Posted 1 of 1 findings', texts[0])
+        self.assertIn('The total is doubled', texts[1])
+        self.assertIn('A refund doubles the charge', texts[1])
+        self.assertIn('Lens: general, contracts.', texts[1])
+
+    def test_copies_on_overlapping_lines_with_the_same_title_merge(self):
+        texts = self.review(self.finding(11, lens='general', end_line=13, evidence_quote='line 11\nline 12\nline 13'),
+                            self.finding(12, lens='contracts', severity='MINOR', title='the total is doubled!'))
+        self.assertIn('Posted 1 of 1 findings', texts[0])
+        self.assertIn('Lens: general, contracts.', texts[1])
+
+    def test_a_severity_no_table_reads_does_not_beat_a_major_copy(self):
+        for n, severity in enumerate((None, 1, 'whenever')):
+            with self.subTest(severity=severity):
+                n and self.new_head(self.ref)
+                texts = self.review(self.finding(11, lens='general', severity=severity, category=f'kind-{n}',
+                                                 body='The unreadable copy.'),
+                                    self.finding(11, lens='contracts', category=f'kind-{n}', body='The major copy.'))
+                merged = next(t for t in texts if 'The total is doubled' in t)
+                self.assertIn('The major copy.', merged)
+                self.assertIn('Lens: general, contracts.', merged)
+
+    def test_the_teams_severity_mapping_decides_which_copy_is_kept(self):
+        with (self.bot / 'workspace.yaml').open('a') as f:
+            f.write('severity:\n  P2: low\n')
+        texts = self.review(self.finding(11, lens='general', severity='P2', body='The team-low copy.'),
+                            self.finding(11, lens='contracts', body='The major copy.'))
+        self.assertTrue(any('The major copy.' in t for t in texts))
+        self.assertIn('Lens: general, contracts.', texts[1])
+
     def test_a_security_finding_with_no_lens_is_posted_under_the_security_lens(self):
         texts = self.review(self.finding(15, category='security', title='Input reaches a shell'))
         self.assertIn('Lens: security.', texts[1])
