@@ -259,6 +259,22 @@ def listed(cfg, key):
     return [str(v) for v in value] if isinstance(value, list) else []
 
 
+# the files hooks.secret_path calls secret, as sandbox globs; test_secretsandbox keeps the two in step
+SECRET_GLOBS = ('.env', '.env.*', '*.settings.json', '.claude/settings.json', '.claude/settings.local.json',
+                '.claude/**/settings.json', '.claude/**/settings.local.json', '.pi/settings.json', '.pi/settings.local.json',
+                '.pi/**/settings.json', '.pi/**/settings.local.json')
+
+
+def secret_globs(root):
+    """The secret files under `root`, as absolute sandbox paths with no wildcard before the root, which Linux needs."""
+    root = str(root).rstrip('/')
+    return [*(f'{root}/{g}' for g in SECRET_GLOBS), *(f'{root}/**/{g}' for g in SECRET_GLOBS)]
+
+
+def secret_reads(root):
+    return [f'Read(/{g})' for g in secret_globs(root)]
+
+
 def chosen_parts(cfg):
     """The parts a workspace lists, by part name: `parts:`, or while it names none the older `modes:`, which named
     modes without their `mode-` prefix. An empty `parts:` beside a filled `modes:` is a copy of the seed's line, not a

@@ -153,8 +153,17 @@ A standing grant is a written entry in `memory/shared/grants.md` that opens a ga
   so it narrows the commonest leaks and is not a sandbox: a program that reads the file itself, or a variable whose
   name says nothing, gets past it.
 - What stops a read the `secret-read` check lets through: in a person's own session, nothing from Trampo, since that
-  session runs with no sandbox Trampo sets. A worker runs in the sandbox, whose `denyRead` covers only the team's
-  declared `credential_dirs`, so a `.env` file in the worker's own tree is readable there too.
+  session runs with no sandbox Trampo sets. A worker and a read worker cannot open the workspace's secret files at all,
+  however a command spells them (new). The settings dispatch writes deny reading them in two layers:
+  `sandbox.filesystem.denyRead` stops every program the worker's shell starts, and `Read(...)` rules under
+  `permissions.deny` stop the runtime's own Read tool, which the sandbox does not cover (Grep and Glob honour those
+  rules on a best-effort basis). The files are the ones the check names: `.env` and `.env.<anything>`, `*.settings.json`,
+  and `settings.json` or `settings.local.json` under a `.claude` or `.pi` folder, at any depth under the worker's tree
+  (by its path and by where its links lead) and under the workspace, alongside the team's `credential_dirs`. A sandbox
+  pattern cannot leave one name out, so `.env.example` and `.env.sample` are denied to a worker too, although the check
+  lets a person read them. A worker whose tests need a secret's value gets it through `run: credential_env`, never from
+  a file. The patterns match case as written, so a file named `.ENV` is not denied by them, and a secret file outside
+  the worker's tree and the workspace is covered only when it sits under `credential_dirs`.
 - Known gaps of the `secret-read` check. Each of these calls passes:
   - abbreviated long options: `grep --recur`, `grep --dir=recurse`, `grep --dereference`, `rg --unr --unr`;
   - a `-d` after a letter that takes a value, in the same word: `grep -Td recurse PORT .`;

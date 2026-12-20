@@ -74,9 +74,10 @@ def settings(ws, own):
     keys = common.listed(run.worker_config(ws), 'credential_dirs')
     return {'sandbox': {'enabled': True, 'failIfUnavailable': True, 'autoAllowBashIfSandboxed': True,
                         'allowUnsandboxedCommands': False,
-                        'filesystem': {'allowWrite': [str(own)], 'denyWrite': ['~/.ssh', *keys], 'denyRead': keys},
+                        'filesystem': {'allowWrite': [str(own)], 'denyWrite': ['~/.ssh', *keys],
+                                       'denyRead': [*keys, *common.secret_globs(Path(ws).resolve())]},
                         'network': {'strictAllowlist': True, 'allowLocalBinding': False, 'allowedDomains': []}},
-            'permissions': {'allow': list(READ_TOOLS), 'deny': denied(ws)}, 'env': common.read_only_git({ENV: str(own)}), 'autoMemoryEnabled': False}
+            'permissions': {'allow': list(READ_TOOLS), 'deny': [*denied(ws), *common.secret_reads(Path(ws).resolve())]}, 'env': common.read_only_git({ENV: str(own)}), 'autoMemoryEnabled': False}
 
 
 def start(ws, unit, brief, into):

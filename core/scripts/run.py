@@ -809,7 +809,7 @@ def sandbox(ws, item, tree, hosts=(), git=None):
            'filesystem': {'allowWrite': [str(tree), str(ws / 'sessions' / item), *git_paths, str(ws / 'telemetry' / 'events'), str(state),
                                          *writable_dirs(cfg, keys, ws)],
                           'denyWrite': ['~/.ssh', str(state / 'ask'), str(state / 'items'), str(common.proof_dir(ws)), *git_deny, *keys],
-                          'denyRead': keys},
+                          'denyRead': [*keys, *(g for r in secret_roots(ws, tree) for g in common.secret_globs(r))]},
            'network': {'strictAllowlist': True, 'allowLocalBinding': True, 'allowedDomains': list(hosts)}}
     sockets = [os.path.expanduser(s) for s in common.listed(cfg, 'unix_sockets')]
     if sockets:
@@ -818,6 +818,11 @@ def sandbox(ws, item, tree, hosts=(), git=None):
     if str(cfg.get('tls_trust_service')).lower() == 'true':
         box['enableWeakerNetworkIsolation'] = True
     return box
+
+
+def secret_roots(ws, tree):
+    # the sandbox may compare a path after following links, so a linked tree is named both ways
+    return list(dict.fromkeys([str(tree), os.path.realpath(tree), str(Path(ws).resolve())]))
 
 
 def writable_dirs(cfg, keys, ws):
@@ -867,7 +872,8 @@ def settings(ws, item, tree, hosts=(), ports=(), controller=None, git=None):
     # messages between sessions of different permission modes, and the controller prompts while the worker does not;
     # it has no setting that accepts one sender only, so a worker with a controller to hear accepts every session's
     # (owner's decision) and its goal names the one it follows
-    out = {'sandbox': sandbox(ws, item, tree, hosts, git), 'permissions': {'deny': outward.denied(ws)}, 'env': env,
+    reads = [r for root in secret_roots(ws, tree) for r in common.secret_reads(root)]
+    out = {'sandbox': sandbox(ws, item, tree, hosts, git), 'permissions': {'deny': [*outward.denied(ws), *reads]}, 'env': env,
            'worktree': {'bgIsolation': 'none'}}
     if controller:
         out['crossSessionInbound'] = 'accept'
