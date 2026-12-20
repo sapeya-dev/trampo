@@ -329,6 +329,54 @@ def part_checks(ws):
     return fails, warns, names
 
 
+PART_NAME = re.compile(r'[a-z][a-z0-9-]{0,39}')
+# a suggestion a person copies; a longer list on one line is a mistake to look at, not to copy whole
+SUGGESTED_MAX = 20
+
+
+def block_lines(key, names):
+    """The lines of a block list a person writes in place of a list on one line, safe names only."""
+    safe = [n for n in names if PART_NAME.fullmatch(n)][:SUGGESTED_MAX]
+    return ', '.join([f'`{key}:`'] + [f'`  - {n}`' for n in safe]) if safe else ''
+
+
+def parts_warnings(cfg):
+    """Where the parts list reads differently from what a person meant. Each part's skills check this list and let the
+    part run whenever it cannot tell, so these are warnings: the doctor is where a person learns of them."""
+    warns = []
+    for key in ('parts', 'modes'):
+        value = cfg.get(key)
+        if value is None or isinstance(value, list) or value == '':
+            continue
+        names = [n.strip().strip('\'"') for n in str(value).strip('[]').split(',')]
+        names = names if key == 'parts' else [f'mode-{n}' for n in names]
+        lines = block_lines('parts', names)
+        warns.append(f'{key}: in workspace.yaml is not a list with one "- name" per line ({shown(value, 60)}): the slots and '
+                     'the parts check skip it, so it turns no part off and counts no part\'s slots'
+                     + (f'. A person writes: {lines}' if lines else '') + (', and removes `modes:`' if key == 'modes' and lines else ''))
+    listed_parts, modes = listed(cfg, 'parts'), listed(cfg, 'modes')
+    try:
+        import setup
+        shipped = sorted(setup.installed_parts())
+    except Exception:  # a broken install: doctor says elsewhere that the parts are missing
+        shipped = []
+    if shipped:
+        import difflib
+        for name in listed_parts:
+            if name == 'core' or name in shipped:
+                continue
+            guess = f'mode-{name}' if f'mode-{name}' in shipped else next(iter(difflib.get_close_matches(name, shipped, 1)), None)
+            warns.append(f'parts: in workspace.yaml lists {shown(name, 40)}, which is not a part this install ships, so it turns '
+                         'nothing on: the part it was meant to name stays off, and a mode\'s or the runbooks part\'s skills '
+                         'stop'
+                         + (f'; did you mean {guess}?' if guess else ''))
+    if modes and not listed_parts:
+        lines = block_lines('parts', [f'mode-{m}' for m in modes])
+        warns.append('modes: in workspace.yaml still works for one release, for the slots, but it turns no skill off. A person '
+                     'renames it to `parts:`, with each mode\'s `mode-` prefix' + (f': {lines}' if lines else '')
+                     + ', and removes `modes:`; workspace.yaml is a control file, so an approver approves the change')
+    return warns
+
 RECORD_FOLDERS = ('sessions', 'memory', 'drafts', 'proposals', 'runbooks', 'incidents')
 PATH_END = r'[^\s`\'"()<>\[\],;|*]+'
 
@@ -408,6 +456,7 @@ def check(ws, rebuild=False):
     for name in common.shared_names(cfg):
         warns.append(f'repositories share the short name {name}: a review id {name}#<number> cannot tell them apart, so it '
                      'is refused until a person gives one a distinct name')
+    warns += parts_warnings(cfg)
     if 'timezone' in cfg and not common.known_zone(cfg['timezone']):
         warns.append(f"timezone: {shown(cfg['timezone'], 60)} in workspace.yaml is not an IANA zone, such as Europe/Paris: a "
                      'person sets it, and the times people read are wrong until then')
