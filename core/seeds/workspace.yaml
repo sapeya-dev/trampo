@@ -61,6 +61,8 @@ owner_validation: on
 # with, pointing its tools at credentials that reach the test accounts only. No worker starts until each command
 # under probe_must_pass exits 0 (the test account answers) and each under probe_must_fail exits non-zero (a
 # production one does not), each run with those variables. A probe is one program and its plain arguments.
+# probe_runner: the command readiness probes run through, a list naming {settings} (the worker's sandbox rules as a
+# file) and {command} (one line under ## Probes in the readiness record); default srt --settings {settings} -c {command}.
 # A worker writes no outward state. outward_tools: the team's own tools that write to the tracker or the chat; every
 # worker's start denies them, with every slot verb that writes, a push and the two programs below. publish: a program
 # under agents/ that shares a worker's commit (a push and a review request, or a published document) and prints the
