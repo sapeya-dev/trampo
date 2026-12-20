@@ -6,6 +6,9 @@ was built from. Unless an entry says more, upgrading means setting `core_version
 
 ## [Unreleased]
 
+### Fixed
+- In lens mode, the same finding reported by several lenses (same path, overlapping lines, same category) is merged into one before the 12-comment cap, at the highest severity and naming every lens that found it, so copies no longer crowd distinct findings over the cap (issue #144).
+
 ## [0.11.0] - 2026-12-20
 
 ### Added
