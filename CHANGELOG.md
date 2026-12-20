@@ -6,6 +6,8 @@ was built from. Unless an entry says more, upgrading means setting `core_version
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-20
+
 ### Fixed
 - A command that names a skills folder path with a closing backtick, comma or parenthesis after it, as prose does (`` `.claude/skills/my-skill`, ``), is still refused as naming no valid skill. The refusal now adds that this looks like the path to `skills/my-skill` mentioned in text, and says to write that text with the file tool or to name the path without the trailing character (issue #152). What is refused, and which yes opens a skill, are unchanged.
 - The run mode now declares the card mode, and the agents mode declares the card and review modes (issue #143). A run's worker reads `modes/card.md`, the card agent's worker runs the card skill and the review agent's worker runs the review skill. So a workspace listing only `mode-run` or `mode-agents` under `parts:` had no `modes/card.md` from setup, and its card or review skill stopped as turned off. Setup now writes those parts with them, and the parts check counts them as on. In a workspace that already lists one of the two, the card and review skills run with no change to `workspace.yaml`. A workspace with no `modes/card.md` copies it from the card mode's `seeds/modes/card.md`.
