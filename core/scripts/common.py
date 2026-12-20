@@ -4,6 +4,7 @@ and the ledger in <ws>/telemetry/events/<sid>.jsonl (one file per session, appen
 import json
 import os
 import re
+import stat
 import subprocess
 import time
 import uuid
@@ -14,7 +15,7 @@ from untrusted import SID_RE, clean
 
 HERE = Path(__file__).resolve().parent
 TS = '%Y-%m-%dT%H:%M:%SZ'
-SESSION_VARS = ('CLAUDE_CODE_SESSION_ID', 'PI_SESSION_ID', 'TRAMPO_SESSION_ID')
+SESSION_VARS = ('CLAUDE_CODE_SESSION_ID', 'TRAMPO_SESSION_ID')
 IDENTITY_HINT = ('nobody is declared on this machine: on storage: git a person sets `git config user.name`; on storage: '
                  'files a person puts their name on the first line of ~/.config/trampo/user. Never the assistant')
 # The one list: the seeded verification method names each, and any check that accepts a proof reads it from here.
@@ -26,7 +27,7 @@ def runtime_session_id():
 
 
 def core_version():
-    return json.loads((HERE.parent / '.claude-plugin' / 'plugin.json').read_text())['version']
+    return json.loads((HERE.parent.parent / '.claude-plugin' / 'plugin.json').read_text())['version']
 
 
 def known_zone(name):
@@ -92,17 +93,35 @@ def find_workspace(start):
     return None
 
 
+# dispatch names each binding by a hash of its worktree's path, so a file of another name was never a binding
+BINDING_NAME = re.compile(r'[0-9a-f]{24}')
+
+
+def binding_files():
+    """The bindings folder's files, less dot files: a binding is named by a hash, and a dot file is a write under way or
+    the file system's own."""
+    folder = config_dir() / 'bound'
+    return sorted(f for f in folder.iterdir() if not f.name.startswith('.')) if folder.is_dir() else []
+
+
+def read_binding(f):
+    """A dispatch binding as a dict, or None when it is not one every reader can read: the one reader of them all."""
+    text = read_record(f)
+    try:
+        b = json.loads(text) if text else None
+    except ValueError:
+        return None
+    return b if isinstance(b, dict) else None
+
+
 def bindings():
     """What `run.py dispatch` tied to a workspace on this machine: [{worktree, workspace, run, item}]."""
-    out = []
-    for f in sorted((config_dir() / 'bound').glob('*')):
-        try:
-            b = json.loads(f.read_text(encoding='utf-8'))
-        except (OSError, ValueError):
-            continue
-        if isinstance(b, dict) and (Path(str(b.get('workspace'))) / 'workspace.yaml').exists():
-            out.append(b)
-    return out
+    return [b for b in map(read_binding, binding_files()) if b and (Path(str(b.get('workspace'))) / 'workspace.yaml').exists()]
+
+
+def unread_bindings():
+    """The binding files no reader can read, which only a person can tell the meaning of."""
+    return [f for f in binding_files() if read_binding(f) is None]
 
 
 def bound_workspace(start):
@@ -240,6 +259,13 @@ def listed(cfg, key):
     return [str(v) for v in value] if isinstance(value, list) else []
 
 
+def chosen_parts(cfg):
+    """The parts a workspace lists, by part name: `parts:`, or while it names none the older `modes:`, which named
+    modes without their `mode-` prefix. An empty `parts:` beside a filled `modes:` is a copy of the seed's line, not a
+    choice of no parts."""
+    return listed(cfg, 'parts') or [f'mode-{m}' for m in listed(cfg, 'modes')]
+
+
 REVIEW_ID = re.compile(r'([A-Za-z0-9_][A-Za-z0-9_.-]{0,79})#([0-9]{1,20})', re.ASCII)
 UNNAMED_REVIEW = 'name the repository: <repository>#<number>'
 
@@ -253,13 +279,25 @@ def repository_names(cfg):
     return {repository_name(r) for r in listed(cfg, 'repositories')}
 
 
+def shared_names(cfg):
+    """The short names more than one declared repository has: an id cannot say which of them it means."""
+    names = [repository_name(r) for r in listed(cfg, 'repositories')]
+    return sorted({n for n in names if names.count(n) > 1})
+
+
 def review_unnamed(cfg, ref):
     """UNNAMED_REVIEW when the team declares more than one repository and `ref` is not <repository>#<number> naming one
-    of them exactly, else None. One review number is ambiguous across repositories."""
+    of them exactly, why when the name it gives is one two repositories share, else None. One review number is ambiguous
+    across repositories."""
     if len(listed(cfg, 'repositories')) < 2:
         return None
     found = REVIEW_ID.fullmatch(str(ref))
-    return None if found and found[1] in repository_names(cfg) else UNNAMED_REVIEW
+    if not (found and found[1] in repository_names(cfg)):
+        return UNNAMED_REVIEW
+    if found[1] in shared_names(cfg):
+        return (f'two declared repositories are named {found[1]}, so {found[1]}#<number> could name a review in either: '
+                'a person gives one of them a distinct name in repositories:')
+    return None
 
 
 def same(a, b):
@@ -359,6 +397,56 @@ def real(ws, rel):
 def state_dir(ws):
     """Per-machine state of one workspace copy: never committed, never synced on purpose."""
     return Path(ws) / '.trampo' / 'state'
+
+
+def proof_dir(ws):
+    """The records the hooks and checks keep for the proofs: written only by them, denied to a worker's sandbox."""
+    return state_dir(ws) / 'proof'
+
+
+RECORD_CAP = 65536
+
+
+def read_record(path, cap=None):
+    """The text of a record the hooks keep, or None when it is missing, a link, not a regular file, over RECORD_CAP bytes
+    or not text. The cap is RECORD_CAP unless one is given. It never follows a link and never waits on a pipe or device."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        cap = cap or RECORD_CAP
+        data = os.read(fd, cap + 1)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    try:
+        return data.decode('utf-8') if len(data) <= cap else None
+    except UnicodeDecodeError:
+        return None
+
+
+def write_record(path, text):
+    """Replace a record with this text through a new file in its folder, so a link in its place is replaced, not written
+    through. Returns whether it was written."""
+    path = Path(path)
+    tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return False
 
 
 def active(ws, session=None):

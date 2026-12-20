@@ -15,17 +15,20 @@ approval, as protocols/gates.md says, and this command refuses.
 
 ANSWERS is a file in the workspace.yaml subset:
   team: <name>                 storage: git | files        branch: main        remote: <address of the shared repository>
-  approvers: (list)            modes: (list)                repositories: (list)
+  approvers: (list)            parts: (list)                repositories: (list)
   gated_commands: (name: pattern)                           backstops: (name: what stops it outside the assistant)
   outside: ask-first           slots: mock | stub           mock_home: <shared folder of the mock>
   rules: (list, the team's own rules, in their words)
-  findings: <a ready-made findings setup, one of core/findings/*.yaml: only when the chosen modes use the findings slot>
+  findings: <a ready-made findings setup, one of core/findings/*.yaml: only when the chosen parts use the findings slot>
   telemetry: <the address of the team's own collector, only on the person's yes; anything else leaves it off>
   people_hours: / agent_hours: / release_days:  see core/seeds/workspace.yaml; the working week, 09:00 to 17:00, and agents following it, when left out
   timezone: <an IANA zone, such as Europe/Paris; the machine's own when left out, and asked for when it names none>
   your_name: <the name of the person running setup, read only when the machine has no git user name>
   setup: lite                  one person, card mode with runbooks: only team, approvers (the person at the keyboard)
                                and repositories (folders on this machine) are read; the rest is set as LITE says below
+parts: names the parts under modules/ the team starts with (mode-card, runbooks, ...); the core is always on. The older
+modes: (card, run, ...) is read when parts: is not given. The workspace lists each chosen part and every part it
+depends on.
 The sitting is read from the runtime's own variable, or --session.
 """
 import json
@@ -54,9 +57,9 @@ AGREE = 'Yes, go ahead with the setup.'
 # answers keep for a person with no second reviewer: a change outside the workspace asks first, and the folders of the
 # named repositories go into this person's areas so their own code edits do not.
 LITE_ASKS = ('setup', 'team', 'approvers', 'repositories', 'your_name', 'telemetry')
-LITE_PARTS = ('trampo-mode-card', 'trampo-runbooks')
+LITE_PARTS = ('mode-card', 'runbooks')
 # Seeded in lite when installed, not required: the session skill routes any work that is not a card to modes/adhoc.md
-LITE_EXTRAS = ('trampo-mode-adhoc',)
+LITE_EXTRAS = ('mode-adhoc',)
 
 
 class Refused(Exception):
@@ -72,50 +75,48 @@ def git(ws, *args, timeout=60):
     return r.returncode == 0, (r.stdout if r.returncode == 0 else r.stderr).strip()
 
 
+def module_head(top):
+    """The frontmatter of a part's module.md, or {} when it cannot be read."""
+    try:
+        return common.parse_yaml((Path(top) / 'module.md').read_text(encoding='utf-8').split('---')[1])
+    except (OSError, IndexError, ValueError):
+        return {}
+
+
 def installed_parts():
-    """{plugin name: folder} of this product's parts at the core's version: under modules/ beside the core in a clone,
-    beside the core's version folder in the plugin cache."""
-    found = CORE.parent.glob('modules/*/.claude-plugin/plugin.json') if (CORE.parent / 'modules').is_dir() else \
-        CORE.parent.parent.glob('*/*/.claude-plugin/plugin.json')
+    """{part name: folder} of the parts under modules/ beside the core whose module.md carries the core's version. The
+    plugin ships them together, so a part is missing only from a broken install or a hand-edited folder."""
     parts = {}
-    for f in found:
-        try:
-            meta = json.loads(f.read_text(encoding='utf-8'))
-        except (OSError, ValueError):
-            continue
-        if str(meta.get('name', '')).startswith('trampo-') and meta.get('version') == common.core_version():
-            parts[meta['name']] = f.parent.parent
+    for f in sorted(CORE.parent.glob('modules/*/module.md')):
+        head = module_head(f.parent)
+        if head.get('name') and str(head.get('version')) == common.core_version():
+            parts[str(head['name'])] = f.parent
     return parts
 
 
 def needs(names):
-    """Each of these plugins, then every dependency an installed part's manifest declares, and theirs. The core is the
-    one running."""
+    """Each of these parts, then every part an installed part's module.md lists under depends:, and theirs. The core
+    is the one running."""
     parts, seen, todo = installed_parts(), [], list(names)
     while todo:
         name = todo.pop(0)
-        if name in seen or name == 'trampo-core':
+        if name in seen or name == 'core':
             continue
         seen.append(name)
-        try:
-            todo += [d for d in json.loads((parts[name] / '.claude-plugin' / 'plugin.json').read_text(encoding='utf-8')).get('dependencies', [])
-                     if isinstance(d, str)]
-        except (KeyError, OSError, ValueError):
-            pass
+        if name in parts:
+            todo += [str(d) for d in common.listed(module_head(parts[name]), 'depends')]
     return seen
 
 
 def lacking(names):
-    """The plugins these need that this machine lacks."""
+    """The parts these need that this install lacks."""
     parts = installed_parts()
     return [n for n in needs(names) if n not in parts]
 
 
 def install_line(missing):
-    if os.environ.get('PI_CODING_AGENT') or os.environ.get('PI_SESSION_ID'):
-        return ('Install the full Trampo Pi package (`pi install git:github.com/trampo-framework/trampo`) so '
-                + ', '.join(missing) + ' are present, run `/reload` and run setup again')
-    return 'Install ' + ' and '.join(f'`claude plugin install {p}@trampo`' for p in missing) + ', start a new session and run setup again'
+    return ('Reinstall Trampo (`claude plugin install trampo@trampo`) so ' + ', '.join(missing)
+            + ' are present, start a new session and run setup again')
 
 
 def lite(a):
@@ -125,13 +126,14 @@ def lite(a):
                       'interview to choose those')
     missing = lacking(LITE_PARTS)
     if missing:
-        raise Refused('lite needs the card mode, the runbooks part and the parts they declare, and this machine lacks '
+        raise Refused('lite needs the card mode, the runbooks part and the parts they declare, and this install lacks '
                       + ', '.join(missing) + '. ' + install_line(missing))
     away = [r for r in common.listed(a, 'repositories') if not (os.path.isabs(str(r)) and Path(str(r)).is_dir())]
     if away:
         raise Refused(f'{shown(str(away[0]), 120)} is not a folder on this machine: lite names each code repository by the full path '
                       'of the folder it is kept in here')
-    a.update(storage='git', branch='main', modes=['card'], outside='ask-first', rules=[])
+    a.update(storage='git', branch='main', parts=[*LITE_PARTS, *(p for p in LITE_EXTRAS if p in installed_parts())],
+             outside='ask-first', rules=[])
     return a
 
 
@@ -174,14 +176,19 @@ def answers_of(path):
         a = lite(a)
     a['storage'] = a.get('storage') or 'git'
     a['branch'] = str(a.get('branch') or 'main')
-    for key in ('approvers', 'modes', 'repositories', 'rules'):
+    for key in ('approvers', 'repositories', 'rules'):
         a[key] = common.listed(a, key)
+    a['parts'] = [p for p in common.chosen_parts(a) if p != 'core']
     for key in ('gated_commands', 'backstops'):
         a[key] = a[key] if isinstance(a.get(key), dict) else {}
-    chosen = [f'trampo-mode-{m}' for m in a['modes'] if f'trampo-mode-{m}' in installed_parts()]
-    missing = lacking(chosen)
+    shipped = installed_parts()
+    unknown = [p for p in a['parts'] if p not in shipped]
+    if unknown:
+        raise Refused(f"{shown(unknown[0], 40)!r} is not a part of this install: one of {', '.join(sorted(shipped))}")
+    missing = lacking(a['parts'])
     if missing:
-        raise Refused(f"the chosen modes need {', '.join(missing)}, and this machine lacks them. " + install_line(missing))
+        raise Refused(f"the chosen parts need {', '.join(missing)}, and this install lacks them. " + install_line(missing))
+    a['parts'] = sorted(needs(a['parts']))
     if a['storage'] not in ('git', 'files'):
         raise Refused(f"storage is git or files, not {shown(a['storage'], 30)!r}")
     if not a.get('team') or not a['approvers']:
@@ -200,8 +207,8 @@ def answers_of(path):
             raise Refused(hours.problem(a, key))
     a['findings'] = str(a.get('findings') or '').strip()
     ready = sorted(f.stem for f in READY.glob('*.yaml'))
-    if a['findings'] and 'findings' not in slot.needed_by(a['modes']):
-        raise Refused('a findings setup is for a team that fills the findings slot, and the chosen modes use no findings slot: '
+    if a['findings'] and 'findings' not in slot.needed_by(a['parts']):
+        raise Refused('a findings setup is for a team that fills the findings slot, and the chosen parts use no findings slot: '
                       'leave findings: out')
     if a['findings'] and a['findings'] not in ready:
         raise Refused(f"{shown(a['findings'], 40)!r} is not a ready-made findings setup: one of {', '.join(ready)}")
@@ -271,7 +278,7 @@ def remote_state(ws, a):
 
 
 def slots_line(a):
-    use = slot.needed_by(a['modes'])
+    use = slot.needed_by(a['parts'])
     said = [f"{', '.join(s for s in use if use[s] is needed)} {word}" for needed, word in ((True, 'needed'), (False, 'optional'))
             if needed in use.values()]
     return (f"Slots the chosen ways of working use ({'; '.join(said)}): "
@@ -292,7 +299,7 @@ def summary(ws, a):
     lines += [f"  - {g}" + (f" (what stops it outside the assistant: {a['backstops'][g]})" if a['backstops'].get(g) else
                             ' (nothing stops it outside the assistant yet)') for g in a['gated_commands']] or ['  - none yet']
     lines += [f"A file change outside the workspace waits for an approver: {'yes' if a.get('outside') == 'ask-first' else 'no'}",
-              f"Ways of working to start with: {', '.join(a['modes']) or 'none chosen'}",
+              f"Parts to start with (the core is always on): {', '.join(a['parts']) or 'none chosen'}",
               f"The team's code repositories: {', '.join(a['repositories']) or 'none listed'}",
               slots_line(a),
               *([f"The findings setup to start from: {a['findings']}, written to findings/{a['findings']}.yaml"
@@ -381,7 +388,7 @@ def write_control_files(ws, a):
     text = re.sub(r'(?m)^branch:.*$', f"branch: {a['branch']}", text)
     text = re.sub(r'(?m)^timezone: <[^>]*>', f"timezone: {a['timezone']}", text)
     text = re.sub(r'(?m)^core_version:.*$', f'core_version: {common.core_version()}', text)
-    for key in ('approvers', 'repositories', 'modes'):
+    for key in ('approvers', 'repositories', 'parts'):
         text = re.sub(rf'(?m)^{key}: \[\]\n', lambda m: block(key, a[key]), text)
     for key in hours.DEFAULTS:
         if a.get(key):
@@ -413,7 +420,7 @@ def write_control_files(ws, a):
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(top / rel, dst)
     (ws / 'slots').mkdir(exist_ok=True)
-    for name in slot.needed_by(a['modes']):
+    for name in slot.needed_by(a['parts']):
         f = ws / 'slots' / name
         if a.get('slots') == 'mock':
             shutil.copy2(CORE / 'mocks' / 'slot', f)

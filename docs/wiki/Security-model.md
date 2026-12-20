@@ -101,9 +101,9 @@ hook, or with it off, is seen within a tick. A person reverts it or approves it 
 
 The gate hook also refuses a session's write to: the declared name and working areas in the machine's config
 folder, the git user name, the ask slot's records, the session ledger, the runtime's own transcripts (the one the
-hook was handed, and the folders Pi keeps sessions in), the pin that ties a sitting to its transcript, Pi's own
-extensions, prompts, skills and settings in the person's folder, and git's installed hooks. A file tool's path is read
-the way Pi reads it before any of these checks.
+hook was handed, and the runtime's transcript folder), the pin that ties a sitting to its transcript, and git's
+installed hooks. A file tool's path that is not absolute is read the widest way a tool might take it (a leading `@`,
+`~`, a `file://` URL) before any of these checks.
 
 ## Standing grants
 
@@ -123,7 +123,7 @@ A standing grant is a written entry in `memory/shared/grants.md` that opens a ga
 
 ## Where the hooks live
 
-- The session hooks (the gate, the prompt counter, the start steps, the stop checks) come with the core plugin.
+- The session hooks (the gate, the prompt counter, the start steps, the stop checks) come with the trampo plugin.
 - Git's hooks are installed by a session start, inside the workspace repository's own `.git/hooks` folder. Nothing
   outside the repository is written.
 - The install writes `pre-push` and `prepare-commit-msg`. A hook already there is renamed to `<name>.next` and
@@ -137,7 +137,19 @@ A standing grant is a written entry in `memory/shared/grants.md` that opens a ga
 - The `secret-read` check (block in the seed) refuses a shell command, file read or search whose text would print a
   `.env` file (all but `.env.example` and `.env.sample`), a runtime or user settings file, a worker's settings file, a
   bare environment dump (`env`, `printenv`, `set`, `export -p`) or a variable whose name says it holds a secret. The
-  way around is one named non-secret key, or the output piped through `core/scripts/mask.py`. A Grep glob is refused
+  way around is one named non-secret key, or the output piped through `core/scripts/mask.py`. A jq key path may
+  carry integer indexes (`.a.b[0]`, `.a[-1]`), and every named key in it is still checked; a jq option that takes a
+  value before the filter (`-L`, `--arg`, `--indent`, an unknown long option) sends the call to the whole-text check.
+  A shell grep or rg is also refused when it reaches a secret file its text does not name: through a link it names,
+  or in a folder a recursive search walks. The walk starts for grep spelled `-r`, `-R`, `--recursive`,
+  `--dereference-recursive`, `-d recurse`, `-drecurse` or `--directories=recurse` (and `--directories recurse`), and
+  follows links for `-R` and `--dereference-recursive`; rg always walks, and counts a hidden file only with
+  `--hidden`, `-.`, or `-u` given twice (`-uu`, `-u -u`, `--unrestricted` twice). Abbreviated long options
+  (`--recur`, `--dir=recurse`, `--dereference`, `--unr`) and a `-d` placed after a letter that takes a value in the
+  same word (`-Td recurse`) are not recognised, so those calls pass, as on main. A path the shell would still expand (`"$PWD"`, `~`, a glob) is not walked. A shell search over more
+  than 5000 folders is not checked past that limit: it is judged by what the walk saw and otherwise let through, with
+  the sandbox as the hard stop (the Grep tool still refuses past the limit). rg's `-L` follows links and prints matches, so it is not read as grep's quiet
+  `-L`. A Grep glob is refused
   when it names a `.env` or settings file (`settings.local.json`, `*.settings.json`), and is otherwise matched against
   `.env` files only, so a broad glob such as `*.json` can reach a settings file; a Read or shell command naming one is
   still refused. It reads the call's text, never its output, so it narrows the commonest leaks and is not a sandbox: a program
@@ -167,6 +179,9 @@ These are stated in `core/protocols/gates.md` as known ways past the hooks.
 - A hook that reads a command is passed by rewording it: quoting, a variable, a wrapper script, a function,
   command substitution, a tool the wiring does not list.
 - A hook that times out or throws lets the call through. Every hook lets the call through when it cannot tell.
+  Inside the gate, each check runs on its own: one that throws is skipped, and the checks after it still run and may
+  refuse. The skip is logged by name in the workspace's `.trampo/state/hook-log.jsonl` when the call is in a workspace
+  the hook can find; outside one, nothing is logged.
   The one check that refuses when unsure is git's pre-push hook.
 - The transcript and the records a yes is read from are ordinary files on the machine, and so is git's hook file.
   The guard on them is a hook that reads commands, so it can be passed the same way.

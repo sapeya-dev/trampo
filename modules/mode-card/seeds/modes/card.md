@@ -25,6 +25,8 @@ once `sessions/<item>/outward.md` says it is yours, and hand it over again after
 2. Read the most recent `sessions/*/session.md` for the same repository: its interaction log holds the last card's
    conventions nobody has promoted yet. Read the last few sessions' touches by cause (`event.py report`): the dominant
    cause is what this run must improve.
+   When opening the session prints "the label check is due", tell the person: they run `learning.py . labels` and
+   confirm or correct 10 inferred review labels. It is theirs to answer, so a worker or an agent never runs it.
 3. Read the card: `slot.py . tracker read <card>`.
 4. **Claim the card when this run will build it**: `slot.py . tracker claim <card>`, unless someone else already holds
    it; then say whose it is and change nothing. Read back the row the claim prints: you as the assignee, the current
@@ -49,8 +51,8 @@ Verify every claim the card makes against the code and the data, then write into
 - **Premise check:** confirmed, or the list of discrepancies. Discrepancies go to the card as one comment (drafted,
   shown, posted on a yes with `slot.py . tracker comment <card> <file>`), and the run stops there. A fixture is part of
   the premise: any account, environment or sample the card names is a claim to verify before anything runs against it.
-  Draft the corrected text for that comment with `/trampo-planning:write-acceptance-criteria` (a story) or
-  `/trampo-planning:write-task-description` (a task or a bug), so the item is fixed at its source.
+  Draft the corrected text for that comment with `/trampo:write-acceptance-criteria` (a story) or
+  `/trampo:write-task-description` (a task or a bug), so the item is fixed at its source.
 - **Goal list:** the card cut into vertical slices, each buildable and checkable on its own, each with an estimate.
   Each slice states 3 to 5 criteria (each one a thing a test can check) and an expected size in changed lines outside
   tests. A slice expected over about 200 lines is split before slice one, not at pre-push. Map every requirement of the
@@ -117,8 +119,8 @@ back to the implementer with the evidence. A slice is done when its check passes
 recorded only once the main thread has run that test again itself.
 
 Every build brief carries a reuse step: before writing code, the helper searches for what already does the job and
-reuses it, weighing any structural choice with `/trampo-practices:code-principles`. When more than one fix would work,
-choose one with `/trampo-practices:code-principles` and write the choice and its reason in the record's Decisions table.
+reuses it, weighing any structural choice with `/trampo:code-principles`. When more than one fix would work,
+choose one with `/trampo:code-principles` and write the choice and its reason in the record's Decisions table.
 
 Every build brief also carries:
 
@@ -136,7 +138,7 @@ Every build brief also carries:
   changed behaviour the existing tests do not cover. A claim about what the dependency does is checked by reading the
   shipped code and diffing the two versions. Version age is not evidence.
 
-On a bug, the first slice reproduces it before anything is fixed, following `/trampo-practices:reproduce-first`.
+On a bug, the first slice reproduces it before anything is fixed, following `/trampo:reproduce-first`.
 
 ## 3. Full check, then share for review
 
@@ -151,16 +153,27 @@ On a bug, the first slice reproduces it before anything is fixed, following `/tr
    (`/code-review` on Claude Code) and **checks it against `memory/review/`** (the team's standards, lessons and classes
    of defect fixed before), recording one line per item that applies: pass, not applicable with why, or fixed. Every
    finding, from this self review or from the review after the push (step 6), gets a row in
-   `memory/review/findings.md`: its class, its severity, and whether it was caught by the self review. Check every added comment against `std-01`: a fact about the running system is recorded as close-out item 6 (section 7) records runbook facts, and the comment is deleted or cut to one line of why that may name the runbook section. As a worker, write the rows to
+   `memory/review/findings.md`: its class, its severity, and whether it was caught by the self review. **Write the self
+   review down** in `sessions/<item>/self-review.md` (template: `self-review.md`): one section per run, its heading naming
+   the base and the full head commit, `Read:` the files it read, `Findings:` where every finding ends in its verdict
+   (`: fixed <commit>`, `: refuted (<evidence>)`, `: asked`; a standard `: pass` or `: not applicable, <why>`;
+   `Findings: none` when nothing was found), and a last line `Self review: ran` or `Self review: not run, <reason>`. A
+   section whose `Read:` names no file reads as not run. The push proof wants the last self review that ran to be at the
+   head being pushed, to leave no finding without a verdict, and to name each `fixed` commit in the history of the pushed
+   head. The record is the implementer's own statement: the files it lists are not checked against the diff, and a
+   `refuted` or `asked` is not checked against anything. Check every added comment against `std-01`: a fact about the running system is recorded as close-out item 6 (section 7) records runbook facts, and the comment is deleted or cut to one line of why that may name the runbook section. As a worker, write the rows to
    `sessions/<item>/review-findings.md` instead; the controller or the tick copies them over. **A large or exposed
    change gets a second self review:** when the base-to-head diff is over 400 changed lines (added plus removed, as
    `git diff --shortstat` counts them), or the item's colour questions answered yes to `personal-data` or
-   `agent-controls`, a second, independent self review runs before the push: a helper briefed with the whole diff and
-   `memory/review/`, never the first pass's findings. Its findings get rows like the first pass's.
+   `agent-controls`, a second, independent self review runs before the push (asked for, not checked): a helper briefed with the whole diff and
+   `memory/review/`, never the first pass's findings. Its findings get rows like the first pass's, and the helper of the second self review writes its own section in the same file.
 4. **One review round is one push.** Before fixing a finding, ask whether it is one symptom of a shared cause: search
    the other callers of what it flags, and fix it once where they all route through, not only on the flagged line.
    Fix or refute every finding, ask "what does this fix break?" of the fix alone, then commit once and push. A finding
-   that breaks the central rule re-runs its path table first.
+   that breaks the central rule re-runs its path table first. Each new branch, record, parser or verb that a fix adds
+   gets its own rows in the path table, and a misuse row when it reads input or gates an action, written and tested
+   before the fix's code. A fix that brings in a new concept, such as a verb, a record kind or a state the item did not
+   have, is a scope change: ask the owner whether it belongs in its own item before building it.
 5. **Open the review**: `slot.py . code-host open-review <branch> <file>`. Its description is true of the commit it
    opens on and stays true: after a push that changes what it says, rewrite it (`slot.py . code-host describe <review>
    <file>`), never append a correction.
@@ -183,7 +196,7 @@ On a bug, the first slice reproduces it before anything is fixed, following `/tr
 3. **A merge that starts the production deploy is not the deploy.** Watch the deploying step itself, record it as its
    own gate row, and watch passively afterwards: read health and logs (`slot.py . monitoring query <file>`), send
    production nothing whose cost nobody measured. When the change's failures only show over time (a job, a schedule,
-   an automation), watch it with `/trampo-practices:watch-change`, its last checkpoint covering the rarest event it reads.
+   an automation), watch it with `/trampo:watch-change`, its last checkpoint covering the rarest event it reads.
    Production reads (rule in `AGENTS.md`) run only through the redacting monitoring slot, in the main thread or its
    read-only helper, never inside a sandboxed worker, and going around the redaction needs a person's yes.
 4. When a change spans two things that release on different clocks, name the safe order before either ships.
@@ -212,6 +225,25 @@ On a bug, the first slice reproduces it before anything is fixed, following `/tr
   the word: `Verdict: PASS`, `Verdict: FAIL` or `Verdict: CANNOT-VERIFY`. Tell the helper to write that line as its
   last line. The last verdict line in the file is the card's QA verdict.
 - A push needs a pass for its head: the pass heading names the commit it checked by its full hash (`git rev-parse HEAD`), and a push of any other commit has no proof (`hooks: push-proof` logs it, or refuses it when set to `block`).
+- Each pass records what the helper was given on a `Given:` line (the criteria, the diff's base and head, the runbooks) and
+  who wrote it on a `Written by:` line, which is the helper's own statement. The hooks record separately who changed the
+  file, from its content: before each tool call they note the hash of the card's QA report, and after it, when the hash
+  differs, they record the change as a helper's (the runtime's hook input carries an agent id there) or the session's own.
+  The report counts as the helper's only while it still has the hash of a helper's change; a change by the session's own
+  call flags independence as not shown, and one no hook saw flags it as not checkable. Any
+  sub-agent counts as a helper, and a change made while a helper's call is running may be credited to that helper. A
+  flag is written once to the card's push log and shown at close, and never blocks. The records sit in
+  `.trampo/state/proof/`: a worker's sandbox makes that folder unwritable, and in a person's own session, which has no
+  sandbox, the gate refuses a line whose text names the folder as written (`state/proof`, or a glob starting
+  `state/p`), in any letter case the disk takes, together with a program from a closed list of write programs anywhere in
+  it, even when the line only reads; a write program outside the list, the path spelled another way (quoted inside, a
+  doubled slash, `./`, braces, a variable or `state/*`), a `$'...'`-escaped or run-time program name, a `cd` into
+  `.trampo/state` or a link made earlier gets past it, and the sandbox is the hard stop for all of these.
+- **Mutation proof.** When the record's `Touches` field names `money`, `personal-data` or a security surface (gate,
+  approval, sandbox, path-check, untrusted-input), or its `Kind` field is `bug` (a bug item), a PASS counts only when its pass
+  carries a line `Mutation: <file> | <what was removed> | applied: yes | <test> | failed`: a test failing with the guarded
+  behaviour removed. A `Mutation:` line inside a code fence or an HTML comment, or with a `<...>` placeholder for its file, what was removed or test, is no proof. The card check takes a snapshot of the record where work on the item starts (`card_check.snapshot`, kept in `.trampo/state/proof/card-check/<item>.json`, which a worker's sandbox makes unwritable), so lowering `Touches` or `Kind` later does not lift the proof; an unknown `Touches` word or an unset `Kind` also asks for it. Every word in the `Touches` and `Kind` rows counts, a parenthetical included, and once read the reason stays, so keep both rows to plain words. `applied: no`, a result other than `failed` or no line is no proof: the close refuses done and the push
+  proof treats the pass as no passing check.
 - Three verdicts: **PASS** with evidence; **FAIL**, which goes back to the implementer; **CANNOT-VERIFY**, which means
   the runbook was not enough: update the runbook, then run again. Never proceed past it.
 - **A card closes as done only on a last verdict of PASS.** The close command reads that one line and refuses a done
@@ -251,7 +283,7 @@ first write a row for every message since the last one. The count that matters i
    that never discriminates. What it finds edits this file or the template now.
 4. **A discrepancy class goes back to its source.** Each class of discrepancy the premise check found (the shape that
    let the card be written wrong, not the card's facts) becomes one rule in the team's house style for work items,
-   which `/trampo-planning:write-acceptance-criteria` reads before every draft, so authors stop producing it.
+   which `/trampo:write-acceptance-criteria` reads before every draft, so authors stop producing it.
 5. Write the one line: what would have made this card need no improvable interaction.
 6. **System facts go to the runbooks.** List what this card learned about a system, as opposed to about the card: a
    moved screen, a renamed table, a sign-in step. Write each system's facts into `sessions/<item>/runbooks/<system>.md`

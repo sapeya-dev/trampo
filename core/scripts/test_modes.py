@@ -14,6 +14,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import testenv  # noqa: E402
+import common  # noqa: E402
 import approval  # noqa: E402
 import doctor  # noqa: E402
 import slot  # noqa: E402
@@ -38,17 +39,16 @@ def product_text():
 
 
 class Shipped(unittest.TestCase):
-    def test_the_marketplace_lists_the_core_and_every_module_folder_and_nothing_else(self):
-        listed = [p['source'] for p in json.loads((ROOT / '.claude-plugin/marketplace.json').read_text())['plugins']]
-        self.assertEqual(listed[0], './core')
-        self.assertEqual(sorted(listed[1:]), sorted(f'./modules/{d.name}' for d in (ROOT / 'modules').iterdir() if d.is_dir()))
+    def test_the_plugin_reaches_the_core_and_every_module_folder_and_nothing_else(self):
+        listed = json.loads((ROOT / '.claude-plugin/plugin.json').read_text())['skills']
+        self.assertEqual(listed[0], './core/skills')
+        self.assertEqual(sorted(listed[1:]), sorted(f'./modules/{d.name}/skills' for d in (ROOT / 'modules').iterdir() if d.is_dir()))
         for mode in MODES:
-            self.assertIn(f'./modules/mode-{mode}', listed)
+            self.assertIn(f'./modules/mode-{mode}/skills', listed)
 
     def test_every_manifest_carries_the_core_version(self):
         for mode in MODES:
             top = ROOT / 'modules' / f'mode-{mode}'
-            self.assertEqual(json.loads((top / '.claude-plugin/plugin.json').read_text())['version'], testenv.VERSION, mode)
             self.assertIn(f'version: {testenv.VERSION}\n', (top / 'module.md').read_text(), mode)
 
     def test_each_mode_ships_its_skill_its_working_instructions_and_its_templates(self):
@@ -78,12 +78,12 @@ class Readiness(unittest.TestCase):
         text = (ROOT / 'core/skills/readiness/SKILL.md').read_text()
         self.assertIn('\nname: readiness\n', text.split('---')[1])
         for rel in re.findall(r'\$\{CLAUDE_PLUGIN_ROOT\}/([\w./-]+\w)', text):
-            self.assertTrue((ROOT / 'core' / rel).is_file(), rel)
+            self.assertTrue(rel.startswith('core/') and (ROOT / rel).is_file(), rel)
         self.assertEqual(sorted(ROOT.glob('modules/*/skills/readiness')) + sorted(ROOT.glob('modules/*/templates/readiness.md')), [])
         for mode in MODES:
             top = ROOT / 'modules' / f'mode-{mode}'
             if any('`readiness` skill' in f.read_text() for f in top.rglob('*.md')):
-                self.assertIn('trampo-core', json.loads((top / '.claude-plugin/plugin.json').read_text())['dependencies'], mode)
+                self.assertIn('core', common.listed(common.parse_yaml((top / 'module.md').read_text().split('---')[1]), 'depends'), mode)
 
     def section(self, head):
         text = (ROOT / 'core/skills/readiness/SKILL.md').read_text()
@@ -458,7 +458,8 @@ class CardBuildRules(unittest.TestCase):
                                'never prescribes what either forbids', "the card's own figures", 'a mutation of the rounding direction',
                                'outside system', 'explicit fallback', 'without waiting',
                                'no note, plan or runbook is added to the product repository'],
-             '3. Full check': ['symptom of a shared cause', 'where they all route through'],
+             '3. Full check': ['symptom of a shared cause', 'where they all route through',
+                               'that a fix adds gets its own rows in the path table', 'whether it belongs in its own item'],
              '4. Staging and release': ['Optional packaging', 'never delays'],
              '7. Close-out': ['class of discrepancy the premise check found', 'house style for work items']}
 
@@ -481,6 +482,75 @@ class CardBuildRules(unittest.TestCase):
         skill = ' '.join((ROOT / 'modules/planning/skills/write-acceptance-criteria/SKILL.md').read_text().split())
         self.assertIn("the rules the team added from its own items' mistakes, which every draft keeps, LEAN or FULL", skill)
 
+
+
+class ProofRecords(unittest.TestCase):
+    """The self review and QA records the push proof and the close read."""
+    CARD = 'modules/mode-card/seeds/modes/card.md'
+    FILES = ('modules/mode-card/templates/self-review.md', 'modules/mode-card/templates/qa-report.md', CARD, 'docs/review-and-qa.md')
+
+    def flat(self, rel):
+        return ' '.join((ROOT / rel).read_text().split())
+
+    def test_the_self_review_template_has_the_shape_the_reader_parses(self):
+        text = (ROOT / 'modules/mode-card/templates/self-review.md').read_text()
+        for words in ('## Self review <n>, <time UTC>, base <commit> head <full commit hash>', 'Read:', 'Self review: ran',
+                      'Self review: not run, <reason>'):
+            self.assertIn(words, text)
+
+    def test_a_filled_in_template_does_not_read_as_a_review_that_ran(self):
+        import event
+        self.assertIsNone(event.self_review_head_of((ROOT / 'modules/mode-card/templates/self-review.md').read_text()))
+
+    def test_the_card_mode_tells_the_implementer_and_the_second_reviewer_to_write_the_record(self):
+        step = self.flat(self.CARD).split('3. **Before every push')[1].split('4. **One review round')[0]
+        self.assertIn('sessions/<item>/self-review.md', step)
+        self.assertIn('the helper of the second self review writes its own section', step)
+
+    def test_the_records_state_the_verdict_rule_the_push_proof_checks(self):
+        template = self.flat('modules/mode-card/templates/self-review.md')
+        for words in (': fixed <commit>', ': refuted (<evidence>)', ': asked', ': pass', 'Findings: none', 'in the history of the pushed head'):
+            self.assertIn(words, template)
+        step = self.flat(self.CARD).split('3. **Before every push')[1].split('4. **One review round')[0]
+        for words in ('every finding ends in its verdict', 'in the history of the pushed head'):
+            self.assertIn(words, step)
+        doc = self.flat('docs/review-and-qa.md')
+        for words in ('a finding with no verdict', 'in the history of the pushed head', 'not checked'):
+            self.assertIn(words, doc)
+
+    def test_the_run_brief_names_the_self_review_record_and_its_verdict_rule(self):
+        import event
+        import pushcheck
+        brief = self.flat('modules/mode-run/templates/brief.md')
+        self.assertIn(f'more than {pushcheck.FIXED_MAX} fixed commits', brief)
+        self.assertIn(f'over {event.SELF_REVIEW_CAP // (1024 * 1024)} MiB', brief)
+        for words in ('sessions/<item>/self-review.md', "the card mode's `templates/self-review.md`", '`modes/card.md` section 3',
+                      'every finding ends in its verdict', 'in the history of the pushed head', 'push-proof: block',
+                      'its own section', 'sessions/<item>/review-findings.md', 'a link, over', 'or not text'):
+            self.assertIn(words, brief)
+        self.assertNotIn('## Self review <n>', brief)
+        self.assertIn('## 3. Full check', (ROOT / self.CARD).read_text())
+        self.assertTrue((ROOT / 'modules/mode-card/templates/self-review.md').is_file())
+        self.assertIn('The run brief names the self-review record', self.flat('docs/review-and-qa.md'))
+
+    def test_the_qa_template_records_what_the_helper_was_given_and_who_wrote_it(self):
+        text = (ROOT / 'modules/mode-card/templates/qa-report.md').read_text()
+        for words in ('Given:', 'Written by:', 'Mutation: <file> | <what was removed> | applied: <yes or no> | <test> | <failed or passed>'):
+            self.assertIn(words, text)
+
+    def test_the_card_mode_states_the_mutation_rule_and_the_flag(self):
+        qa = self.flat(self.CARD).split('## 5. How QA runs')[1]
+        for words in ('Touches', 'money', 'personal-data', 'a bug item', 'applied: no', 'independence'):
+            self.assertIn(words, qa)
+
+    def test_the_review_and_qa_doc_says_t132_is_built_and_what_each_record_holds(self):
+        text = self.flat('docs/review-and-qa.md')
+        for words in ('T132 is built', 'sessions/<item>/self-review.md', 'Given:', 'Written by:', 'push-proof: block', 'push-proof: log'):
+            self.assertIn(words, text)
+
+    def test_no_dash_in_the_records(self):
+        for rel in self.FILES:
+            self.assertEqual([c for c in (ROOT / rel).read_text() if c in '\u2013\u2014'], [], rel)
 
 
 class SessionSkill(unittest.TestCase):

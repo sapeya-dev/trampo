@@ -364,7 +364,7 @@ class Seeds(Case):
                           'std-06': 'MAJOR', 'std-07': 'MAJOR', 'std-08': 'MAJOR', 'std-09': 'MINOR'})
         flat = self.flat('seeds/memory/review/standards.md').lower()
         for words in ('secret', 'sign-in', 'untrusted input', 'money', 'error', 'each changed branch',
-                      '/trampo-practices:code-principles', "safety first, then yagni, occam's razor, solid, dry, miller's law"):
+                      '/trampo:code-principles', "safety first, then yagni, occam's razor, solid, dry, miller's law"):
             self.assertIn(words, flat)
         self.assertEqual(text.count('**Evidence:** none yet'), 9)
 
@@ -484,8 +484,8 @@ class Release(unittest.TestCase):
     ROOT = HERE.parent.parent
 
     def test_the_version_is_one_number_in_every_manifest_and_the_seed(self):
-        self.assertEqual(testenv.VERSION, '0.10.1')
-        self.assertEqual(json.loads((self.ROOT / 'package.json').read_text())['version'], testenv.VERSION)
+        self.assertEqual(testenv.VERSION, '0.10.6')
+        self.assertEqual(json.loads((self.ROOT / '.claude-plugin' / 'plugin.json').read_text())['version'], testenv.VERSION)
         self.assertIn(f'core_version: {testenv.VERSION}\n', (SEEDS / 'workspace.yaml').read_text())
         self.assertIn(f'Status: {testenv.VERSION}', (self.ROOT / 'README.md').read_text())
 

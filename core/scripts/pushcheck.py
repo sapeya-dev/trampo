@@ -23,6 +23,8 @@ TEST_NAMES = ['test*', '*test', '*tests', '*spec']
 EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbd09b2c'
 PLACES = 10
 BUDGET = 5
+# one git call per fixed commit inside the hook's few seconds: a record naming more could run the check out of time
+FIXED_MAX = 20
 PUSH_TAKES = ('--repo', '-o', '--push-option', '--receive-pack', '--exec')
 PART = re.compile(r'[A-Z]+(?![a-z])|[A-Z]?[a-z]+')
 HUNK = re.compile(r'^@@ -\S+ \+(\d+)')
@@ -117,8 +119,8 @@ def resolve(deadline, repo, specs):
 
 
 def once(line):
-    """A card check line says the same thing on every push of a card, so the push log keeps it once."""
-    return line.startswith('Pushed') and ' The card check ' in line
+    """A card check line or a QA independence flag says the same thing on every push of a card, so the push log keeps it once."""
+    return (line.startswith('Pushed') and ' The card check ' in line) or line.startswith('QA independence:')
 
 
 def where(deadline, ws, repo):
@@ -177,14 +179,46 @@ def run(ws, subject, cmd, cwd, deadline=None, mode='log'):
 
 
 def proof(ws, subject, sha):
-    """('pass', None), ('skip', reason) or ('none', head the last pass checked), for the commit being pushed."""
+    """('pass', None), ('skip', reason), ('mutation', why the pass at this head needs a mutation line and has none) or
+    ('none', head the last pass checked), for the commit being pushed."""
     head, line = event.qa_head(ws, subject)
     if line == 'PASS' and head and sha.lower().startswith(head):
-        return 'pass', None
+        gap = event.mutation_gap(ws, subject)
+        return ('mutation', gap) if gap else ('pass', None)
     skipped = event.SKIPPED.fullmatch(line or '')
     if skipped and event.skip_approved(ws, subject):
         return 'skip', skipped.group(1).strip()
     return 'none', head
+
+
+def self_review_problem(deadline, ws, subject, repo, sha, short):
+    """None when the last self review that ran names the commit being pushed, gives every finding a verdict and names only
+    fixed commits in that commit's history; otherwise the refusal. Finding text is never quoted: the record is the
+    implementer's to write."""
+    record = event.self_review(ws, subject)
+    if not record or not sha.lower().startswith(record.head):
+        return f'No self review at {short}. Run the self review on this head and record it in sessions/{subject}/self-review.md.'
+    if record.unanswered:
+        n = record.unanswered
+        return (f'The self review at {short} leaves {n} finding{"" if n == 1 else "s"} with no verdict. Under `Findings:` end each '
+                f'finding with `: fixed <commit>`, `: refuted (<evidence>)` or `: asked`, and each standard with `: pass` or '
+                f'`: not applicable, <why>`; with nothing found write `Findings: none`.')
+    if len(record.fixed) > FIXED_MAX:
+        return (f'The self review at {short} names {len(record.fixed)} fixed commits, over {FIXED_MAX}. Name the commit that '
+                f'holds each fix once; one commit can carry several fixes.')
+    for commit in record.fixed:
+        if not git(deadline, repo, 'merge-base', '--is-ancestor', commit, sha)[0]:
+            return (f'The self review at {short} names fixed {commit}, which is not in the history of {short}. Name the commit '
+                    f'that holds the fix, or change the verdict.')
+    return None
+
+
+def logged(problem, short):
+    """The push log's words for a self-review problem: its first sentence, or that none is on record."""
+    if not problem or problem.startswith('No self review'):
+        return f'no self review at {short}'
+    first = problem.split('. ')[0].rstrip('.')
+    return first[0].lower() + first[1:]
 
 
 def review(deadline, ws, subject, repo, remote, specs, mode='log', refused=None):
@@ -206,15 +240,31 @@ def review(deadline, ws, subject, repo, remote, specs, mode='log', refused=None)
         base = oldest + '^' if git(deadline, repo, 'rev-parse', '--verify', '-q', oldest + '^')[0] else EMPTY_TREE
         short = git(deadline, repo, 'rev-parse', '--short', sha)[1] or sha
         state, seen = proof(ws, subject, sha) if checking else ('pass', None)
-        if state == 'none' and mode == 'block':
-            refused.append(f'No passing check on record for {short}. Run QA on this head, or record a skip and get an approver\'s yes.')
-            out.append(f'Refused {branch} at {short}: no passing check for this head.')
+        unreviewed = self_review_problem(deadline, ws, subject, repo, sha, short) if checking else None
+        said = logged(unreviewed, short)
+        missing = [m for m, bad in ((said, unreviewed), (f'no passing check at {short}', state in ('none', 'mutation'))) if bad]
+        if missing and mode == 'block':
+            if unreviewed:
+                refused.append(unreviewed)
+            if state in ('none', 'mutation'):
+                why = f' The pass at this head shows no mutation proof ({seen}).' if state == 'mutation' else ''
+                refused.append(f'No passing check at {short}. Run QA on this head, or record a skip and get an approver\'s yes.{why}')
+            out.append(f'Refused {branch} at {short}: ' + ', '.join(missing) + '.')
             continue
+        if checking:
+            flag = event.qa_flag(ws, subject)
+            if flag:
+                out.append(flag)
         if state == 'skip':
             out.append(f'Pushed {branch} at {short} on an approved skip: {seen}.')
+        elif state == 'mutation':
+            out.append(f'Pushed {branch} at {short} with no passing check on record: the pass shows no mutation proof ({seen}).')
         elif state == 'none':
             checked = f' The last pass checked {seen[:7]}.' if seen else ''
             out.append(f'Pushed {branch} at {short} with no passing check on record.{checked}')
+        if unreviewed:
+            out.append(f'Pushed {branch} at {short} with no self review on record.' if said.startswith('no self review')
+                       else f'Pushed {branch} at {short}: {said}.')
         stubs = added(deadline, repo, base, sha, words, names)
         if stubs:
             out.append(f'Pushed {branch} at {short} adding stubs in {len(stubs)} places: {", ".join(stubs[:PLACES])}.')

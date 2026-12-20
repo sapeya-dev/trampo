@@ -1,11 +1,11 @@
 ---
 name: watch-change
-description: Watch a change after it lands, at checkpoints 1 h, 3 h and 12 h from now by default, polling a per-change check every 10 minutes. On an issue, fix it test first and restart the whole schedule, until one full clean pass or three restarts. Use for "watch this change", "monitor this for 1h, 3h, 12h", "watch it overnight", "keep an eye on this change", "monitor for a day", "soak this", or after shipping a job, deploy or automation change whose failures only show up over time.
+description: Watch a change after it lands at checkpoints (1 h, 3 h, 12 h by default), fixing any issue test first and restarting the schedule. Use for "watch this change", "monitor this for 1h, 3h, 12h", "watch it overnight", "keep an eye on this change", "monitor for a day", "soak this", or after shipping a job, deploy or automation change.
 ---
 
 # watch-change
 
-`${CLAUDE_PLUGIN_ROOT}/skills/watch-change/watch.sh` keeps each monitor in `~/.claude/state/watch-change/<slug>/`
+`${CLAUDE_PLUGIN_ROOT}/modules/practices/skills/watch-change/watch.sh` keeps each monitor in `~/.claude/state/watch-change/<slug>/`
 (`WATCH_CHANGE_HOME` moves it): `config`, `check.sh`, `run`, one `run-N.log` per run, `fixes.md`, `done`. On disk, a
 monitor survives compaction and reboots, and several can run at once.
 
@@ -15,7 +15,7 @@ one task on the list per checkpoint, plus one for the on-pass step, before you s
 ## 1. Arm
 
 ```bash
-W=${CLAUDE_PLUGIN_ROOT}/skills/watch-change/watch.sh
+W=${CLAUDE_PLUGIN_ROOT}/modules/practices/skills/watch-change/watch.sh
 bash "$W" arm <slug> [1h 3h 12h] [--every 10m] [--then "<step to run after a clean pass>"]
 ```
 
@@ -77,4 +77,4 @@ the tasks.
 
 Finished monitors are deleted 30 days after they pass, the next time one is armed.
 
-Tests: `bash ${CLAUDE_PLUGIN_ROOT}/skills/watch-change/watch.test.sh`.
+Tests: `bash ${CLAUDE_PLUGIN_ROOT}/modules/practices/skills/watch-change/watch.test.sh`.

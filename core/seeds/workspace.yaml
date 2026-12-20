@@ -4,7 +4,7 @@ team: <team name>
 storage: git            # git, or files for a team with no git (a shared folder)
 branch: main
 timezone: <IANA zone, e.g. Europe/Paris>   # the zone times a person reads are given in
-core_version: 0.10.1
+core_version: 0.10.6
 telemetry: off
 
 # People hours: when asks, sign-off requests and pings go to a person. days is a range such as mon-fri or a list such as
@@ -25,6 +25,11 @@ agent_hours: same
 # Release days: when a release may go out, in the same form, in the team's zone. `always` is unlimited. A signature
 # given outside them is warned of on the item and in the notice, and the release waits for a signature inside them.
 release_days: always
+
+# How often a person is shown 10 inferred review labels, chosen at random, to confirm or correct: daily, weekly, monthly or
+# ad hoc. A new team with few findings starts on ad hoc. A tick or a session start only says it is due; a person runs it
+# (`learning.py . labels`), and the report prints how many labels matched.
+label_check: weekly
 
 # Who may approve a gated action. One owner lists one name. On git the name is the person's git user name.
 approvers: []
@@ -176,4 +181,9 @@ colours:
     - money | red | green | Does the change move money?
     - revertible | green | amber | Can the change be reverted?
 
-modes: []
+# The parts this workspace uses, by their folder names under modules/: mode-card, mode-run, runbooks, planning, ... The
+# core is always on and never listed. Setup writes each chosen part and every part it depends on. A mode's or the
+# runbooks part's skills check this list first: one it leaves out stops and says how to turn the part on, and a person
+# adds the line. Planning and practices always run. An empty list turns nothing off. The older `modes:` (card, run, ...) is still read for the slots while `parts:` is not here, but it
+# turns no skill off; when both are here, a `parts:` list with a name in it wins.
+parts: []

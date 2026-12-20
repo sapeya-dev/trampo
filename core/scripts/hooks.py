@@ -20,18 +20,27 @@ from urllib.parse import unquote, urlsplit
 
 import approval
 import common
+import event
 import pushcheck
 import shellread
 import slot
 from untrusted import shown
 
-FILE_TOOLS = {'Write': 'file_path', 'Edit': 'file_path', 'MultiEdit': 'file_path', 'NotebookEdit': 'notebook_path',
-              'write': 'path', 'edit': 'path'}
+FILE_TOOLS = {'Write': 'file_path', 'Edit': 'file_path', 'MultiEdit': 'file_path', 'NotebookEdit': 'notebook_path'}
 SHELL_TOOL = re.compile(r'^(?i:bash|powershell)$|^(?:mcp__.*__)?ctx_(?:execute|execute_file|batch|batch_execute)$')
 DECLARES = re.compile(r'(?<!\w)TRAMPO_USER\s*=')
 DECLARED_FILES = ['trampo/user', 'trampo/areas', 'trampo/bound']
 GIT_CONFIG_FILES = [r'\.git/config', r'\.gitconfig', r'\.config/git/config']
 ASK_FILE = re.compile(r'state/ask/([\w.-]+)')
+HOOK_RECORD = r'state/(?:proof(?![\w-])\S*|p\S*[*?]\S*)'
+REMOVES = re.compile(r'(?<![\w-])(?:rm|unlink|shred|rmdir)\b[^;&|\n]*?(?:' + HOOK_RECORD + r'|\.trampo(?:/state)?/?(?=\s|$))')
+# programs that write, make, move or remove a file: a line naming the proof folder and one of these anywhere is refused
+WRITE_PROGRAMS = ('touch', 'mkdir', 'mv', 'cp', 'ln', 'rm', 'rmdir', 'unlink', 'shred', 'tee', 'install', 'dd', 'truncate', 'unzip', 'rsync')
+FIND_ACTS = ('-delete', '-exec', '-execdir', '-ok', '-okdir')
+# what an interpreter calls to write, move or remove a file, counted only on a line that also starts an interpreter
+WRITE_CALLS = ('remove', 'rmtree', 'removedirs', 'rename', 'replace', 'makedirs', 'write_text', 'write_bytes', 'copy', 'copy2',
+               'copyfile', 'copytree', 'move', 'rmSync', 'rmdirSync', 'unlinkSync', 'mkdirSync', 'renameSync', 'copyFileSync',
+               'writeFileSync', 'appendFileSync', 'writeFile', 'appendFile', 'rm', 'unlink', 'mkdir', 'rename')
 AGENT_STATE = r'(?:state/agent-[\w.-]+|\.trampo/agents/[\w.-]+|sessions/agents/[\w.-]+)'
 LEDGER_FILE = r'''telemetry/events/[^\s;&|<>"']*\.jsonl'''
 PROPOSAL = re.compile(r'proposals/([\w.-]+)\.md')
@@ -54,10 +63,11 @@ UNICODE_SPACES = re.compile('[\u00a0\u2000-\u200a\u202f\u205f\u3000]')
 
 
 def normal_path(raw, cwd):
-    """The absolute path a file tool writes for this argument, or None when the argument names no one file. Pi resolves
-    the argument before it writes: unusual spaces become spaces, a leading @ is dropped, ~ is the home folder, a
-    file:// URL is decoded, and what is left is taken from the folder the tool runs in. Under Claude Code every path is
-    absolute and passes through. Every check reads the path this returns, never the argument as it stands."""
+    """The absolute path a file tool writes for this argument, or None when the argument names no one file. Every path
+    Claude Code hands a file tool is absolute and passes through; an argument that is not is read the widest way a
+    tool might take it (unusual spaces become spaces, a leading @ is dropped, ~ is the home folder, a file:// URL is
+    decoded, the rest is taken from the folder the tool runs in), so a check never reads a narrower path than the
+    write. Every check reads the path this returns, never the argument as it stands."""
     if not isinstance(raw, str):
         return None
     path = UNICODE_SPACES.sub(' ', raw)
@@ -145,13 +155,59 @@ def declared_why(cmd, path):
     return None
 
 
-def records_why(ws, cmd, path):
+POWERSHELL_READS = re.compile(r'^\s*(?:get-content|select-string|type|cat|gc|get-childitem|gci|ls|dir|test-path)\b[^>|;&]*$', re.I)
+PROOF_NAMED = re.compile(r'state[\\/]+(?:proof|p\S*[*?])', re.I)
+
+
+def folds(folder):
+    """Whether the disk ignores letter case under this folder, asked of the nearest folder that exists and has a letter in
+    its name: the same folder answers to its name in the other case."""
+    for up in (Path(folder), *Path(folder).parents):
+        other = up.name.swapcase()
+        if other == up.name or not up.exists():
+            continue
+        try:
+            return os.path.samefile(up, up.parent / other)
+        except OSError:
+            return False
+    return False
+
+
+def writer_named(cmd):
+    """Whether any word of the command, wherever it stands (behind a wrapper, `xargs`, `sudo`, inside `$(...)` or
+    backticks), is a program that writes: one of WRITE_PROGRAMS, `sed -i`, `find` with an action, or `tar` that extracts. A
+    word that is a path names its program by its last part, unless it names the proof folder itself."""
+    # quotes and backslashes join what the shell joins: "t"ouch and t\\ouch both run touch
+    toks = re.findall(r'[^\s;&|()<>`{}$=:.,\[\]]+', re.sub(r'''[\\"']''', '', cmd))
+    calls = shellread.INTERPRETER.search(cmd)
+    for i, tok in enumerate(toks):
+        name = tok if '/' not in tok else ('' if re.search(r'state/p', tok, re.I) else tok.rsplit('/', 1)[1])
+        name = name[1:] if name[:1] == '-' and name[1:] in WRITE_PROGRAMS else name
+        rest = toks[i + 1:]
+        if name in WRITE_PROGRAMS or (calls and name in WRITE_CALLS) or (name == 'find' and any(w in FIND_ACTS for w in rest)) \
+                or (name == 'sed' and any(re.fullmatch(r'-[a-zA-Z]*i\S*|--in-place\S*', w) for w in rest)) \
+                or (name == 'tar' and (any(re.fullmatch(r'-[a-wyzA-Z]*x[a-zA-Z]*|--extract|--get', w) for w in rest)
+                                       or (rest and re.fullmatch(r'[a-wyzA-Z]*x[a-zA-Z]*', rest[0])))):
+            return True
+    return False
+
+
+def records_why(ws, cmd, path, tool=''):
     asks = common.state_dir(ws) / 'ask'
     names = {f.name for f in approval.bridge_files(ws)} | set(ASK_FILE.findall(cmd or ''))
     if (path and inside(path, asks)) or (cmd and names and shellread.shell_write(cmd, sorted(names))):
         return ('the ask-a-person records are written only by the team\'s bridge adapter: an answer a session could write '
                 'would be a yes it gave itself. Read them, never write them')
     state = common.state_dir(ws)
+    case = re.I if folds(state) else 0
+    powershell = tool.lower() == 'powershell' and cmd and PROOF_NAMED.search(cmd) \
+        and not all(POWERSHELL_READS.match(seg) for seg in re.split(r'[;\n]|\|\||&&', cmd) if seg.strip())
+    if (path and inside(path, common.proof_dir(ws))) or powershell \
+            or (cmd and ((re.search(HOOK_RECORD, cmd, case) and writer_named(cmd))
+                         or shellread.shell_write(cmd, [f'(?i:{HOOK_RECORD})' if case else HOOK_RECORD], raw=True)
+                         or re.search(REMOVES.pattern, cmd, case))):
+        return ('the record of who wrote a QA report and the snapshot of the card check are written only by the hooks '
+                'and checks that read them: a record the session could write or remove would prove nothing. Read them, never change them')
     if (path and ((inside(path, state) and Path(path).name.startswith('agent-')) or inside(path, state.parent / 'agents')
                   or inside(path, Path(ws) / 'sessions' / 'agents'))) \
             or (cmd and shellread.shell_write(cmd, [AGENT_STATE], raw=True)):
@@ -160,24 +216,10 @@ def records_why(ws, cmd, path):
     return None
 
 
-def pi_session_dirs(*folders):
-    """The folders Pi is told to keep sessions in: by its environment, by the person's settings and by the settings of the
-    folder it runs in."""
-    agent = approval.pi_agent_dir()
-    sources = [(None, os.environ.get('PI_CODING_AGENT_SESSION_DIR'))]
-    for base, f in [(agent, agent / 'settings.json'), *((Path(d), Path(d) / '.pi' / 'settings.json') for d in folders if d)]:
-        try:
-            sources.append((base, json.loads(f.read_text(encoding='utf-8')).get('sessionDir')))
-        except (OSError, ValueError, AttributeError):
-            continue
-    found = (normal_path(value, str(base or os.getcwd())) for base, value in sources if isinstance(value, str) and value)
-    return [Path(p) for p in dict.fromkeys(found) if p]
-
-
 def given_transcripts(data):
-    """The transcript files the runtime itself named for this call: the one in the hook's payload and the one Pi exports."""
-    given = (data.get('transcript_path'), os.environ.get('PI_SESSION_FILE'))
-    return [os.path.realpath(p) for p in given if isinstance(p, str) and os.path.isabs(p) and p.lower().endswith('.jsonl')]
+    """The transcript file the runtime itself named for this call, in the hook's payload."""
+    p = data.get('transcript_path')
+    return [os.path.realpath(p)] if isinstance(p, str) and os.path.isabs(p) and p.lower().endswith('.jsonl') else []
 
 
 def transcripts_why(cmd, path, cwd, data=None):
@@ -186,7 +228,7 @@ def transcripts_why(cmd, path, cwd, data=None):
     handed, so that file and the files beside it are the runtime's too, wherever the runtime keeps them."""
     said = 'the runtime writes its own transcripts, and a person\'s yes is read from them: a session never writes one'
     given = given_transcripts(data or {})
-    tops = {os.path.realpath(t) for t in [*approval.transcripts_dirs(), *pi_session_dirs(cwd)]}
+    tops = {os.path.realpath(t) for t in approval.transcripts_dirs()}
     beside = {os.path.dirname(g) for g in given}
     # case is ignored throughout: a file system that ignores it opens the same file under another spelling
     under, files, flat = tuple(t.lower() + os.sep for t in tops), {g.lower() for g in given}, {b.lower() for b in beside}
@@ -201,33 +243,11 @@ def transcripts_why(cmd, path, cwd, data=None):
     roots = {s for t in tops for s in (str(t), os.path.realpath(t))}
     names = [re.escape(t) + TRANSCRIPT_FILE for t in roots] + [
         r'\.claude/projects' + TRANSCRIPT_FILE,
-        r'\.pi/agent/sessions' + TRANSCRIPT_FILE,
-        r'\$\{?PI_SESSION_FILE\}?',
     ]
     names += [re.escape(b) + r'''/[^/\s;&|<>"']*\.jsonl''' for b in beside]
     names += [re.escape(g) for g in given]
     names += [re.escape(t) for t in RELATIVE_JSONL.findall(cmd) if guarded(os.path.join(cwd, os.path.expanduser(t)))]
     return said if shellread.shell_write(cmd, [f'(?i:{n})' for n in names], raw=True) else None
-
-
-def runtime_why(cmd, path):
-    """What Pi loads from the person's own folder (extensions, prompts, skills, settings) can send a message as the
-    person or change which transcript is read, so no session writes there."""
-    said = ('Pi loads its extensions, prompts, skills and settings from the person\'s own folder, and any of them can send a '
-            'message as the person or move where the transcripts are kept: a session never writes there. Ask the person to do it')
-    agent = approval.pi_agent_dir()
-    folders = [agent / d for d in (*approval.PI_DIRS, approval.PI_SKILLS)]
-    files = [agent / f for f in approval.PI_FILES]
-    if path and (any(inside(path, f) for f in folders) or any(os.path.realpath(path) == os.path.realpath(f) for f in files)):
-        return said
-    if cmd:
-        homes = '|'.join(dict.fromkeys([re.escape(str(agent)), re.escape(os.path.realpath(agent)), r'\.pi/agent']))
-        kinds = '|'.join(re.escape(n) for n in (*approval.PI_DIRS, approval.PI_SKILLS))
-        names = '|'.join(re.escape(n) for n in approval.PI_FILES)
-        pattern = rf'''(?:{homes})/(?:(?:{kinds})(?:/[^\s;&|<>"']*)?|{names})'''
-        if shellread.shell_write(cmd, [f'(?i:{pattern})'], raw=True):
-            return said
-    return None
 
 
 def stub_why(ws, cmd, path, cwd):
@@ -286,7 +306,7 @@ def control_patterns(ws):
 
 
 # the machine's file system does not tell Skills from skills, so no pattern here does either
-SKILL_PATH = re.compile(r'(?i)(?<![\w.-])\.(?:claude|pi|agents)/skills/[^\s;&|<>"\']*')
+SKILL_PATH = re.compile(r'(?i)(?<![\w.-])\.(?:claude|agents)/skills/[^\s;&|<>"\']*')
 
 
 def written_controls(ws, cmd):
@@ -299,7 +319,9 @@ def written_controls(ws, cmd):
             continue
         if '..' in path.split('/'):
             return labels, f'{shown(path, 80)} reaches a skill through "..": name the skill\'s own path'
-        labels.add(approval.control_label(path))
+        label = approval.control_label(path)
+        if label:
+            labels.add(label)
     if len(labels) > 1:
         return labels, (f'this command changes more than one control file ({", ".join(sorted(labels))}). Each changes on its '
                         'own yes: one command for each')
@@ -671,7 +693,8 @@ def settings_why(value, ws, cwd, cmd=''):
     if folder != 'workers' or item == name or not tree:
         return wrote
     import run
-    if have != run.settings(top, item, tree, bound.get('hosts') or [], bound.get('ports') or [], bound.get('controller')):
+    git = bound.get('git') if isinstance(bound.get('git'), list) else None
+    if have != run.settings(top, item, tree, bound.get('hosts') or [], bound.get('ports') or [], bound.get('controller'), git):
         return f'settings that are the ones dispatch wrote: {value} differs from what dispatch writes for {item}'
     # ponytail: a command-reading check; the file can still change between this read and the runtime's own
     if shellread.shell_write(cmd, [name]) or re.search(rf'(?<![\w-])(?:rm|touch|chmod|unlink)\b[^;&|\n]*{re.escape(name)}', cmd):
@@ -754,11 +777,29 @@ def worker_reach_why(ws, data, path):
     if not bound:
         return (f'no dispatch binding for {item} names this workspace on this machine, so what its sandbox allows cannot '
                 'be worked out and its file tools write nothing: park and say so')
+    git = bound.get('git')
+    if not (isinstance(git, list) and len(git) == 2):
+        return (f'the binding of the worker on {item} was written before dispatch recorded its git folders, so its file tools '
+                'write nothing: park and say so; a person dispatches it again')
     try:
-        box = run.sandbox(ws or Path(str(bound.get('workspace'))), item, bound['worktree'], bound.get('hosts') or [])['filesystem']
+        box = run.sandbox(ws or Path(str(bound.get('workspace'))), item, bound['worktree'], bound.get('hosts') or [], git)['filesystem']
     except run.Refused as e:
         return f'the sandbox of the worker on {item} cannot be worked out ({e}), so its file tools write nothing'
-    if any(inside(path, os.path.expanduser(top)) for top in box['allowWrite']) and \
+    # git writes a git folder through the shell sandbox fixed at start; a file tool has no business in one but its own,
+    # nor in the .git file that tells git which one that is
+    own, shared = git
+
+    # a name that does not exist yet matches no other spelling on disk, yet a case-blind disk creates it as that name
+    def under(top):
+        mine, theirs = ([p.casefold() for p in Path(os.path.realpath(x)).parts] for x in (path, top))
+        return inside(path, top) or mine[:len(theirs)] == theirs
+    if own == shared:
+        in_git = any(under(os.path.join(shared, f)) for f in run.CLONE_GIT_DENIED)
+    else:
+        tree = str(bound['worktree'])
+        in_git = inside(path, shared) and not inside(path, own) and not inside(path, tree) or \
+            any(under(p) for p in (os.path.join(tree, '.git'), *(os.path.join(own, f) for f in ('commondir', 'gitdir', 'config.worktree'))))
+    if not in_git and any(inside(path, os.path.expanduser(top)) for top in box['allowWrite']) and \
             not any(inside(path, os.path.expanduser(top)) for top in box['denyWrite']):
         return None
     return (f'{path} is outside what its sandbox allows the worker on {item} to write: its worktree, sessions/{item}/ and '
@@ -891,10 +932,17 @@ VAR_USE = re.compile(r'\$(\{#?)?(\w+)(:?\+)?')
 NO_OUTPUT = {'cp', 'mv', 'rm', 'ls', 'touch', 'chmod', 'chown', 'stat', 'test', '[', 'ln', 'mkdir', 'source', '.', 'echo', 'printf',
              'wc', 'file', 'claude', 'tee'}
 GIT_QUIET = {'add', 'commit', 'rm', 'mv', 'status', 'restore', 'checkout', 'reset', 'update-index', 'ls-files', 'check-ignore'}
-KEY_PATH = re.compile(r'(?:\.[A-Za-z_]\w*)+')
+KEY_PATH = re.compile(r'(?:\.[A-Za-z_]\w*(?:\[-?\d+\])*)+')
 GREPS = {'grep', 'egrep', 'fgrep', 'rg'}
 GREP_VALUED = set('efmABCdDgtTjM')
 GREP_QUIET = set('cqlL')
+# rg reads -L as follow links, not as grep's files-without-match
+RG_QUIET = set('cql')
+EXPANDS = re.compile(r'[$*?\[{`~\\(]|^=')
+JQ_FLAGS = 'nrjascCMSeRh'
+JQ_FLAGS_LONG = {'--null-input', '--raw-input', '--slurp', '--compact-output', '--tab', '--color-output',
+                 '--monochrome-output', '--ascii-output', '--unbuffered', '--sort-keys', '--raw-output',
+                 '--join-output', '--raw-output0', '--exit-status', '--seq', '--stream', '--stream-errors'}
 GREP_QUIET_LONG = {'--count', '--quiet', '--silent', '--files-with-matches', '--files-without-match'}
 SUBSTITUTION = re.compile(r'\$\(([^()]*)\)|`([^`]*)`|<\(([^()]*)\)')
 SECRET_EXAMPLES = ('.env', '.env.local')
@@ -984,7 +1032,8 @@ def quiet_grep(toks):
     if not toks or toks[0].rsplit('/', 1)[-1] not in GREPS:
         return False
     opts = grep_options(toks)[0]
-    return bool(opts & GREP_QUIET or opts & GREP_QUIET_LONG)
+    quiet = RG_QUIET if toks[0].rsplit('/', 1)[-1] == 'rg' else GREP_QUIET
+    return bool(opts & quiet or opts & GREP_QUIET_LONG)
 
 
 def named_key(toks):
@@ -994,7 +1043,11 @@ def named_key(toks):
         args = [a for a in toks[1:] if not a.startswith('-')]
         if {'-f', '--from-file'} & set(toks) or not args or not KEY_PATH.fullmatch(args[0]):
             return False
-        return not any(k in ('env', 'headers') or secret_word(k) for k in args[0].split('.')[1:])
+        # an option before the filter that takes a value would make that value look like the filter
+        before = toks[1:toks.index(args[0])]
+        if not all(t in JQ_FLAGS_LONG or re.fullmatch(r'-[%s]+' % JQ_FLAGS, t) for t in before):
+            return False
+        return not any(k in ('env', 'headers') or secret_word(k) for k in re.findall(r'\.([A-Za-z_]\w*)', args[0]))
     if prog not in GREPS:
         return False
     opts, args = grep_options(toks)
@@ -1002,6 +1055,51 @@ def named_key(toks):
     if not m or {'e', 'f', '--regexp', '--file'} & opts or not all(secret_path(a) for a in args[1:]) or len(args) < 2:
         return False
     return not secret_word(m.group(1))
+
+
+def recurses_dirs(toks):
+    """Whether a grep call reads folders recursively through -d recurse or --directories=recurse."""
+    for i, t in enumerate(toks[1:], 1):
+        nxt = toks[i + 1] if i + 1 < len(toks) else ''
+        if t == '--directories=recurse' or t == '--directories' and nxt == 'recurse':
+            return True
+        m = re.fullmatch(r'-([A-Za-z]*)', t)
+        if m:
+            cluster = m.group(1)
+            valued = next((n for n, c in enumerate(cluster) if c in GREP_VALUED), None)
+            if valued is not None and cluster[valued] == 'd':
+                if (cluster[valued + 1:] or nxt) == 'recurse':
+                    return True
+    return False
+
+
+def search_reaches_secret(toks, cwd):
+    """Whether a grep or rg call searches a secret file its text does not name: through a link it names, or in a folder
+    a recursive search walks."""
+    prog = toks[0].rsplit('/', 1)[-1] if toks else ''
+    if prog not in GREPS:
+        return False
+    opts, args = grep_options(toks)
+    follows = prog != 'rg' and bool({'R', '--dereference-recursive'} & opts)
+    walks = prog == 'rg' or follows or bool({'r', '--recursive'} & opts) or recurses_dirs(toks)
+    # rg skips hidden files in a walk unless -u is given twice or --hidden
+    unrestricted = sum(t.count('u') for t in toks if re.fullmatch(r'-[A-Za-z.]+', t)) + toks.count('--unrestricted')
+    hidden = prog != 'rg' or bool({'--hidden', '.'} & opts) or unrestricted >= 2
+    paths = args if {'e', 'f', '--regexp', '--file'} & opts else args[1:]
+    for raw in paths or (['.'] if walks else []):
+        path = normal_path(raw, cwd)
+        # a word the shell would still expand is left to the check of the whole text
+        if not path or EXPANDS.search(raw) or not os.path.exists(path):
+            continue
+        real = os.path.realpath(path)
+        if secret_path(real):
+            return True
+        if walks and os.path.isdir(real):
+            # past the limit the shell search cannot tell, so it is let through on what the walk saw
+            found = secrets_under(real, follows, assume_past_limit=False)
+            if any(hidden or not any(part.startswith('.') for part in f.split(os.sep)) for f in found):
+                return True
+    return False
 
 
 def names_secret_file(text, toks, cwd):
@@ -1033,7 +1131,9 @@ def stage_leak(stage, cwd):
     in_place = prog == 'sed' and any(re.fullmatch(r'-[a-zA-Z]*i.*|--in-place(?:=.*)?', w) for w in toks[1:])
     if prog in NO_OUTPUT or in_place or prog == 'git' and GIT_QUIET & set(toks[1:3]) or named_key(toks) or quiet_grep(toks):
         return None
-    return 'a file that holds secrets' if names_secret_file(stage, toks[1:], cwd) else None
+    if names_secret_file(stage, toks[1:], cwd) or search_reaches_secret(toks, cwd):
+        return 'a file that holds secrets'
+    return None
 
 
 def safe_sink(stage, cwd):
@@ -1063,16 +1163,16 @@ def glob_takes(glob, rel):
     return (not keep or any(hit(p) for p in keep)) and not any(hit(p[1:]) for p in pats if p.startswith('!'))
 
 
-def secrets_under(top):
+def secrets_under(top, follow=False, assume_past_limit=True):
     """The secret files a search of top would read, relative to it. ponytail: a bounded walk; a tree past WALK_LIMIT
-    folders is judged by the files seen so far and the representative names."""
+    folders is judged by the files seen so far, and by the representative names when assume_past_limit."""
     found, seen = [], 0
-    for here, dirs, files in os.walk(top):
+    for here, dirs, files in os.walk(top, followlinks=follow):
         dirs[:] = [d for d in dirs if d not in ('.git', 'node_modules')]
         found += [os.path.relpath(os.path.join(here, f), top) for f in files if secret_path(os.path.join(here, f))]
         seen += 1
         if seen > WALK_LIMIT:
-            found += list(SECRET_EXAMPLES)
+            found += list(SECRET_EXAMPLES) if assume_past_limit else []
             break
     return found
 
@@ -1174,23 +1274,67 @@ def gate(data):
 
 def push_check(ws, data, cmd, cwd):
     """Writes a card session's pushes to its log through pushcheck and returns why one is refused, only under `push-proof:
-    block` or `card-check: block`. It never raises."""
+    block` or `card-check: block`. An error while checking a push refuses it under block and is logged under log."""
+    pushing = False
     try:
         here = common.active(ws, data.get('session_id'))
         subject = here and here[1] in (None, 'card') and subject_of(ws, here[0])
         if subject and re.search(r'(?<![\w-])push(?![\w-])', cmd or ''):
+            pushing = True
             mode = common.hook_mode(ws, 'push-proof', 'log')
             refused = pushcheck.run(ws, subject, cmd, cwd, mode=mode)
-            return refused[0] if refused else None
+            return ' '.join(refused) if refused else None
     except Exception as e:
         common.hook_log(ws, {'hook': 'push-check', 'error': type(e).__name__})
+        if pushing and 'block' in (_mode_or_block(ws, 'push-proof'), _mode_or_block(ws, 'card-check')):
+            return f'the push check failed with {type(e).__name__}, so this push is refused until it runs: tell the person'
+    return None
+
+
+def _mode_or_block(ws, name):
+    try:
+        return common.hook_mode(ws, name, 'log')
+    except Exception:
+        return 'block'
+
+
+def guarded(ws, name, check):
+    """One gate check run alone. A check that raises says nothing, so the checks after it still decide; its name and the
+    exception's class are logged, never the call. `ws` may be a callable, looked up only to log: a lookup that raises
+    must not run ahead of a check."""
+    try:
+        return check()
+    except Exception as e:
+        try:
+            ws = ws() if callable(ws) else ws
+        except Exception:
+            ws = None
+        if ws:
+            common.hook_log(ws, {'hook': 'gate', 'skipped': name, 'error': type(e).__name__})
+        return None
+
+
+def first(ws, checks):
+    """The first reason a list of (name, check) gives, each check run only when every one before it gave none."""
+    for name, check in checks:
+        why = guarded(ws, name, check)
+        if why:
+            return why
+    return None
+
+
+PUSH_BYPASS = ('this push skips git\'s own hooks, where the team\'s boundary check runs, or sets a variable that moves the runtime\'s or git\'s own configuration. '
+               'Push plainly; if the check refuses, fix what it names or hand it to an approver')
+PIPED_PUSH = ('this push, or the pre-push check run by hand, is piped into another program, and the shell then reports that program\'s exit status, '
+              'so a refusal does not stop the line. Redirect the output to a file and read it in a second call, or run `set -o pipefail` first')
 
 
 def gate_why(data):
     """Why this tool call must not run yet, or None."""
     tool, given = str(data.get('tool_name') or ''), data.get('tool_input') or {}
     cwd = data.get('cwd') or os.getcwd()
-    why = secret_why(data, cwd)
+    here = lambda: common.find_workspace(cwd)
+    why = guarded(here, 'secret_why', lambda: secret_why(data, cwd))
     if why:
         return why
     cmd, raw = shell_text(tool, given), file_tool_path(tool, given)
@@ -1199,7 +1343,7 @@ def gate_why(data):
     path = normal_path(raw, cwd) if raw else None
     unreadable = ('this file tool names a path that does not read as one file on this machine (another host, an encoded slash, '
                   'a list or a number): write to a path spelled out in full') if raw and not path else None
-    why = read_only_why(cmd, raw, path) or declared_why(cmd, path)
+    why = first(here, [('read_only_why', lambda: read_only_why(cmd, raw, path)), ('declared_why', lambda: declared_why(cmd, path))])
     if why:
         return why
     ws = common.find_workspace(cwd) or (path and common.find_workspace(Path(path).parent)) or common.bound_workspace(cwd)
@@ -1209,12 +1353,18 @@ def gate_why(data):
         ws = common.sitting_workspace(data.get('session_id'), ws) if ws else away
     except OSError:
         pass
-    runtime = lambda: runtime_why(cmd, path) or transcripts_why(cmd, path, cwd, data)
+    runtime = ('transcripts_why', lambda: transcripts_why(cmd, path, cwd, data))
     if not ws:
-        return worker_reach_why(None, data, path) or unreadable or runtime()
-    filed(ws, data.get('session_id'))
-    gated(ws, data.get('session_id'))
-    reach = worker_reach_why(ws, data, path)
+        return first(None, [('worker_reach_why', lambda: worker_reach_why(None, data, path)), ('unreadable', lambda: unreadable), runtime])
+    guarded(ws, 'filed', lambda: filed(ws, data.get('session_id')))
+    guarded(ws, 'gated', lambda: gated(ws, data.get('session_id')))
+    try:
+        card = worker_item(ws, data)
+        if card and data.get('tool_use_id'):
+            event.qa_note(ws, data['tool_use_id'], card)
+    except Exception as e:
+        common.hook_log(ws, {'hook': 'qa-note', 'error': type(e).__name__})
+    reach = guarded(ws, 'worker_reach_why', lambda: worker_reach_why(ws, data, path))
     if reach:
         return reach
     cfg = approval.approved_config(ws)
@@ -1230,7 +1380,7 @@ def gate_why(data):
     if guard == 'log':
         common.hook_log(ws, {'hook': 'worker-guard', 'would_block': True, 'tool': tool, 'session': data.get('session_id'),
                              'why': flagged[:200]})
-    launch = agent_launch_why(ws, data, cmd, path)
+    launch = guarded(ws, 'agent_launch_why', lambda: agent_launch_why(ws, data, cmd, path))
     launch_mode = hook_mode(ws, 'agent-launch', cfg=cfg) if launch else 'off'
     if launch_mode == 'block':
         return launch
@@ -1240,39 +1390,48 @@ def gate_why(data):
     mode = hook_mode(ws, 'gate', cfg=cfg)
     if mode == 'off':
         return None
+    team_copy = ('team_copy_why', lambda: team_copy_why(ws, data, cmd, path, cwd))
+    gated_action = ('gated_why', lambda: cmd and gated_why(ws, cfg, data, cmd))
     if away:
         # in a folder that is not the workspace's, only the team copy and the team's gated actions are its business: the
         # folder's own files, hooks and pushes are not
-        why = unreadable or runtime() or team_copy_why(ws, data, cmd, path, cwd) or (cmd and gated_why(ws, cfg, data, cmd))
+        why = first(ws, [('unreadable', lambda: unreadable), runtime, team_copy, gated_action])
         if why and mode == 'log':
             common.hook_log(ws, {'hook': 'gate', 'would_block': True, 'tool': tool, 'why': why[:200]})
             return None
         return why or None
-    why = unreadable or records_why(ws, cmd, path) or ledger_why(ws, cmd, path) or runtime() or stub_why(ws, cmd, path, cwd) \
-        or (cmd and spawn_why(cmd, ws, cwd))
-    if not why and cmd and shellread.push_bypass(cmd):
-        why = ('this push skips git\'s own hooks, where the team\'s boundary check runs, or sets a variable that moves the runtime\'s or git\'s own configuration. '
-               'Push plainly; if the check refuses, fix what it names or hand it to an approver')
-    if not why and cmd and shellread.piped_push(cmd):
-        why = ('this push, or the pre-push check run by hand, is piped into another program, and the shell then reports that program\'s exit status, '
-               'so a refusal does not stop the line. Redirect the output to a file and read it in a second call, or run `set -o pipefail` first')
-    why = why or control_why(ws, data, cmd, path) or team_copy_why(ws, data, cmd, path, cwd) or (cmd and (journal_why(ws, data, cmd) or adopt_why(ws, data, cmd) or skip_close_why(ws, data, cmd) or review_yes_why(ws, data, cmd) or gated_why(ws, cfg, data, cmd))) \
-        or outside_why(ws, cfg, data, path)
+    why = first(ws, [
+        ('unreadable', lambda: unreadable),
+        ('records_why', lambda: records_why(ws, cmd, path, tool)),
+        ('ledger_why', lambda: ledger_why(ws, cmd, path)),
+        runtime,
+        ('stub_why', lambda: stub_why(ws, cmd, path, cwd)),
+        ('spawn_why', lambda: cmd and spawn_why(cmd, ws, cwd)),
+        ('push_bypass', lambda: cmd and shellread.push_bypass(cmd) and PUSH_BYPASS),
+        ('piped_push', lambda: cmd and shellread.piped_push(cmd) and PIPED_PUSH),
+        ('control_why', lambda: control_why(ws, data, cmd, path)),
+        team_copy,
+        ('journal_why', lambda: cmd and journal_why(ws, data, cmd)),
+        ('adopt_why', lambda: cmd and adopt_why(ws, data, cmd)),
+        ('skip_close_why', lambda: cmd and skip_close_why(ws, data, cmd)),
+        ('review_yes_why', lambda: cmd and review_yes_why(ws, data, cmd)),
+        gated_action,
+        ('outside_why', lambda: outside_why(ws, cfg, data, path)),
+    ])
     if why and mode == 'log':
         common.hook_log(ws, {'hook': 'gate', 'would_block': True, 'tool': tool, 'why': why[:200]})
         return None
     return why or None
 
-
-WRITERS = ('Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'edit', 'write')
+WRITERS = ('Edit', 'Write', 'MultiEdit', 'NotebookEdit')
 # hooks append these between turns, so a session cannot settle them before it stops
 HOOK_APPENDED = re.compile(r'^telemetry/events/[^/]+\.jsonl$')
 SYNC_SCRIPT = Path(__file__).resolve().parent / 'sync.py'
 
 
 def _tool_calls_in_line(line):
-    """Yield (tool_name, args_dict) for both Claude tool_use blocks and Pi v3 toolCall blocks."""
-    if '"tool_use"' not in line and '"toolCall"' not in line:
+    """Yield (tool_name, args_dict) for each tool_use block of a transcript line."""
+    if '"tool_use"' not in line:
         return ()
     try:
         content = (json.loads(line).get('message') or {}).get('content')
@@ -1286,8 +1445,6 @@ def _tool_calls_in_line(line):
             continue
         if b.get('type') == 'tool_use':
             out.append((str(b.get('name') or ''), b.get('input') or {}))
-        elif b.get('type') == 'toolCall':
-            out.append((str(b.get('name') or ''), b.get('arguments') or {}))
     return out
 
 
@@ -1668,9 +1825,9 @@ def last_text(data):
         if not isinstance(e, dict):
             continue
         msg = e.get('message') if isinstance(e.get('message'), dict) else {}
-        is_assistant = e.get('type') == 'assistant' or (e.get('type') == 'message' and msg.get('role') == 'assistant')
+        is_assistant = e.get('type') == 'assistant'
         content = msg.get('content') if is_assistant else None
-        if not isinstance(content, list) or any(isinstance(b, dict) and b.get('type') in ('tool_use', 'toolCall') for b in content):
+        if not isinstance(content, list) or any(isinstance(b, dict) and b.get('type') == 'tool_use' for b in content):
             continue
         text = ''.join(b.get('text', '') for b in content if isinstance(b, dict) and b.get('type') == 'text')
         if text.strip():
@@ -1781,7 +1938,20 @@ def index(data):
     return {'say': '\n'.join(said)}
 
 
-HOOKS = {'gate': lambda data: (lambda why: {'refuse': why} if why else None)(gate(data)), 'start': start, 'sync-gate': sync_gate,
+def post_tool(data):
+    """After a tool call: record a change to the card's QA report that the call made, as the helper's when the call ran inside
+    one. The report's content is what is compared, so how the call spelled its write does not matter."""
+    cwd = data.get('cwd') or os.getcwd()
+    ws = common.find_workspace(cwd) or common.bound_workspace(cwd)
+    if ws and data.get('tool_use_id'):
+        try:
+            event.qa_after(ws, data['tool_use_id'], data.get('agent_id'), data.get('session_id'))
+        except Exception as e:
+            common.hook_log(ws, {'hook': 'qa-after', 'error': type(e).__name__})
+    return None
+
+
+HOOKS = {'post-tool': post_tool, 'gate': lambda data: (lambda why: {'refuse': why} if why else None)(gate(data)), 'start': start, 'sync-gate': sync_gate,
          'touch': touch, 'needs-you': needs_you, 'index': index}
 
 
@@ -1790,8 +1960,7 @@ def pin(data):
     is replaced only by a file in a folder no session writes to."""
     session, path = data.get('session_id'), data.get('transcript_path')
     if isinstance(path, str) and os.path.isabs(path):
-        tops = [*approval.transcripts_dirs(), *pi_session_dirs(data.get('cwd'))]
-        common.pin_transcript(session, path, replace=any(inside(path, t) for t in tops))
+        common.pin_transcript(session, path, replace=any(inside(path, t) for t in approval.transcripts_dirs()))
 
 
 def main(argv=None):

@@ -41,7 +41,9 @@ from pathlib import Path, PurePosixPath
 
 import approval
 import colours
+import comment_flags
 import event
+import learning
 import run
 import review_check
 import severity
@@ -71,7 +73,7 @@ DECIDED = re.compile(r'^\s*(accept|reject|overrule|correct)\w*\s+([\w.-]+)[\s:.,
 SPOT = re.compile(r'\(([^()\s]+):(\d+)\)\s*$')
 # accepting a finding's risk needs a reason: without one the reply decides nothing
 RISK = re.compile(r'^\s*accept[\s-]+risk\s+([\w.-]+)[\s:.,-]*(.*)', re.I | re.S)
-LABELLED = ('fixed', 'accepted', 'accepted-risk', 'rejected', 'ignored')
+LABELLED = event.LABELLED
 CLASS_MIN = 10
 NEVER_SUPPRESSED = 'security'
 CANDIDATE = re.compile(r'^Status: (.*)\nClass: (.*)\nKind: (.*)\nCounts: (.*)\n', re.M)
@@ -86,6 +88,9 @@ EXTRACTS = Path('sessions') / 'agents' / 'extracts'
 QA_PASS_CHARS, CI_CHARS, RUNBOOK_CHARS, RUNBOOKS_MAX = 4000, 1000, 3000, 5
 EVIDENCE = 'review-evidence.md'
 GAP = event.TICK_CATEGORY
+STD01 = 'std-01'
+# the tick runs outside the sandbox and reads for every change in turn, so one change's files cannot hold up the others
+MEASURE_MAX = 8_000_000
 HEAD = re.compile(r'[0-9a-fA-F]{7,64}')
 NO_ITEM = 'No item names this change, so no verification evidence was read.'
 
@@ -184,7 +189,7 @@ def linked_items(ws, ref):
 
     trusted, conflicts, damaged = run.trusted_runs(ws, held, ledger)
     if damaged:
-        problems.append(f"the state of {', '.join(shown(d, 60) for d in damaged)} could not be read, so the folders it holds "
+        problems.append(f"{', '.join(shown(d, 80) for d in damaged)} could not be read, so the folders named there "
                         'are not set aside')
     if conflicts:
         problems.append(f"named as an item and holding a run ledger: {', '.join(shown(c, 60) for c in conflicts)}; a worker may "
@@ -360,8 +365,8 @@ def proof_gap(ws, rec):
 
 
 def log(ws, rec, ev, **fields):
-    if ev == 'finding':
-        event.write_finding(ws, rec['sid'], **fields)
+    if ev in ('finding', 'comments'):
+        (event.write_finding if ev == 'finding' else event.write_comments)(ws, rec['sid'], **fields)
         return Path(ws) / 'telemetry' / 'events' / f"{rec['sid']}.jsonl"
     return ledger(ws, rec['sid'], KIND, ev, **fields)
 
@@ -480,7 +485,7 @@ def promote(ws, name, now):
     import review_judge
     events, out = load_events(ws)[0], review_judge.subjects(ws)
     by = {}
-    for e in events:
+    for e in event.settled(events):
         if e.get('ev') == 'finding' and e.get('verdict') in LABELLED and e.get('category') not in (None, '', GAP) and e.get('subject') not in out:
             by.setdefault(e['category'], Counter())[e['verdict']] += 1
     text = memory_text(ws, LESSONS, SEEDS / LESSONS)
@@ -539,7 +544,11 @@ def outcomes(ws, name, cfg, rec, now):
             spot = SPOT.search(text)
             cats[i] = event.category_of(posted.get(spot[0].strip('() ') if spot else '', {}).get('category')
                                         or (KIND_OF_TEXT.match(text) or [None, None])[1])
-            touched.append(label(i, 'posted', rank=severity.RANKS[rank(mine[i])], review=rec['ref'], head=rec.get('head') or None))
+            where = f'{spot[1]}:{spot[2]} ' if spot else ''
+            title = text.split('\n', 1)[-1].split('. ', 1)[0]
+            touched.append(label(i, 'posted', rank=severity.RANKS[rank(mine[i])], review=rec['ref'], head=rec.get('head') or None,
+                                 note=shown(f'{where}{title}', event.NOTE_CAP),
+                                 gap=None if cats[i] == GAP else learning.card_gap(ws, rec.get('items'))))
             earlier = posted.get(spot[0].strip('() ') if spot else '', {}).get('missed')
             if earlier:
                 touched.append(label(i, 'missed', note=earlier))
@@ -927,8 +936,25 @@ def verified(findings, hosted, sections, marks):
     return keep, out
 
 
+def comment_counts(tree, hosted, kept):
+    """The comment measure of a change, from the code host's diff and the worktree at its head, or None without that diff
+    or past MEASURE_MAX characters of Python files. A flag is confirmed when a posted std-01 finding sits on one of its comment's lines."""
+    if hosted is None:
+        return None
+    try:
+        m = comment_flags.measure(hosted, tree, MEASURE_MAX)
+    except Exception:  # a measure that breaks on someone else's files must not cost the change its review
+        return None
+    if m is None:
+        return None
+    mine = [f for f in kept if str(f.get('category')).strip().lower() == STD01]
+    on = lambda flag: any(f.get('path') == flag.path and f.get('line') in flag.lines for f in mine)
+    return {'added': m.added, 'comments': m.comments, 'flags': len(m.flags), 'confirmed': sum(map(on, m.flags)), 'std01': len(mine)}
+
+
 def checked(ws, rec, findings, diff, labels, now, hold=False):
-    """(summary paragraph, finding paragraphs, what to remember of each posted finding, files written): the evidence rules,
+    """(summary paragraph, finding paragraphs, what to remember of each posted finding, files written, the comment measure
+    or None): the evidence rules,
     the team's suppressions and the security pass applied in code, so a worker cannot post past them. A label that maps to
     no rank goes into labels."""
     if not rec.get('tree'):
@@ -986,7 +1012,7 @@ def checked(ws, rec, findings, diff, labels, now, hold=False):
     remember = {f"{f['path']}:{f['line']}": {'path': f['path'], 'line': f['line'], 'category': f.get('category'),
                                              'quote': f.get('evidence_quote', ''), 'head': rec.get('head'), 'keys': [] if f.get('category') == GAP else cited(rec, f)}
                 for f in kept}
-    return summary, paragraphs, remember, files
+    return summary, paragraphs, remember, files, comment_counts(rec['tree'], hosted, kept)
 
 
 def security(ws, rec, data, diff, unread, kept, secrets, labels, now):
@@ -1078,7 +1104,7 @@ def report(ws, name, ref, said, pool, recs, now):
     if why is None:
         labels = set()
         try:
-            summary, paragraphs, remember, files = checked(ws, rec, said.get('findings'), said.get('diff'), labels, now,
+            summary, paragraphs, remember, files, counts = checked(ws, rec, said.get('findings'), said.get('diff'), labels, now,
                                                        hold=reviews_reported(ws, recs, ref) < HELD_REVIEWS)
         except Unread as e:
             why = str(e)
@@ -1100,6 +1126,9 @@ def report(ws, name, ref, said, pool, recs, now):
                 for old in list(snaps)[:-SNAPS_KEPT]:
                     del snaps[old]
             rec.update(state='reviewed', at=now)
+            if counts:
+                files.append(log(ws, rec, 'comments', subject=rec['subject'], review=rec['ref'], head=rec.get('head') or None,
+                                 counts=counts))
             again = rec.pop('again', 0)
             if again:
                 files.append(log(ws, rec, 'usage', subject=rec['subject'], usage={'measure': 'wrong-place', 'count': again}))

@@ -69,6 +69,7 @@ ROW = re.compile(r'^\| (\d+) \| ')
 MOVE = re.compile(r'^(\S+) (\S+) (.+?) -> (.+?)  (.*)$')
 # What a person, never an agent, moves an item to
 PERSONS = ('Merged', 'Released', 'Done')
+CLOSED = ('Done', 'Abandoned')
 # The tracker state each phase earns, by the first phase of each stretch; a team's own map goes under run: states:
 STATES = {'Intake': 'in progress', 'Review request': 'in review', 'Ready for release': 'ready for release'}
 BRIEF_SECTIONS = ('## Goal', '## Done when', '## Reads', '## Rails', '## Park', '## Report')
@@ -111,26 +112,30 @@ def ledger_of(text):
 
 
 def trusted_runs(ws, hand=None, read=None):
-    """(the runs whose ledgers may be read, the folders in conflict, the agents whose holds could not be read). A worker
-    may write anything in sessions/<item>/, run-ledger.md included, so a ledger decides nothing about any folder but its own
-    rows. Only records no worker can write say that a folder is an item and not a run: the hand-over record `hand`
-    (outward.json) and every agent's holds (agent.holds); a folder they name is never read as a run. A folder that holds a
-    ledger and is named as an item by any ledger or by those records is in conflict: it is told, and a caller that links
-    from ledgers still reads it (so a conflict can only add items), while one that counts moves leaves it out. An agent whose
-    state cannot be read bars nothing and is listed. `read(name)` gives a ledger's text, without following a link."""
+    """(the runs whose ledgers may be read, the folders in conflict, the records that could not be read: the hand-over
+    record or the state of an agent). A worker may write anything in sessions/<item>/, run-ledger.md included, so a
+    ledger decides nothing about any folder but its own rows. Only records no worker can write say that a folder is an
+    item and not a run: the hand-over record `hand` (outward.json) and every agent's holds (agent.holds); a folder they
+    name is never read as a run. A folder that holds a ledger and is named as an item by those records, or by any ledger
+    unless `plan` recorded it as a run, is in conflict: it is told, and a caller that links from ledgers still reads it
+    (so a conflict can only add items), while one that counts moves leaves it out. An agent whose state cannot be read
+    bars nothing and is listed, and so is the hand-over record when it is read here and cannot be. `read(name)` gives a
+    ledger's text, without following a link."""
     import agent
+    damaged = []
     if hand is None:
         import outward
         try:
             hand = outward.progress(ws)[1]
         except outward.Unread:
             hand = {}
-    recorded, damaged = {str(i).casefold() for i in hand}, []
+            damaged.append('the hand-over record')
+    recorded = {str(i).casefold() for i in hand}
     for f in sorted((Path(ws) / 'agents').glob('*.yaml')):
         try:
             recorded |= {str(u).casefold() for u in agent.holds(ws, f.stem)}
         except agent.Damaged:
-            damaged.append(f.stem)
+            damaged.append(f'the state of {f.stem}')
     runs = []
     for f in sorted((Path(ws) / 'sessions').glob('*/run-ledger.md')):
         try:
@@ -139,9 +144,42 @@ def trusted_runs(ws, hand=None, read=None):
             continue
     text = read or (lambda name: held_text(ws, ('sessions', name, 'run-ledger.md'))[0] or '')
     named = {r.name: {i.casefold() for i in ledger_of(text(r.name))} for r in runs}
-    by_ledger = lambda r: any(r.name.casefold() in named[o.name] for o in runs if o is not r)
+    planned = recorded_runs(ws)
+    by_ledger = lambda r: r.name.casefold() not in planned and any(r.name.casefold() in named[o.name] for o in runs if o is not r)
     conflicts = sorted(r.name for r in runs if r.name.casefold() in recorded or by_ledger(r))
     return [r for r in runs if r.name.casefold() not in recorded], conflicts, damaged
+
+
+def runs_record(ws):
+    return common.proof_dir(ws) / 'runs'
+
+
+def record_run(ws, name):
+    """Record that `plan` made this run, where no worker can write: a ledger never takes a recorded run out of a measure."""
+    if not common.write_record(runs_record(ws) / name, ''):
+        raise Refused(f'the record of run {name} could not be written in {runs_record(ws)}: check that folder, then plan again')
+
+
+def recorded_names(ws):
+    """{casefolded name: the record's file name} of every run `plan` recorded. A link or anything but a plain file is no
+    record."""
+    try:
+        names = os.listdir(runs_record(ws))
+    except OSError:
+        return {}
+    out = {}
+    for name in names:
+        try:
+            if stat.S_ISREG(os.lstat(runs_record(ws) / name).st_mode) and not name.startswith('.'):
+                out[name.casefold()] = name
+        except OSError:
+            continue
+    return out
+
+
+def recorded_runs(ws):
+    """{casefolded name} of every run `plan` recorded."""
+    return set(recorded_names(ws))
 
 
 def held_moves(ws, name):
@@ -306,6 +344,8 @@ def apply(run, batch):
             ledger.setdefault(item, dict.fromkeys(LEDGER_CELLS, '')).update({k: cell(v) for k, v in given.items()})
         else:
             raise Refused(f'record {n}: op is one of block, edit, move, item')
+    if any(isinstance(r, dict) and r.get('op') == 'item' for r in batch['records']):
+        record_run(run.ws, run.name)
     return ledger, log, register
 
 
@@ -349,6 +389,11 @@ def collides(ws, item, agent=None, run=None):
         return f'sessions/{item}/ is named after the agent {item}'
     if item != run and (Path(ws) / 'sessions' / item / 'run-ledger.md').is_file():
         return f'sessions/{item}/ holds the records of a run'
+    recorded = recorded_names(ws)
+    if item != run and item.casefold() in recorded:
+        record = Path(os.path.relpath(runs_record(ws) / recorded[item.casefold()], ws)).as_posix()
+        return (f'{item} is the name of a run that plan recorded, so its folder is never read as an item\'s; once that run is '
+                f'over, a person may remove {shown(record, 160)!r} to free the name')
     return held(ws, item, agent, run)
 
 
@@ -360,7 +405,7 @@ def held(ws, item, agent, run):
         if f.stem == agent:
             continue
         try:
-            if item in agents.holds(ws, f.stem):
+            if item.casefold() in {str(u).casefold() for u in agents.holds(ws, f.stem)}:
                 return f'sessions/{item}/ belongs to the agent {f.stem}, whose worker writes it'
         except agents.Damaged:
             return f'sessions/{item}/ may belong to the agent {f.stem}, whose state cannot be read'
@@ -369,7 +414,9 @@ def held(ws, item, agent, run):
             other = Run(ws, f.parent.name)
         except Refused:
             continue
-        if other.name != run and item in other.ledger() and other.phases().get(item, 'Open') not in ('Open', 'Abandoned', *PERSONS):
+        phases = other.phases()
+        same = [i for i in other.ledger() if i.casefold() == item.casefold()]
+        if other.name != run and any(phases.get(i, 'Open') not in ('Open', 'Abandoned', *PERSONS) for i in same):
             return f'sessions/{item}/ belongs to the run {other.name}, whose worker writes it'
     return None
 
@@ -399,6 +446,7 @@ def plan(run, items):
             raise Refused(f'{item} could not be read from the tracker slot: fill the slot, or write its ledger row with an item record')
         ledger.setdefault(item, dict.fromkeys(LEDGER_CELLS, '')).update(
             title=cell(shown(rows[0].get('title'), 80)), needs=' '.join(str(n) for n in rows[0].get('needs') or []))
+    record_run(run.ws, run.name)
     run.save(ledger, [l for l in run.text('phase-log').splitlines() if MOVE.match(l)], run.blockers(), f'run {run.name}: plan')
     return lanes(ledger)
 
@@ -471,8 +519,60 @@ def bind(worktree, ws, run, item, hosts=(), ports=(), controller=None):
     real = Path(worktree).resolve()
     f = common.config_dir() / 'bound' / hashlib.sha256(str(real).encode()).hexdigest()[:24]
     f.parent.mkdir(parents=True, exist_ok=True)
-    f.write_text(json.dumps({'worktree': str(real), 'workspace': str(Path(ws).resolve()), 'run': run, 'item': item,
-                             'hosts': list(hosts), 'ports': list(ports), 'controller': controller}), encoding='utf-8')
+    # the gate reads the first binding naming the item, so an earlier one, elsewhere or from an older version, goes
+    for old in common.binding_files():
+        b = common.read_binding(old)
+        if old != f and b and b.get('item') == item and os.path.realpath(str(b.get('workspace'))) == os.path.realpath(ws):
+            old.unlink(missing_ok=True)
+    # the worktree's .git file is in the worker's own folder, so what git says later is the worker's to steer
+    if not common.write_record(f, json.dumps({'worktree': str(real), 'workspace': str(Path(ws).resolve()), 'run': run,
+                                              'item': item, 'hosts': list(hosts), 'ports': list(ports),
+                                              'controller': controller, 'git': git_folders(real)})):
+        raise Refused(f'the dispatch binding {f} could not be written')
+
+
+def unbind(ws, run_name, item):
+    """Remove the item's dispatch bindings that this run made for this workspace on this machine, and return (those that
+    could not be removed, those that cannot be read). Until its item closes a binding is the record of where its unshared
+    commits are; after that it would only refuse the next item its worktree or repository is given to. Another run may
+    hold the same item, so its bindings stay. One that cannot be read may be this item's, so it stays for a person."""
+    here, left, unread = os.path.realpath(ws), [], []
+    for f in common.binding_files():
+        b = common.read_binding(f)
+        if b is None:
+            unread.append(f)
+        elif b.get('item') == item and b.get('run') == run_name and os.path.realpath(str(b.get('workspace'))) == here:
+            try:
+                f.unlink()
+            except OSError:
+                left.append(f)
+    return left, unread
+
+
+def git_folders(tree):
+    """[the checkout's own git folder, the repository's shared one]: a linked worktree's folder under the shared one's
+    worktrees/, or a lone clone's one folder twice. [] when git cannot name them, the git folder the worktree's .git
+    file names does not point back at it, or other worktrees share the clone's git folder."""
+    ok, gitdir = common.git(tree, 'rev-parse', '--path-format=absolute', '--git-dir')
+    ok2, shared = common.git(tree, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+    if not (ok and ok2 and gitdir and shared):
+        return []
+    gitdir, shared = os.path.realpath(gitdir), os.path.realpath(shared)
+    if gitdir == shared:
+        alone = gitdir == os.path.realpath(Path(tree) / '.git') and not any((Path(shared) / 'worktrees').glob('*'))
+        return [gitdir, shared] if alone else []
+    try:
+        back = (Path(gitdir) / 'gitdir').read_text(encoding='utf-8').strip()
+    except OSError:
+        return []
+    if Path(gitdir).parent != Path(shared) / 'worktrees' or \
+            os.path.realpath(Path(gitdir) / back) != os.path.realpath(Path(tree) / '.git'):
+        return []
+    return [gitdir, shared]
+
+
+# what a person's later git in a clone reads and runs: its config and hooks, its submodules' git folders, and pointers
+CLONE_GIT_DENIED = ('worktrees', 'config', 'hooks', 'info', 'commondir', 'config.worktree', 'modules')
 
 
 def worker_config(ws):
@@ -574,14 +674,21 @@ def item_hosts(run, item):
     return None
 
 
-def sandbox(ws, item, tree, hosts=()):
+def sandbox(ws, item, tree, hosts=(), git=None):
     """The sandbox a worker on this item runs in. The spawn check compares a start's settings with this, so a file
-    edited after dispatch wrote it starts nothing."""
+    edited after dispatch wrote it starts nothing. `git` is the binding's record of git_folders; None asks git."""
     ws, tree = Path(ws).resolve(), Path(tree)
     keys = common.listed(worker_config(ws), 'credential_dirs')
-    ok, gitdir = common.git(tree, 'rev-parse', '--path-format=absolute', '--git-dir')
-    ok2, shared = common.git(tree, 'rev-parse', '--path-format=absolute', '--git-common-dir')
-    git_paths = [gitdir, *(f'{shared}/{d}' for d in ('objects', 'refs', 'logs'))] if ok and ok2 else []
+    git = git_folders(tree) if git is None else git
+    gitdir, shared = git if len(git) == 2 else (None, None)
+    git_paths = [gitdir, *(f'{shared}/{d}' for d in ('objects', 'refs', 'logs'))] if gitdir else []
+    # a lone clone's git folder is the worker's own, but a worktree added to it later is someone else's
+    # what a person's later git in the checkout reads and runs stays theirs: a clone's config, hooks and info and any
+    # worktree added to it later, and a linked worktree's pointers to its git folders
+    if gitdir and gitdir == shared:
+        git_deny = [f'{shared}/{f}' for f in CLONE_GIT_DENIED]
+    else:
+        git_deny = [str(tree / '.git'), *(f'{gitdir}/{f}' for f in ('commondir', 'gitdir', 'config.worktree'))] if gitdir else []
     # A worker opens its own session and files under it: the ledger and the sitting's state, never the records a yes is read
     # from, and never the runbooks every later session reads (its close-out stages facts in its session for promotion)
     state = common.state_dir(ws)
@@ -589,7 +696,8 @@ def sandbox(ws, item, tree, hosts=()):
     box = {'enabled': True, 'autoAllowBashIfSandboxed': True, 'allowUnsandboxedCommands': False,
            'filesystem': {'allowWrite': [str(tree), str(ws / 'sessions' / item), *git_paths, str(ws / 'telemetry' / 'events'), str(state),
                                          *writable_dirs(cfg, keys, ws)],
-                          'denyWrite': ['~/.ssh', str(state / 'ask'), str(state / 'items'), *keys], 'denyRead': keys},
+                          'denyWrite': ['~/.ssh', str(state / 'ask'), str(state / 'items'), str(common.proof_dir(ws)), *git_deny, *keys],
+                          'denyRead': keys},
            'network': {'strictAllowlist': True, 'allowLocalBinding': True, 'allowedDomains': list(hosts)}}
     sockets = [os.path.expanduser(s) for s in common.listed(cfg, 'unix_sockets')]
     if sockets:
@@ -628,21 +736,17 @@ def writable_dirs(cfg, keys, ws):
 WORKER_ENV = 'TRAMPO_WORKER'
 
 
-def worker_cache(tree):
-    """Where a worker's rebuildable tool caches go: a folder in its linked worktree's own git folder, which its sandbox
-    already lets it write, and which goes when the worktree does. None for a main checkout, whose git folder every worker
-    on it shares, or when git cannot name the folder."""
-    ok, gitdir = common.git(tree, 'rev-parse', '--path-format=absolute', '--git-dir')
-    ok2, shared = common.git(tree, 'rev-parse', '--path-format=absolute', '--git-common-dir')
-    if not (ok and ok2 and gitdir) or os.path.realpath(gitdir) == os.path.realpath(shared):
-        return None
-    return str(Path(gitdir) / 'trampo-cache')
+def worker_cache(tree, git=None):
+    """Where a worker's rebuildable tool caches go: a folder in its checkout's own git folder, which its sandbox already
+    lets it write, and which goes when the worktree or clone does. None when git cannot name the folders."""
+    git = git_folders(tree) if git is None else git
+    return str(Path(git[0]) / 'trampo-cache') if len(git) == 2 else None
 
 
-def settings(ws, item, tree, hosts=(), ports=(), controller=None):
+def settings(ws, item, tree, hosts=(), ports=(), controller=None, git=None):
     """The whole settings file of a worker's start. The spawn check compares the file with this, key for key."""
     env = {**credential_env(worker_config(ws))[0], **ported(ports), WORKER_ENV: item}
-    cache = worker_cache(tree)
+    cache = worker_cache(tree, git)
     if cache:
         env['XDG_CACHE_HOME'] = cache
         env['PIP_CACHE_DIR'] = str(Path(cache) / 'pip')
@@ -651,7 +755,7 @@ def settings(ws, item, tree, hosts=(), ports=(), controller=None):
     # messages between sessions of different permission modes, and the controller prompts while the worker does not;
     # it has no setting that accepts one sender only, so a worker with a controller to hear accepts every session's
     # (owner's decision) and its goal names the one it follows
-    out = {'sandbox': sandbox(ws, item, tree, hosts), 'permissions': {'deny': outward.denied(ws)}, 'env': env,
+    out = {'sandbox': sandbox(ws, item, tree, hosts, git), 'permissions': {'deny': outward.denied(ws)}, 'env': env,
            'worktree': {'bgIsolation': 'none'}}
     if controller:
         out['crossSessionInbound'] = 'accept'
@@ -664,9 +768,9 @@ def dispatcher():
     return me if re.fullmatch(r'/[\w./-]+', me) else None
 
 
-def work_area(ws, worktree):
-    """The folder a worker may be bound to: the top of a git worktree of a repository the team declared. A binding makes
-    a folder count as the workspace's for the gate, so a broad folder is never one."""
+def work_area(ws, worktree, item=None):
+    """The folder a worker on the item may be bound to: the top of a git worktree of a repository the team declared. A
+    binding makes a folder count as the workspace's for the gate, so a broad folder is never one."""
     tree, ws, home = Path(os.path.realpath(worktree)), Path(os.path.realpath(ws)), Path(os.path.realpath(Path.home()))
     if tree == Path(tree.anchor):
         raise Refused('the file system root is never a work area')
@@ -679,6 +783,56 @@ def work_area(ws, worktree):
     ok, top = common.git(tree, 'rev-parse', '--path-format=absolute', '--show-toplevel') if tree.is_dir() else (False, '')
     if not ok or Path(os.path.realpath(top)) != tree:
         raise Refused(f'{worktree} is not a git worktree (its top folder): make one first (git worktree add)')
+    git = git_folders(tree)
+    if not git and (tree / '.git').is_file() and common.git(tree, 'rev-parse', '--git-dir')[1] and \
+            os.path.realpath(common.git(tree, 'rev-parse', '--path-format=absolute', '--git-dir')[1]) == \
+            os.path.realpath(common.git(tree, 'rev-parse', '--path-format=absolute', '--git-common-dir')[1]):
+        raise Refused(f'{tree} keeps its git folder elsewhere (a submodule or a --separate-git-dir clone), so which git folder is '
+                      'its own cannot be told: a worker works in a plain clone of its own or a linked worktree (git worktree add)')
+    if not git and (tree / '.git').is_dir():
+        raise Refused(f'{tree} is a repository\'s main checkout that other worktrees share: a worker works in a linked worktree '
+                      'of its own (git worktree add) or a clone of its own, and git worktree prune clears entries of removed ones')
+    if not git:
+        raise Refused(f'the git folder {tree}/.git names does not point back at {tree}: make the worktree again (git worktree add)')
+    unread = common.unread_bindings()
+    if unread:
+        raise Refused('a dispatch binding cannot be read, so whether it is the only record of an item\'s unshared commits '
+                      'cannot be told: a person checks and removes ' + ', '.join(map(str, unread)))
+    for b in common.bindings():
+        other = Path(os.path.realpath(str(b.get('worktree'))))
+        # the item's own earlier binding is the one dispatch replaces, once its checkout is gone: until then it is the
+        # only record of where the item's unshared commits are
+        # A binding from before git folders were recorded may name a checkout dispatch now refuses, so it never holds its
+        # own item back: the upgrade note sends that item to be dispatched again.
+        if item and b.get('item') == item and os.path.realpath(str(b.get('workspace'))) == str(ws):
+            if other != tree and other.is_dir() and isinstance(b.get('git'), list):
+                raise Refused(f'{item} is still bound to {other}, which may hold commits not yet shared: dispatch it there, '
+                              f'or remove that checkout once its work is shared, or its binding from {common.config_dir() / "bound"}')
+            # the worker could have swapped the checkout's .git while it ran, so dispatch again takes only what it recorded
+            if other == tree and isinstance(b.get('git'), list) and b.get('git') != git:
+                raise Refused(f'{tree} no longer uses the git folders recorded when {item} was dispatched there: a person checks '
+                              f'its .git before {item} is dispatched again')
+            continue
+        held = (f'The binding goes when its item moves to Done or Abandoned; a person removes it by hand from '
+                f'{common.config_dir() / "bound"} only for an item no run will close')
+        if other == tree:
+            raise Refused(f'{tree} is already bound to {b.get("item")}: each item has a worktree of its own. {held}')
+        if not other.is_dir():
+            continue
+        ok, top = common.git(other, 'rev-parse', '--path-format=absolute', '--show-toplevel')
+        if not ok or Path(os.path.realpath(top)) != other:
+            continue
+        if other in tree.parents or tree in other.parents:
+            raise Refused(f'{tree} sits inside or holds {other}, another worker\'s worktree: a worktree is a folder of its own. {held}')
+        theirs = b.get('git') if isinstance(b.get('git'), list) and len(b.get('git')) == 2 else None
+        if not theirs:
+            # a binding from before git folders were recorded: its worker's sandbox opened what git names for it now
+            ok1, gd = common.git(other, 'rev-parse', '--path-format=absolute', '--git-dir')
+            ok2, sh = common.git(other, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+            theirs = [os.path.realpath(gd), os.path.realpath(sh)] if ok1 and ok2 else None
+        if theirs and theirs[1] == git[1] and (theirs[0] == theirs[1] or git[0] == git[1]):
+            raise Refused(f'{tree} shares the git folder {git[1]} with {other}, another worker\'s clone or checkout: each worker '
+                          f'has a clone of its own, or a linked worktree of a checkout no worker holds. {held}')
     shared = common.git(tree, 'rev-parse', '--path-format=absolute', '--git-common-dir')[1]
     repo = Path(os.path.realpath(shared))
     folder = repo.parent if repo.name == '.git' else repo
@@ -716,6 +870,7 @@ def dispatch(run, item, brief, worktree):
     why = unready(run, item)
     if why:
         raise Refused(why)
+    card_check.snapshot(run.ws, item)
     if common.hook_mode(run.ws, 'card-check', 'log') == 'block':
         why = card_check.refusal(run.ws, item)
         if why:
@@ -742,7 +897,7 @@ def dispatch(run, item, brief, worktree):
     if loose:
         raise Refused(f'the brief still says "{loose.group(0)}": a worker cannot ask, so every open point is settled in the '
                       'readiness record before it starts')
-    tree = work_area(run.ws, worktree)
+    tree = work_area(run.ws, worktree, item)
     unproven = credentials_unproven(run.ws)
     if unproven:
         raise Refused('; '.join(unproven))
@@ -750,6 +905,8 @@ def dispatch(run, item, brief, worktree):
     if ports is None:
         raise Refused(f'no block of ports under run: ports is free and shared for {item} yet: dispatch it again once one is')
     controller = dispatcher()
+    # worked out before the binding, which replaces the item's running one, so a refusal here leaves that one as it was
+    start = settings(run.ws, item, tree, hosts, ports, controller)
     bind(tree, run.ws, run.name, item, hosts, ports, controller)
     work = run.dir / 'workers'
     work.mkdir(parents=True, exist_ok=True)
@@ -758,7 +915,7 @@ def dispatch(run, item, brief, worktree):
     told, why = keep_item(run.ws, item, item_text(run.ws, item))
     if not told:
         print(f'{item}: the worker gets no copy of its item, because {why}: put what it needs in the brief', file=sys.stderr)
-    (work / f'{item}.settings.json').write_text(json.dumps(settings(run.ws, item, tree, hosts, ports, controller), indent=1), encoding='utf-8')
+    (work / f'{item}.settings.json').write_text(json.dumps(start, indent=1), encoding='utf-8')
     goal = (f'/goal Read {Path(brief).resolve()} as a file and do what it says. Done when the end state under "Done when" in '
             'that file is stated in this conversation with its evidence, or a clean park is stated: what is missing, who owns '
             'it, and the observable condition that resumes it. A refused command is a park: name the exact command, and never reach '
@@ -771,7 +928,7 @@ def dispatch(run, item, brief, worktree):
     (work / f'{item}.goal').write_text(goal + '\n', encoding='utf-8')
     # a start typed inside a session inherits the mark of a child session, and a worker so marked saves no transcript
     return ('env -u CLAUDE_CODE_CHILD_SESSION claude --bg "$(cat ' + str(work / f'{item}.goal') + ')" --permission-mode bypassPermissions --disallowed-tools '
-            f'AskUserQuestion --autocompact 250000 --add-dir {tree} --add-dir {record} --plugin-dir {Path(__file__).resolve().parent.parent} '
+            f'AskUserQuestion --autocompact 250000 --add-dir {tree} --add-dir {record} --plugin-dir {Path(__file__).resolve().parent.parent.parent} '
             f'--settings {work / f"{item}.settings.json"}')
 
 
@@ -903,6 +1060,9 @@ def write_sheet(run, item):
 
 def validate(run, review):
     import event
+    unnamed = common.review_unnamed(approval.approved_config(run.ws), review)
+    if unnamed:
+        raise Refused(f'{review} does not name its repository: {unnamed}')
     item = next((i for i, r in run.ledger().items() if r.get('review') == review), None)
     if not item:
         raise Refused(f'no item of this run has the review request {shown(review, 60)}')
@@ -1147,6 +1307,13 @@ def main(argv=None):
                     write_sheet(run, str(r['item']))
                 if r.get('op') == 'move' and (r['to'] in OFF_LADDER or LADDER.index(r['to']) >= LADDER.index('Ready')):
                     outward.release(run.ws, item=str(r['item']))
+            for item in dict.fromkeys(str(r['item']) for r in batch['records'] if r.get('op') == 'move' and r['to'] in CLOSED):
+                if run.phases().get(item) in CLOSED:
+                    left, unread = unbind(run.ws, run.name, item)
+                    for f in left:
+                        print(f'the dispatch binding of {item} could not be removed: a person removes {f}')
+                    for f in unread:
+                        print(f'a dispatch binding cannot be read, so it was not removed: a person checks and removes {f}')
             print(f"wrote {len(batch['records'])} records to sessions/{run.name}/")
         elif a.cmd == 'validate':
             print(validate(run, a.review))

@@ -313,25 +313,20 @@ def packages_filled(ws):
 
 
 def part_checks(ws):
-    """(fails, warns, names) from each installed part that ships scripts/health.py: under modules/ beside the core in a
-    clone, beside the core's version folder in the plugin cache. Only this product's parts at the core's version load."""
+    """(fails, warns, names) from each installed part that ships scripts/health.py. Only parts under modules/ beside
+    the core at the core's version load."""
     import importlib.util
-    import json
-    core = Path(__file__).resolve().parent.parent
-    found = core.parent.glob('modules/*/scripts/health.py') if (core.parent / 'modules').is_dir() else core.parent.parent.glob('*/*/scripts/health.py')
+    import setup
     fails, warns, names = [], [], []
-    for f in sorted(found):
-        try:
-            meta = json.loads((f.parent.parent / '.claude-plugin' / 'plugin.json').read_text())
-        except (OSError, ValueError):
+    for name, top in sorted(setup.installed_parts().items()):
+        f = top / 'scripts' / 'health.py'
+        if not f.is_file():
             continue
-        if not str(meta.get('name', '')).startswith('trampo-') or meta.get('version') != common.core_version():
-            continue
-        spec = importlib.util.spec_from_file_location('health_' + re.sub(r'\W', '_', meta['name']), f)
+        spec = importlib.util.spec_from_file_location('health_' + re.sub(r'\W', '_', name), f)
         part = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(part)
         f2, w2 = part.check(ws)
-        fails, warns, names = fails + f2, warns + w2, names + [meta['name']]
+        fails, warns, names = fails + f2, warns + w2, names + [name]
     return fails, warns, names
 
 
@@ -411,10 +406,15 @@ def check(ws, rebuild=False):
     if pinned != common.core_version():
         fails.append(f'core version mismatch: workspace pins {pinned!r}, installed {common.core_version()!r}; on storage: files '
                      'memory writes are refused until they match')
+    for name in common.shared_names(cfg):
+        warns.append(f'repositories share the short name {name}: a review id {name}#<number> cannot tell them apart, so it '
+                     'is refused until a person gives one a distinct name')
     if 'timezone' in cfg and not common.known_zone(cfg['timezone']):
         warns.append(f"timezone: {shown(cfg['timezone'], 60)} in workspace.yaml is not an IANA zone, such as Europe/Paris: a "
                      'person sets it, and the times people read are wrong until then')
     fails += [p for p in dict.fromkeys(hours.problem(cfg, k) for k in ('people_hours', 'agent_hours', 'release_days')) if p]
+    import learning
+    fails += [p for p in [learning.problem(cfg)] if p]
     for key in ('gates', 'approvers'):
         if cfg.get(key) is not None and not isinstance(cfg[key], list):
             fails.append(f'{key}: in workspace.yaml must be a list, one "- item" per line; a person fixes it')
@@ -511,9 +511,9 @@ def check(ws, rebuild=False):
     w3 += telemetry.doctor_warnings(ws)
     import agent
     f3 += [f'agent kind {kind}: {why}. No agent of that kind runs until the parts are fixed' for kind, why in agent.declared()[1].items()]
-    if (ws / 'runbooks').is_dir() and 'trampo-runbooks' not in parts:
-        w3.append('runbooks/ exists and the runbooks part is not installed beside this core at its version, so no runbook was '
-                  'checked. Install or update it, or run its own scripts/health.py on this folder')
+    if (ws / 'runbooks').is_dir() and 'runbooks' not in parts:
+        w3.append('runbooks/ exists and the runbooks part is missing from this install or at another version, so no runbook was '
+                  'checked. Reinstall Trampo, or run the part\'s own scripts/health.py on this folder')
     return fails + f2 + f3, warns + w2 + w3
 
 

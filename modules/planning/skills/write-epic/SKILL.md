@@ -1,6 +1,6 @@
 ---
 name: write-epic
-description: Break a project, plan or investigation into an epic and the list of items it bundles. Use whenever someone wants to draft an epic with its items, phrased as "write an epic for this", "break this plan into items", "turn this investigation into an epic", "slice this project" or "what items does this epic need". It writes the epic body (why, goals, done when) and a slice list (one title and a short description per item, with type, points and what each waits on). It writes no acceptance criteria and creates nothing in a tracker. It decides WHICH items exist; write-acceptance-criteria, write-task-description and estimate-story-points then write and size each one.
+description: Break a project, plan or investigation into an epic and its list of items (title, type, points, what each waits on). Use for "write an epic for this", "break this plan into items", "turn this investigation into an epic", "slice this project", "what items does this epic need". Writes no acceptance criteria and creates nothing in a tracker.
 ---
 
 # Write epic
@@ -11,7 +11,7 @@ in the dependencies between items and in a working index in the repository, beca
 that restates it goes stale.
 
 Read the house style first: the file the project's CLAUDE.md or AGENTS.md names, or
-`${CLAUDE_PLUGIN_ROOT}/house-style.md`. It sets the item types, the planning window and the point scale.
+`${CLAUDE_PLUGIN_ROOT}/modules/planning/house-style.md`. It sets the item types, the planning window and the point scale.
 
 > Drafts only. This skill writes files and shows them. A person approves the epic and the slice list before any item
 > body is written, and approves again before anything is created. Creating is not this skill's step: "After approval"

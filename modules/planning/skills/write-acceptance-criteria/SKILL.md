@@ -1,6 +1,6 @@
 ---
 name: write-acceptance-criteria
-description: Write new acceptance criteria for a story or work item, in the team's house format. Use whenever someone wants to draft, write or create acceptance criteria from a story, brief or item, phrased as "draft ACs for this", "write acceptance criteria for", "write the Gherkin for this story", "turn this item into ACs", "give me Given/When/Then for" or "help me spec the criteria on this item". It writes at two depths, a LEAN card by default (also for "high level", "keep it lean", "just the card" or "lean") and a FULL contract for money, decisions about people, regulated output, personal data or cross-system work. It produces the contract; it does not check whether existing code meets criteria someone already has.
+description: Write new acceptance criteria for a story or work item in the house format, LEAN by default ("high level", "keep it lean", "just the card", "lean") or a FULL contract for money, people decisions, regulated output, personal data or cross-system work. Use for "draft ACs for this", "write acceptance criteria for", "write the Gherkin for this story", "turn this item into ACs", "give me Given/When/Then for", "help me spec the criteria on this item". Does not check existing code against criteria.
 ---
 
 # Write acceptance criteria
@@ -10,7 +10,7 @@ Write acceptance criteria (AC) for a story or work item so it has a clear, testa
 without asking a question.
 
 Read the house style first: the file the project's CLAUDE.md or AGENTS.md names, or
-`${CLAUDE_PLUGIN_ROOT}/house-style.md`. It sets the default depth, the story frame, the markup and the rules the team
+`${CLAUDE_PLUGIN_ROOT}/modules/planning/house-style.md`. It sets the default depth, the story frame, the markup and the rules the team
 added from its own items' mistakes, which every draft keeps, LEAN or FULL.
 
 > Writing, not checking. If the person already has criteria and wants to know whether the code satisfies them, this

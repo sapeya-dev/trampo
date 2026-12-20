@@ -1,6 +1,7 @@
 # Taking only some parts
 
-A team installs the core and then any parts it wants. Each part lists what it needs.
+Every part ships in the one `trampo` plugin; a workspace uses the parts its setup chose. Each part lists what it
+needs.
 
 | Part | Needs | Notes |
 | --- | --- | --- |
@@ -16,7 +17,7 @@ A team installs the core and then any parts it wants. Each part lists what it ne
 | practices | nothing | reproduce-first, code-principles, watch-change, grill-me; no slot, no other part |
 
 Each part's `module.md` declares the slot verbs it calls, needed or optional, and a workspace uses only the slots
-the core and its modes' parts declare. A part that needs a slot works against the mock until the team fills the slot. A part never reaches an outside system except through a slot.
+the core and the parts it lists under `parts:` declare. A part that needs a slot works against the mock until the team fills the slot. A part never reaches an outside system except through a slot.
 
 The planning and practices parts need not even the core: install either one alone. They ship only skills a mode calls as a step, so the modes that call them need them.
 
