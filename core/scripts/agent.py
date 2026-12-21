@@ -288,8 +288,14 @@ def share_promoted(ws, name, now, also):
     """`share` plus every runbook a promotion left uncommitted; the notes name each one it could not share."""
     ours, held = event.unshared_promotions(ws)
     said = share(ws, name, now, [*also, *(Path(ws) / rel for rel in ours), *sorted(set().union(*ours.values()))])
+    keys = {rel: f'unshared-runbook:{rel}:{why}:{text}' for rel, (why, text) in held.items()}
+    told = load(ws, name, 'told')
+    current = {k: at for k, at in told.items() if not k.startswith('unshared-runbook:') or k in keys.values()}
+    if current != told:
+        mark(ws, name, 'told', json.dumps(current))
+    held = {rel: why for rel, (why, _) in held.items()}
     for rel, why in held.items():
-        tell(ws, name, [f'unshared-runbook:{rel}:{why}'], f'a promoted runbook ({re.sub(r"[^a-zA-Z0-9_-]", "-", Path(rel).stem)}) was not '
+        tell(ws, name, [keys[rel]], f'a promoted runbook ({re.sub(r"[^a-zA-Z0-9_-]", "-", Path(rel).stem)}) was not '
              f'shared, as {why}. A person checks it and commits it.', now, every=float('inf'), research=rel)
     if ours:
         left = event.unshared_promotions(ws)[0]

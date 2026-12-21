@@ -713,7 +713,7 @@ STAGED_MAX = 64 * 1024
 
 def card_sid(ws, item, events=None):
     events = load_events(ws)[0] if events is None else events
-    return next((e['sid'] for e in reversed(events) if e.get('ev') == 'start' and e.get('subject') == item), f'runbooks-{item}')
+    return next((e['sid'] for e in reversed(events) if e.get('sid') and e.get('ev') == 'start' and e.get('subject') == item), f'runbooks-{item}')
 
 
 def staged_file(dfd, name):
@@ -883,13 +883,14 @@ def newlines(text):
 
 
 def unshared_promotions(ws):
-    """({path: ledger files} for runbooks only promotions changed since HEAD, {path: why} for those not to share)."""
+    """({path: ledger files} for runbooks only promotions changed since HEAD, {path: (why, text id)} for the rest)."""
     ws, writes, ours, held = Path(ws), {}, {}, {}
     if storage_of(ws) != 'git':
         return ours, held
     for e in load_events(ws)[0]:
         if e.get('ev') == 'write' and str(e.get('note')).startswith(PROMOTION) and PROMOTED_FILE.fullmatch(str(e.get('path'))):
-            writes.setdefault(e['path'], []).append(e)
+            made = writes.setdefault(e['path'], [])
+            made += [e] if all(isinstance(e.get(k), str) for k in ('sid', 'ts', 'text', 'prev_sha')) and SID_RE.fullmatch(e['sid']) else []
     tracked, changed = (common.git(ws, *args, '-z', 'HEAD', '--', 'runbooks')
                         for args in (('ls-tree', '-r', '--name-only'), ('diff', '--relative', '--name-only')))
     in_head = set(tracked[1].split('\0'))
@@ -903,7 +904,7 @@ def unshared_promotions(ws):
         if not why and rel not in in_head and common.git(ws, 'check-ignore', '-q', '--', rel)[0]:
             why = 'git ignores it'
         if why:
-            held[rel] = why
+            held[rel] = why, sha(made[-1]['text']) if made else ''
         elif ledgers:
             ours[rel] = ledgers
     return ours, held
@@ -918,18 +919,18 @@ def promoted_whole(ws, rel, made, in_head):
         before = sha(newlines(prepush.at(ws, 'HEAD', f'./{rel}')) if in_head else None)
     except (OSError, UnicodeDecodeError, subprocess.SubprocessError):
         return 'it could not be read', set()
-    steps, ledgers = {sha(newlines(str(e.get('text')))): e for e in made}, set()
+    steps, ledgers = {sha(newlines(e['text'])): e for e in made}, set()
     if now == before:
         return None, ledgers
     while now != before and now in steps:
         step = steps.pop(now)
-        now = step.get('prev_sha')
+        now = step['prev_sha']
         ledgers.add(ws / 'telemetry' / 'events' / f'{step["sid"]}.jsonl')
     if now == before:
         return None, ledgers
     committed = common.git(ws, 'log', '-1', '--format=%ct', '--', rel)[1]
     # a promotion already in git leaves only a person's own edit here
-    if in_head and (sha(newlines(str(made[-1].get('text')))) == before or int(committed or 0) > (epoch(made[-1].get('ts')) or 0)):
+    if in_head and made and (sha(newlines(made[-1]['text'])) == before or int(committed or 0) > (epoch(made[-1]['ts']) or 0)):
         return None, set()
     return 'it holds text no promotion wrote', set()
 
