@@ -24,6 +24,8 @@ from test_secretsandbox import Case  # noqa: E402
 FREE = {
     'chain_mark()': "not one name: set and read inside one run of git's hooks",
     'WATCH_CHANGE_HOME': 'a landed change is watched by the session that landed it, never by a worker',
+    'CDPATH': 'the secret-read check only refuses more when it is set',
+    'GREP_OPTIONS': 'the secret-read check only refuses more when it is set',
     'DENY_TERMS': "a list of a team's private words, read by the product's own scan only",
 }
 # a call handed the whole environment that reads names from it: read_only_git reads only git's own, which it sets itself

@@ -145,15 +145,16 @@ A standing grant is a written entry in `memory/shared/grants.md` that opens a ga
   `--dereference-recursive`, `-d recurse`, `-drecurse` or `--directories=recurse` (and `--directories recurse`), and
   follows links for `-R` and `--dereference-recursive`; rg always walks, and counts a hidden file only with
   `--hidden`, `-.`, or `-u` given twice (`-uu`, `-u -u`, `--unrestricted` twice). rg's `-L` follows links and prints
-  matches, so it is not read as grep's quiet `-L`. A shell read is judged in the folder it runs in, after each `cd`,
-  `pushd` or `popd` in front of it, inside a `( )` or `{ }` group, and in the start folder again after a `( )` closes. The
-  start folder stays judged too when the line has a loop, a condition, a function, a heredoc, a substitution or a background
-  part, or when a program that may change files runs before the `cd`. When the folder cannot be worked out (`cd "$X"`,
-  `cd $(...)`, a first `cd -`), a recursive search is refused as if it could reach a secret file; a file read by name there
-  is judged by its name alone. `--include` patterns limit a recursive grep when each is made of letters, digits, `*` and
-  `{a,b}` and none takes a secret file's name. They are not counted beside `--exclude`, after `--`, or next to a word the
-  shell builds. Output counts as masked when every command that prints it feeds `mask.py`, as a stage or in a group, with
-  more stages after it or none; a command that prints past the pipe (`>&2`, `/dev/stderr`) is refused. A Grep glob is refused when it names a `.env` or settings file
+  matches, so it is not read as grep's quiet `-L`. When a line changes folder (`cd`, `chdir`, `pushd`, `popd`, also in a
+  `( )` or `{ }` group, a loop, a function, `eval`, a substitution or a `bash -c`), each command after the change is judged
+  in the start folder and in every folder the change may lead to, whether or not the shell is still there. A recursive
+  search after a change to a folder the text does not tell (`cd "$X"`, `cd $(...)`, a first `cd -`) is refused, and so is a
+  search on a line with more than 16 folders or 1000 commands to judge. A refusal is lifted for one shape only, matched
+  whole: one `grep`, `egrep` or `fgrep` with literal words, after nothing or after `cd <existing folder> &&`, then nothing
+  or `head`, `tail`, `wc`, `sort` or `uniq`, with no redirect but `2>/dev/null` and `2>&1`. After the `cd`, it runs when no
+  secret file is under what it reads, `node_modules` and `.git` included, whatever the start folder holds. With
+  `--include=<pattern>` it runs beside secret files when no pattern takes the name of one: a pattern is a literal name, or
+  `*` and a literal ending. Only `-r` recurses there, since `-R` and the macOS `-S` follow links. A Grep glob is refused when it names a `.env` or settings file
   (`settings.local.json`, `*.settings.json`), and is otherwise matched against `.env` files only, so a broad glob such
   as `*.json` can reach a settings file; a Read or shell command naming one is still refused. A command substitution
   inside a heredoc body that is data (a quoted delimiter, fed to `cat`, `tee` or a commit message, on a line where
@@ -190,21 +191,24 @@ A standing grant is a written entry in `memory/shared/grants.md` that opens a ga
   - `rg -L` following a link that sits inside a walked folder, which the walk does not follow;
   - a secret file under `node_modules` or `.git`, which the walk skips;
   - a link swapped between the check and the run, as for every file check;
-  - a folder change the line hides: in `eval`, in a `trap`, in a script or a function defined elsewhere;
-  - a folder the line itself replaces before the `cd` (`rm -rf sub; ln -s ../other sub; cd sub && grep -r PORT .`), judged as
-    it stands before the run;
-  - a program other than grep and rg that reads a folder or a link without naming the file: `tar cf - .`,
-    `find . -exec cat {} +`, `cat notes` where `notes` links to a secret file;
-  - in a folder that cannot be worked out, `cat settings.json` when that folder is `.claude`, `rg` without `--hidden` over a
-    worker's settings file, and an `--include` that takes an unusual name, such as `*.ts` and `.env.ts`;
   - a shell search over more than 5000 folders, judged by what the walk saw (the Grep tool still refuses past the
-    limit).
+    limit). With `--include`, a secret file past the limit with an unusual name (`.env.ts` for `*.ts`) is not seen;
+  - a folder an option names: `env -C ../c grep -rn x .`, `git -C .. grep --no-index x`, `make -C ../c`;
+  - a `cd` between escaped quotes inside a quoted program: `bash -c "cd \"../c\" && grep -rn x ."`;
+  - a `cd` in a script, a sourced file, or a function or alias defined elsewhere;
+  - a folder the line itself makes, replaces or fills before the `cd` (`rm -rf b; ln -s ../c b; cd b && grep -rn x .`),
+    judged as it stands before the run;
+  - `--include` and its pattern as two words with no folder named: `grep -rn --include '*' x`;
+  - `rg` without `--hidden` over a worker's settings file, and `cat settings.json`, in a folder the text does not tell.
 - A false refusal the check keeps: text that only names a secret file, such as a grep pattern for the runtime's
   settings file or a script that mentions it, is refused as a read, since the check cannot tell that text from a real
   read. The way around: search with the Grep tool, give the pattern after `-e` in quotes or in a pattern file, and
   write a script that names the file with the file tool.
-- Another false refusal it keeps: a recursive search after a `cd` to a folder that cannot be worked out, where that folder
-  holds no secret file. The way around: name the folder, or add `--include`.
+- False refusals the check keeps around folders: a search in a clean folder after `cd <folder>;`, two `cd`s or a group,
+  when the start folder holds a secret file; a search after a subshell that visited one; and a search in a folder the text
+  does not tell. The way around: `cd <folder> && grep -rn x .` alone on the line, or the folder as grep's argument.
+- `mask.py` counts only as the last stage of the pipe that prints: a `{ }` group in front of it, or a stage after it, is
+  judged as if it were not there.
 - Another runtime that only reads `AGENTS.md` gets the rules as text and none of the hooks.
 
 ## The backstop each gated action must name
