@@ -8,7 +8,7 @@
   sync.py <workspace> --strand    as the default, but a commit that conflicts is skipped and kept on
                                   refs/sync/stranded/<time>; the branch still moves
 
-Exit: 0 level with origin, 1 refused (nothing changed), 2 a conflict is waiting, 3 another sync is running.
+Exit: 0 level or a dispatched worker, 1 refused (nothing changed), 2 a conflict is waiting, 3 another sync is running.
 
 Local commits are replayed onto origin's branch in a throwaway worktree and pushed from there, so the checkout
 itself is never pulled, stashed or rebased: several sessions share it, and each of those would move or hide another
@@ -42,10 +42,15 @@ def say(text):
     print(f'sync: {text}', flush=True)
 
 
+def git(cwd, *args):
+    """One git call, finished. Large files are never fetched on the way: this only moves text."""
+    return subprocess.run([*common.GIT, '-C', str(cwd), *args], capture_output=True,
+                          env={**os.environ, 'GIT_LFS_SKIP_SMUDGE': '1', 'GIT_EDITOR': 'true', 'LC_ALL': 'C'})
+
+
 def run(cwd, *args, binary=False):
-    """(exit status, stdout) of one git call. Large files are never fetched on the way: this only moves text."""
-    r = subprocess.run([*common.GIT, '-C', str(cwd), *args], capture_output=True,
-                       env={**os.environ, 'GIT_LFS_SKIP_SMUDGE': '1', 'GIT_EDITOR': 'true', 'LC_ALL': 'C'})
+    """(exit status, stdout) of one git call."""
+    r = git(cwd, *args)
     return r.returncode, r.stdout if binary else r.stdout.decode('utf-8', 'replace')
 
 
@@ -63,6 +68,20 @@ def ok(cwd, *args):
 def blob(cwd, name):
     code, data = run(cwd, 'cat-file', 'blob', name, binary=True)
     return data if code == 0 else None
+
+
+def workers_item(folder):
+    """The dispatched worker's item, or None: the variable or the binding alone may be a person's session."""
+    import run as runs
+    item = os.environ.get(runs.WORKER_ENV)
+    if not item:
+        return None
+    here = Path(os.path.realpath(folder))
+    for b in common.bindings():
+        tree = Path(os.path.realpath(str(b.get('worktree'))))
+        if b.get('item') == item and (here in (tree, Path(os.path.realpath(str(b['workspace'])))) or tree in here.parents):
+            return item
+    return None
 
 
 # the sync runs git in the C locale, so the lock git sets while it adds a sync's worktree always reads this
@@ -452,19 +471,23 @@ class Sync:
 
     def set_up_worktree(self):
         add = ('worktree', 'add', '-q', '--no-checkout', '--detach', '--force', '--lock')
-        code, _ = run(self.ws, *add, '--reason', SETTING_UP, str(self.w), self.origin)
+        made = git(self.ws, *add, '--reason', SETTING_UP, str(self.w), self.origin)
         # git before 2.33 refuses --reason on add as a usage error, and its plain --lock writes "added with --lock", which
         # reads as a person's lock
-        if code == 129:
-            out(self.ws, *add, str(self.w), self.origin)
+        older = made.returncode == 129
+        if older:
+            made = git(self.ws, *add, str(self.w), self.origin)
+        if made.returncode:
+            import mask
+            said = '\n'.join(mask.mask(made.stderr.decode('utf-8', 'replace'), self.ws).strip().splitlines()[-5:])
+            raise Stop(1, 'git worktree add -q failed' + (f': {said[-1500:]}' if said else ''))
+        if older:
             entry = self.entry_of(self.w)
             if entry is None:
                 raise Stop(1, f'git made no worktree entry for {self.w}')
             fd = os.open(entry / 'locked', os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW)
             with os.fdopen(fd, 'w', encoding='utf-8') as f:
                 f.write(SETTING_UP + '\n')
-        elif code:
-            raise Stop(1, 'git worktree add -q failed')
         # a full checkout per sync fills the disk on a large workspace: only the paths the local commits touch are needed
         paths = sorted({'/' + p for c in self.local if ok(self.ws, 'rev-parse', '-q', '--verify', f'{c}~1')
                         for p in out(self.ws, 'diff', '--name-only', '--no-renames', f'{c}~1', c).splitlines()})
@@ -567,6 +590,10 @@ def main(argv=None):
     if not argv or argv[0].startswith('-') or mode not in ('', '--continue', '--abort', '--strand'):
         print(__doc__)
         return 1
+    item = workers_item(argv[0])
+    if item:
+        say(f'you are the dispatched worker on {item}: your commits are kept in your worktree and the controller shares them')
+        return 0
     if not (Path(argv[0]) / 'workspace.yaml').is_file():
         print(f'sync: {argv[0]} is not a workspace (no workspace.yaml there): give the workspace folder')
         return 1

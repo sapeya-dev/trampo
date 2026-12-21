@@ -3,8 +3,10 @@
 losing anyone's uncommitted work, and a conflict stops, waits or is stranded. Slow: every case builds two clones."""
 import contextlib
 import io
+import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -15,6 +17,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import testenv  # noqa: E402
+import common  # noqa: E402
 import sync  # noqa: E402
 
 
@@ -111,6 +114,70 @@ class Usage(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertIn('is not a workspace', self.said(tmp))
             self.assertNotIn('not on storage', self.said(tmp))
+
+
+class Worker(Case):
+    """A dispatched worker is known by its variable and its binding together: either alone is a person's session."""
+
+    def setUp(self):
+        super().setUp()
+        self.tree = Path(self.tmp.name) / 'tree'
+        self.tree.mkdir()
+        self.commit(self.ws, 'mine', **{'mine.md': 'mine\n'})
+        self.bind()
+
+    def tearDown(self):
+        self.binding.unlink(missing_ok=True)
+        super().tearDown()
+
+    def bind(self, item='W-1', workspace=None):
+        self.binding = common.config_dir() / 'bound' / ('a' * 24)
+        self.binding.parent.mkdir(parents=True, exist_ok=True)
+        self.binding.write_text(json.dumps({'worktree': str(self.tree), 'workspace': str(workspace or self.ws), 'run': 'export', 'item': item}))
+
+    def held(self):
+        return {str(p): p.read_bytes() for p in Path(self.tmp.name).rglob('*') if p.is_file()}
+
+    def as_worker(self, folder, *mode, item='W-1'):
+        text = io.StringIO()
+        with unittest.mock.patch.dict('os.environ', {'TRAMPO_WORKER': item}), contextlib.redirect_stdout(text), \
+                contextlib.redirect_stderr(text):
+            code = sync.main([str(folder), *mode])
+        return code, text.getvalue()
+
+    def test_a_worker_is_told_who_shares_its_commits_before_any_git_call_or_record(self):
+        before, made = self.held(), unittest.mock.Mock(side_effect=AssertionError('a process was started'))
+        (self.tree / 'src').mkdir()
+        with unittest.mock.patch.object(subprocess, 'run', made), unittest.mock.patch.object(subprocess, 'Popen', made):
+            for folder in (self.ws, self.tree, self.tree / 'src'):
+                for mode in ((), ('--strand',), ('--continue',), ('--abort',)):
+                    code, text = self.as_worker(folder, *mode)
+                    self.assertEqual((code, text.count('\n')), (0, 1), text)
+                    self.assertIn('your commits are kept', text)
+                    self.assertIn('the controller shares them', text)
+        self.assertEqual(self.held(), before)
+
+    def test_the_variable_or_the_binding_alone_is_a_persons_session_and_syncs(self):
+        with contextlib.chdir(self.tree):
+            self.assertIn('sync: main = ', self.sync()[1])
+        for binding, item in (({'item': 'W-2'}, 'W-1'), ({'workspace': self.other}, 'W-1'), ({}, ''), (None, 'W-1')):
+            with self.subTest(binding=binding, item=item):
+                self.commit(self.ws, 'more', **{'mine.md': f'{binding} {item}\n'})
+                self.bind(**binding) if binding is not None else self.binding.unlink()
+                code, text = self.as_worker(self.ws, item=item)
+                self.assertEqual(code, 0, text)
+                self.assertTrue(self.level())
+
+    def test_the_usage_is_still_the_usage_for_a_worker(self):
+        code, text = self.as_worker(self.ws, '--nonsense')
+        self.assertEqual(code, 1)
+        self.assertIn('sync.py <workspace>', text)
+
+    def test_the_instructions_a_worker_reads_say_who_shares_its_commits(self):
+        root = HERE.parent.parent
+        for rel in ('core/seeds/AGENTS.md', 'modules/mode-run/templates/brief.md', 'core/protocols/write.md'):
+            text = ' '.join((root / rel).read_text().split())
+            self.assertRegex(text, r'controller shares (?:a worker\'s|your) commits', rel)
 
 
 class Conflict(Case):
@@ -215,23 +282,15 @@ class RefusedWorktree(Case):
     """A sandbox can allow the temporary folder and the state write but refuse `git worktree add`."""
 
     def refuse_worktree(self, step=('worktree', 'add'), error=None):
-        real_out, real_run = sync.out, sync.run
+        real = sync.git
 
-        def out(cwd, *args):
-            if args[:len(step)] == step:
-                raise error or sync.Stop(1, f'git {step[0]} failed')
-            return real_out(cwd, *args)
-
-        def run(cwd, *args, binary=False):
+        def git(cwd, *args):
             if args[:len(step)] == step:
                 if error:
                     raise error
-                return 128, ''
-            return real_run(cwd, *args, binary=binary)
-        stack = contextlib.ExitStack()
-        stack.enter_context(unittest.mock.patch.object(sync, 'out', out))
-        stack.enter_context(unittest.mock.patch.object(sync, 'run', run))
-        return stack
+                return subprocess.CompletedProcess(args, 128, b'', b'')
+            return real(cwd, *args)
+        return unittest.mock.patch.object(sync, 'git', git)
 
     def test_a_refused_worktree_leaves_no_waiting_replay(self):
         self.commit(self.ws, 'mine', **{'notes.md': 'one\ntwo\n'})
@@ -249,6 +308,35 @@ class RefusedWorktree(Case):
         self.assertEqual(code, 0, text)
         self.assertNotIn('already waiting', text)
         self.assertTrue(self.level())
+
+    def test_a_refused_worktree_says_gits_own_reason_masked(self):
+        self.commit(self.ws, 'mine', **{'notes.md': 'one\ntwo\n'})
+        (self.common() / 'worktrees').write_text('a file where git needs a folder\n')
+        code, text = self.sync()
+        self.assertEqual(code, 1)
+        self.assertRegex(text, r'sync: git worktree add -q failed: fatal: could not create .*Not a directory')
+        self.assertNotIn(str(self.ws), text)
+        self.assertFalse((self.common() / sync.NAME).exists())
+
+    def test_the_reason_is_masked_cut_to_its_last_lines_and_given_by_an_older_git_too(self):
+        self.commit(self.ws, 'mine', **{'notes.md': 'one\ntwo\n'})
+        said = ''.join(f'hint {n}\n' for n in range(40)) + 'fatal: token=abc123 in /srv/odd/place refused\n'
+        for usage_error_first in (False, True):
+            real = sync.git
+
+            def git(cwd, *args):
+                if args[:2] != ('worktree', 'add'):
+                    return real(cwd, *args)
+                if usage_error_first and '--reason' in args:
+                    return subprocess.CompletedProcess(args, 129, b'', b'usage: git worktree add')
+                return subprocess.CompletedProcess(args, 128, b'', said.encode())
+            with self.subTest(usage_error_first=usage_error_first), unittest.mock.patch.object(sync, 'git', git):
+                code, text = self.sync()
+                self.assertEqual(code, 1)
+                self.assertIn('worktree add -q failed: hint 36\n', text)
+                self.assertIn('fatal: <secret>', text)
+                for gone in ('hint 35', 'abc123', '/srv/odd', 'usage'):
+                    self.assertNotIn(gone, text)
 
     def test_a_recorded_replay_in_an_empty_folder_is_cleared(self):
         self.commit(self.ws, 'mine', **{'notes.md': 'one\ntwo\n'})
@@ -373,23 +461,17 @@ class RefusedWorktree(Case):
 
     def test_on_a_git_without_a_reason_for_add_the_setup_lock_still_reads_as_the_syncs_own(self):
         self.commit(self.ws, 'mine', **{'notes.md': 'one\ntwo\n'})
-        seen, refused, real_out, real_run = [], [], sync.out, sync.run
+        seen, refused, real = [], [], sync.git
 
-        def run(cwd, *args, binary=False):
+        def git(cwd, *args):
             # git before 2.33 takes --reason only on `worktree lock`, and refuses it on `worktree add` as a usage error
             if args[:2] == ('worktree', 'add') and '--reason' in args:
                 refused.append(args)
-                return 129, ''
-            return real_run(cwd, *args, binary=binary)
-
-        def out(cwd, *args):
+                return subprocess.CompletedProcess(args, 129, b'', b'usage')
             if args[:2] == ('checkout', '-q'):
                 seen.append(sync.lock_reason(next((self.common() / 'worktrees').glob('*'))))
-            code, text = run(cwd, *args)
-            if code:
-                raise sync.Stop(1, f'git {" ".join(args[:3])} failed')
-            return text.strip()
-        with unittest.mock.patch.object(sync, 'run', run), unittest.mock.patch.object(sync, 'out', out):
+            return real(cwd, *args)
+        with unittest.mock.patch.object(sync, 'git', git):
             code, text = self.sync()
         self.assertEqual((code, seen, len(refused)), (0, [sync.SETTING_UP], 1), text)
         self.assertTrue(self.level())
