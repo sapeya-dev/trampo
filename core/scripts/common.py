@@ -261,13 +261,26 @@ def listed(cfg, key):
 
 # named one by one because the sandbox takes no pattern; the key agent's socket is here since it lends the person's keys
 DENIED_ENV = ('GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITLAB_TOKEN', 'SSH_AUTH_SOCK',
-              'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_MESSAGING_TOKEN',
+              'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_CUSTOM_HEADERS', 'ANTHROPIC_AWS_API_KEY',
+              'ANTHROPIC_FOUNDRY_API_KEY', 'ANTHROPIC_FOUNDRY_AUTH_TOKEN', 'AWS_BEARER_TOKEN_BEDROCK', 'CLAUDE_API_KEY',
+              'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_OAUTH_REFRESH_TOKEN', 'CLAUDE_CODE_CLIENT_KEY_PASSPHRASE', 'MCP_CLIENT_SECRET',
               'OPENAI_API_KEY', 'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN', 'NPM_TOKEN',
               'NODE_AUTH_TOKEN', 'TWINE_PASSWORD', 'PGPASSWORD', 'MYSQL_PWD', 'DATABASE_URL')
 
 
 def env_denials(names):
     return {'envVars': [{'name': n, 'mode': 'deny'} for n in names]}
+
+
+CREDENTIAL_WORDS = {'TOKEN', 'TOKENS', 'SECRET', 'SECRETS', 'PASS', 'PASSWORD', 'PASSWD', 'PASSPHRASE', 'KEY', 'KEYS', 'APIKEY',
+                    'SESSION', 'CREDENTIAL', 'CREDENTIALS', 'AUTH', 'PAT'}
+# credential-like in name only: git's settings, a terminal's or a desktop's session, the runtime's limits and switches
+NOT_CREDENTIALS = re.compile(r'GIT_CONFIG_\w+|(?:TERM|ITERM|DESKTOP|DBUS)_SESSION\w*|DESKTOP_SESSION|(?:\w+_)?MAX_(?:\w+_)?TOKENS|'
+                             r'CLAUDE_CODE_(?:(?:MAX|SKIP|DISABLE|EMIT|FORCE)_\w+|(?:\w+_)?SESSION_ID)')
+
+
+def credential_like(name):
+    return bool(CREDENTIAL_WORDS & set(name.upper().split('_'))) and not NOT_CREDENTIALS.fullmatch(name)
 
 
 # the files hooks.secret_path calls secret, as sandbox globs; test_secretsandbox keeps the two in step

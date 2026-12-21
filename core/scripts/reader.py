@@ -66,6 +66,10 @@ def denied(ws):
     return list(dict.fromkeys(outward.denied(ws) + rails))
 
 
+def set_env(own):
+    return common.read_only_git({ENV: str(own)})
+
+
 def settings(ws, own):
     """The settings a read worker starts under: a sandbox that writes `own` alone, reaches no host and stops the start
     where it cannot run, the tools it may use and the deny list, ENV, which the gate reads, and no auto-memory, the person's own. The folders under run: credential_dirs are neither
@@ -80,7 +84,7 @@ def settings(ws, own):
                                        'allowRead': common.example_globs(Path(ws).resolve())},
                         'network': {'strictAllowlist': True, 'allowLocalBinding': False, 'allowedDomains': []},
                         'credentials': common.env_denials(run.denied_env(cfg)[0])},
-            'permissions': {'allow': list(READ_TOOLS), 'deny': [*denied(ws), *common.secret_reads(Path(ws).resolve())]}, 'env': common.read_only_git({ENV: str(own)}), 'autoMemoryEnabled': False}
+            'permissions': {'allow': list(READ_TOOLS), 'deny': [*denied(ws), *common.secret_reads(Path(ws).resolve())]}, 'env': set_env(own), 'autoMemoryEnabled': False}
 
 
 def start(ws, unit, brief, into):

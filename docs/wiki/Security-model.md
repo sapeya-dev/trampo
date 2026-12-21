@@ -230,10 +230,13 @@ These are stated in `core/protocols/gates.md` as known ways past the hooks.
   service gives it its own, which may hold a person's credentials. A worker's and a read worker's sandbox takes a
   fixed list of credential variables from every shell command, by name (`DENIED_ENV` in `core/scripts/common.py`: code
   host, package registry, cloud, database and model logins, and `SSH_AUTH_SOCK`, which lends the person's keys), and
-  the names under `run: denied_env` (checked in a background session on macOS, not on Linux). Dispatch warns of
-  credential-like names on neither list, but sees only its own shell. Every other variable the service holds still reaches the worker's commands, and
-  hooks and local tool servers run outside the sandbox and get all of them. The runtime's own scrub of credential-like
-  names (`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`) is not turned on. In a hook it also took `XDG_CACHE_HOME`,
+  the names under `run: denied_env`. A worker keeps a listed name the team sets under `run: credential_env`, with the
+  team's value. The sandbox rule was checked with five names, in one worker's background session on macOS, and not on
+  Linux or in a read worker. Dispatch warns of credential-like names that neither list nor `credential_env` covers, but
+  sees only its own shell, and leaves out the ones the runtime sets for its own tools, such as
+  `CLAUDE_CODE_MESSAGING_TOKEN`, which a worker keeps. Every other variable the service holds still reaches the
+  worker's commands, and hooks and local tool servers run outside the sandbox and get all of them. The runtime's
+  own scrub of credential-like names (`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`) is not turned on. In a hook it also took `XDG_CACHE_HOME`,
   `XDG_DATA_HOME` and `XDG_STATE_HOME`, and declared `run: credential_env` values whose names look like credentials. A
   worker's caches are set by the first, and its hooks find the binding that holds it by `XDG_CONFIG_HOME`, of the same
   family, when a person moved that folder.

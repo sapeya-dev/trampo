@@ -56,6 +56,7 @@ import claims
 import common
 import mask
 import outward
+import reader
 from untrusted import held_text, shown, walked
 
 LADDER = ('Intake', 'Coding', 'Local checks', 'Review request', 'Waiting build', 'Reading build', 'Waiting review',
@@ -612,51 +613,62 @@ def ported(ports):
     return {'TRAMPO_PORTS': f'{ports[0]}-{ports[1]}'} if ports else {}
 
 
+def before_value(line):
+    """What a refusal may show of a line that can hold a credential: the text before its value."""
+    return shown(re.split(r'[=:\s]', line.strip(' {\'"'), maxsplit=1)[0].strip('\'"'), 60)
+
+
 def credential_env(cfg):
     """(the variables every worker starts with, the lines under run: credential_env that are not NAME=value)."""
     env, bad = {}, []
-    for line in common.listed(cfg, 'credential_env'):
+    for n, line in enumerate(common.listed(cfg, 'credential_env'), 1):
         m = CREDENTIAL_VAR.fullmatch(line.strip())
         if m:
             env[m.group(1)] = m.group(2)
         else:
-            bad.append(f'run: credential_env holds "{shown(line, 60)}", which is not NAME=value: no worker starts until a person '
-                       'fixes it')
+            named = f' ("{before_value(line)}")' if re.search(r'[=:\s]', line.strip()) else ''
+            bad.append(f'run: credential_env, entry {n}{named}, is not NAME=value: no worker starts until a person fixes it')
     return env, bad
 
 
 ENV_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
-# what a worker's shell, its caches and the Trampo scripts it runs read: without them it has no binding, record or cache
-WORKER_NEEDS = re.compile(r'PATH|HOME|USER|LOGNAME|SHELL|TMPDIR|LANG|LC_\w+|TERM|TZ|PIP_CACHE_DIR|DO_NOT_TRACK|(?:XDG|TRAMPO|CLAUDE)_?\w*')
+# what a worker's shell and the Trampo scripts it runs read, and what the runtime sets in each session for its own tools
+WORKER_NEEDS = {'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TERM', 'TZ', 'DO_NOT_TRACK',
+                'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'TRAMPO_AGENT', 'TRAMPO_CONTROLLER', 'TRAMPO_SESSION_ID',
+                'TRAMPO_SID', 'TRAMPO_TELEMETRY', 'TRAMPO_USER', 'CLAUDECODE', 'CLAUDE_CONFIG_DIR', 'CLAUDE_PLUGIN_ROOT',
+                'CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN'}
+
+
+def set_env(item, ports, cache):
+    """What a worker's settings set beside the team's own credential_env."""
+    return {**ported(ports), WORKER_ENV: item, **({'XDG_CACHE_HOME': cache, 'PIP_CACHE_DIR': str(Path(cache) / 'pip')} if cache else {})}
+
+
+def needed():
+    return {*WORKER_NEEDS, *set_env('', (0, 0), '/'), *reader.set_env('')}
 
 
 def denied_env(cfg):
     """(the variables no worker's command starts with, why a name under run: denied_env starts no worker)."""
     names, bad, given = list(common.DENIED_ENV), [], credential_env(cfg)[0]
     if cfg.get('denied_env') is not None and not isinstance(cfg['denied_env'], list):
-        bad.append(f'run: denied_env is "{shown(cfg["denied_env"], 60)}", which is not a list: no worker starts until a person fixes it')
+        bad.append('run: denied_env is not a list of names: no worker starts until a person fixes it')
+    needs = needed()
     for name in common.listed(cfg, 'denied_env'):
-        why = ('is not a variable name' if not ENV_NAME.fullmatch(name)
+        why = ('is not a variable name (the list takes names only)' if not ENV_NAME.fullmatch(name)
                else 'is also under run: credential_env, which gives it to every worker' if name in given
-               else 'a worker needs' if WORKER_NEEDS.fullmatch(name) and name not in common.DENIED_ENV else None)
+               else 'a worker needs' if name in needs else None)
         if why:
-            bad.append(f'run: denied_env lists "{shown(name, 60)}", which {why}: no worker starts until a person fixes it')
+            bad.append(f'run: denied_env lists "{before_value(name)}", which {why}: no worker starts until a person fixes it')
         elif name not in names:
             names.append(name)
     return names, bad
 
 
-CREDENTIAL_WORDS = {'TOKEN', 'TOKENS', 'SECRET', 'SECRETS', 'PASSWORD', 'PASSWD', 'PASSPHRASE', 'KEY', 'KEYS', 'APIKEY', 'SESSION',
-                    'CREDENTIAL', 'CREDENTIALS', 'AUTH', 'PAT'}
-# credential-like in name only: git's settings by variable, and a terminal's or a desktop's session
-NOT_CREDENTIALS = re.compile(r'GIT_CONFIG_\w+|(?:TERM|ITERM|DESKTOP|DBUS)_SESSION\w*|DESKTOP_SESSION')
-
-
 def uncovered(cfg):
     """The credential-like names in this process's environment that no list takes from a worker's commands."""
-    settled = {*denied_env(cfg)[0], *credential_env(cfg)[0]}
-    return sorted(n for n in os.environ if ENV_NAME.fullmatch(n) and CREDENTIAL_WORDS & set(n.upper().split('_'))
-                  and n not in settled and not WORKER_NEEDS.fullmatch(n) and not NOT_CREDENTIALS.fullmatch(n))
+    settled = {*denied_env(cfg)[0], *credential_env(cfg)[0], *needed()}
+    return sorted(n for n in os.environ if ENV_NAME.fullmatch(n) and common.credential_like(n) and n not in settled)
 
 
 def env_warning(cfg):
@@ -959,11 +971,7 @@ def worker_cache(tree, git=None):
 
 def settings(ws, item, tree, hosts=(), ports=(), controller=None, git=None):
     """The whole settings file of a worker's start. The spawn check compares the file with this, key for key."""
-    env = {**credential_env(worker_config(ws))[0], **ported(ports), WORKER_ENV: item}
-    cache = worker_cache(tree, git)
-    if cache:
-        env['XDG_CACHE_HOME'] = cache
-        env['PIP_CACHE_DIR'] = str(Path(cache) / 'pip')
+    env = {**credential_env(worker_config(ws))[0], **set_env(item, ports, worker_cache(tree, git))}
     # the runtime's background guard holds file writes to the workspace's checkout; the gate fences them to the
     # sandbox's own folders instead (hooks.worker_reach_why), so the worker can write its record. The runtime holds
     # messages between sessions of different permission modes, and the controller prompts while the worker does not;

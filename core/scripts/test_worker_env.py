@@ -53,7 +53,9 @@ class Reads(ast.NodeVisitor):
 
     def __init__(self, path):
         self.path, self.constants, self.names, self.unknown, self.loops = path, file_constants(path), set(), [], []
-        self.visit(ast.parse(path.read_text(encoding='utf-8')))
+        tree = ast.parse(path.read_text(encoding='utf-8'))
+        self.modules = {a.asname: a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names if a.asname}
+        self.visit(tree)
 
     def value(self, node, constants):
         if isinstance(node, ast.Constant):
@@ -66,7 +68,7 @@ class Reads(ast.NodeVisitor):
             over = next((loop[node.id] for loop in reversed(self.loops) if node.id in loop), None)
             return self.value(over or constants[node.id], constants)
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-            there = file_constants(HERE / f'{node.value.id}.py')
+            there = file_constants(HERE / f'{self.modules.get(node.value.id, node.value.id)}.py')
             return self.value(there[node.attr], there)
         raise LookupError
 
@@ -139,9 +141,9 @@ class EveryNameRead(unittest.TestCase):
         code = Path(testenv.ROOT) / 'sample_reads.py'
         code.write_text("import os\nfrom os import environ\nA = ('T_ONE', 'T_TWO')\nos.getenv('T_THREE')\nos.environ['T_FOUR']\n"
                         "'T_FIVE' in os.environ\nenviron.get('T_SIX')\n[os.environ.get(v) for v in A]\ndef f(k): return os.environ.get(k)\n"
-                        "def g(e): return e['T_SEVEN']\ng(os.environ)\n")
+                        "def g(e): return e['T_SEVEN']\ng(os.environ)\ndef h():\n    import run as r\n    os.environ.get(r.WORKER_ENV)\n")
         found = Reads(code)
-        self.assertEqual(found.names, {'T_ONE', 'T_TWO', 'T_THREE', 'T_FOUR', 'T_FIVE', 'T_SIX'})
+        self.assertEqual(found.names, {'T_ONE', 'T_TWO', 'T_THREE', 'T_FOUR', 'T_FIVE', 'T_SIX', 'TRAMPO_WORKER'})
         self.assertEqual(found.unknown, ['sample_reads.py:9', 'sample_reads.py:11'])
         self.assertEqual(shell_reads('H="${T_HOME:-x}"\nT_OWN=1; echo "$T_OWN $T_READ"\n# $T_NOTE'), {'T_HOME', 'T_READ'})
 
@@ -183,19 +185,58 @@ class Denied(Case):
         for name, said in (('TEAM-PIN', 'not a variable name'), ('A=b', 'not a variable name'), ('2PIN', 'not a variable name'),
                            ('PINÉ', 'not a variable name'), ('PATH', 'needs'), ('HOME', 'needs'), ('TRAMPO_WORKER', 'needs'),
                            ('XDG_CONFIG_HOME', 'needs'), ('CLAUDE_CONFIG_DIR', 'needs'), ('PIP_CACHE_DIR', 'needs'),
-                           ('CLOUD_PROFILE', 'credential_env')):
+                           ('CLAUDE_CODE_MESSAGING_TOKEN', 'needs'), ('CLOUD_PROFILE', 'credential_env')):
             cfg = {'denied_env': [name], 'credential_env': ['CLOUD_PROFILE=test'], 'probe_must_pass': ['true'], 'probe_must_fail': ['false']}
             self.assertIn(said, ' '.join(run.team_problems(cfg)), name)
             self.assertEqual(run.denied_env(cfg)[0], list(common.DENIED_ENV), name)
         self.assertEqual(run.team_problems({'denied_env': ['TEAM_VAULT_PIN']}), [])
-        self.assertIn('is not a list', ' '.join(run.team_problems({'denied_env': 'TEAM_VAULT_PIN'})))
+        self.assertIn('is not a list of names', ' '.join(run.team_problems({'denied_env': 'TEAM_VAULT_PIN'})))
+
+    def test_a_credential_named_like_the_runtimes_or_trampos_own_can_be_denied(self):
+        for name in ('CLAUDE_CODE_OAUTH_REFRESH_TOKEN', 'CLAUDE_API_KEY', 'CLAUDE_OTHER_TOKEN', 'TRAMPO_DEPLOY_TOKEN', 'XDG_VAULT_KEY'):
+            names, bad = run.denied_env({'denied_env': [name]})
+            self.assertEqual((name in names, bad), (True, []), name)
+        self.assertLessEqual({'CLAUDE_CODE_OAUTH_REFRESH_TOKEN', 'CLAUDE_API_KEY'}, set(common.DENIED_ENV))
+
+    def test_no_name_the_settings_themselves_set_can_be_denied(self):
+        worker = run.settings(self.ws, 'W-1', self.tree, ports=(20000, 20009), git=('/g/one', '/g/two'))['env']
+        read = reader.settings(self.ws, self.ws / 'sessions/R-1')['env']
+        self.assertLessEqual({'TRAMPO_PORTS', 'XDG_CACHE_HOME', 'PIP_CACHE_DIR'}, set(worker))
+        self.assertIn('GIT_CONFIG_KEY_0', read)
+        for name in {*worker, *read}:
+            names, bad = run.denied_env({'denied_env': [name]})
+            self.assertEqual((name in names, len(bad)), (False, 1), name)
+
+    def test_a_refused_line_shows_no_value(self):
+        held = 'FAKE' + 'VALUE'
+        for key, line in (('denied_env', f'TEAM_TOKEN={held}'), ('denied_env', f'TEAM_TOKEN: {held}'), ('denied_env', {'TEAM_TOKEN': held}),
+                          ('denied_env', f'TEAM_TOKEN {held}'), ('credential_env', f'TEAM-TOKEN={held}'),
+                          ('credential_env', f'TEAM_TOKEN: {held}'), ('credential_env', {'TEAM_TOKEN': held}), ('credential_env', held)):
+            said = ' '.join(run.team_problems({key: [line]}))
+            self.assertIn(f'run: {key}', said)
+            self.assertNotIn(held, said, line)
+            if line != held:
+                self.assertRegex(said, 'TEAM[-_]TOKEN')
+        self.assertIn('names only', ' '.join(run.team_problems({'denied_env': [f'TEAM_TOKEN={held}']})))
+        self.assertNotIn(held, ' '.join(run.team_problems({'denied_env': f'TEAM_TOKEN={held}'})))
+
+
+class OnePattern(unittest.TestCase):
+    def test_the_tests_start_without_every_name_dispatch_would_warn_of(self):
+        held = {'TEAM_PAT': 'v', 'TEAM_TOKENS': 'v', 'TEAM_SECRETS': 'v', 'TEAM_KEYS': 'v', 'DB_PASS': 'v', 'TEAM_PASSPHRASE': 'v'}
+        left = subprocess.run([sys.executable, '-B', '-c', 'import os, testenv; print(*sorted(os.environ))'], cwd=HERE,
+                              env={**run.os.environ, **held, 'KEYBOARD': 'v'}, capture_output=True, text=True, check=True).stdout.split()
+        self.assertEqual(set(left) & {*held, 'KEYBOARD'}, {'KEYBOARD'})
 
 
 class Warned(DispatchWorld):
-    HELD = {'TEAM_DEPLOY_TOKEN': 'v-one', 'team_db_password': 'v-two', 'VENDOR_API_KEY': 'v-three', 'PORTAL_SESSION': 'v-four'}
+    HELD = {'TEAM_DEPLOY_TOKEN': 'v-one', 'team_db_password': 'v-two', 'VENDOR_API_KEY': 'v-three', 'PORTAL_SESSION': 'v-four',
+            'DB_PASS': 'v-five', 'CLAUDE_OTHER_TOKEN': 'v-six', 'TRAMPO_DEPLOY_TOKEN': 'v-seven'}
     QUIET = {'GITHUB_TOKEN': 'v-fixed', 'TEAM_VAULT_SECRET': 'v-listed', 'CLOUD_KEY': 'v-given', 'CLAUDE_CODE_SESSION_ID': 'v-runtime',
              'TRAMPO_SESSION_ID': 'v-trampo', 'GIT_CONFIG_KEY_7': 'v-git', 'TERM_SESSION_ID': 'v-terminal', 'KEYBOARD': 'v-word',
-             'MONKEY_NAME': 'v-word', 'TOKENIZERS_PARALLELISM': 'v-word', 'PWD': '/v-folder', 'BAD-NAME_TOKEN': 'v-shape'}
+             'MONKEY_NAME': 'v-word', 'TOKENIZERS_PARALLELISM': 'v-word', 'PWD': '/v-folder', 'BAD-NAME_TOKEN': 'v-shape', 'BYPASS_CACHE': 'v-word',
+             'CLAUDE_CODE_MESSAGING_TOKEN': 'v-inbox', 'CLAUDE_CODE_CHILD_SESSION': 'v-child', 'CLAUDE_CODE_MAX_OUTPUT_TOKENS': 'v-limit',
+             'CLAUDE_CODE_REMOTE_SESSION_ID': 'v-remote', 'MAX_THINKING_TOKENS': 'v-limit'}
 
     def setUp(self):
         super().setUp()
@@ -216,7 +257,7 @@ class Warned(DispatchWorld):
         plain, quiet, settings = self.said(self.QUIET)
         self.assertEqual(quiet, '')
         out, err, same = self.said({**self.HELD, **self.QUIET})
-        self.assertIn('    - PORTAL_SESSION\n    - TEAM_DEPLOY_TOKEN\n    - VENDOR_API_KEY\n    - team_db_password\n', err)
+        self.assertIn(''.join(f'    - {n}\n' for n in sorted(self.HELD)), err)
         self.assertEqual(err.count('denied_env:'), 1)
         self.assertIn('only what this shell holds', err)
         for name in self.QUIET:
