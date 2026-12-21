@@ -43,7 +43,10 @@ hooks. The fields and their lists are in `schemas/event.schema.json`.
 - The prompt hook writes one `touch` per prompt, `cause: untagged`, with `prompt_origin` (`human`, `loop`, `peer`,
   `notification`). At close the session emits one tagged touch per prompt from a person that changed the work.
 - `--fp <system>:<failure-class>` and `--prior found|missed|none` type a failure so a repeat is found by its class.
-  `event.py report` prints sessions, touches by cause, prompts by origin, blocks, outcomes, review findings and repeated classes;
+- A block that is an ask to the owner carries `--ask-kind` (`concept`, `access`, `merge`, `framework`, `process`), what the
+  question is about, beside `--ask`, what it asks the person for.
+  `event.py report` prints sessions, touches by cause, prompts by origin, blocks, each run's asks to the owner by kind (one
+  with no kind as `unkinded`, which includes waits that are not asks), outcomes, review findings and repeated classes;
   `event.py waiting` lists every block nobody has cleared.
 - A review agent writes one `finding` line per finding it posted and per person's accept, accept risk or reject, per later head that fixed one and per miss, and one per change
   it could not review (verdict posted, accepted, accepted-risk, fixed, rejected, ignored, missed or not-reviewed; only the review agent writes it).

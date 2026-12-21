@@ -6,7 +6,7 @@
   event.py close   --ws DIR [--session ID] (--outcome O [--goal-met HOW] [--fp F] [--prior P] | --park --cause C [--ask A]) [--note TEXT]
                    (end the ledger, or park it on a person with no end; safe to run twice)
   event.py emit    --ws DIR --sid SID --kind KIND --ev EV [--subject NAME] [--parent SID] [--cause TAG] [--subtag TEXT]
-                   [--ask CLASS] [--by agent|review] [--source S] [--risk R] [--prior P] [--fp SYSTEM:CLASS]
+                   [--ask CLASS] [--ask-kind concept|access|merge|framework|process] [--by agent|review] [--source S] [--risk R] [--prior P] [--fp SYSTEM:CLASS]
                    [--outcome O] [--goal-met HOW] [--refs a,b] [--min N] [--note TEXT] [--usage JSON]
                    [--worker ID] [--model NAME] [--effort LEVEL] [--what W] [--severity S] [--verdict V] [--rank R]
   event.py report  --ws DIR [--since DAY] [--until DAY]   (sessions, touches by cause, blocks, outcomes, repeated failure classes)
@@ -56,6 +56,9 @@ OWN_WRITER = {'approve': "the gate hook, when it reads an approver's own yes", '
 # `untagged` is what the prompt hook writes before the close gives a touch its cause
 CAUSES = ('criteria', 'direction', 'verification', 'tooling', 'collision', 'approval-gate', 'prompt', 'intake', 'other', 'untagged')
 ASKS = ('grant', 'secret', 'access', 'direction', 'scope', 'environment', 'reviewer', 'ci')
+# what an ask to the owner is about, beside what it asks the person for: a concept ask is one the specification should
+# have settled, so its count per run is the measure readiness is judged by
+ASK_KINDS = ('concept', 'access', 'merge', 'framework', 'process')
 BYS = ('agent', 'review')
 # A class of work is channel plus fp, so a free-text channel would split one class in two
 SOURCES = ('tracker', 'chat', 'email', 'monitoring', 'person', 'other')
@@ -80,7 +83,7 @@ CATEGORY = re.compile(r'[a-z0-9][a-z0-9_.-]{0,39}')
 FORMS = ('check', 'standard', 'suppression')
 NOT_A_PERSON = ('loop', 'peer', 'notification')
 SPAWN_FIELDS = ('worker', 'model', 'effort')
-FIELDS = ('parent', 'subject', 'cause', 'subtag', 'ask', 'by', 'source', 'risk', 'prior', 'fp', 'outcome', 'refs', 'min', 'note',
+FIELDS = ('parent', 'subject', 'cause', 'subtag', 'ask', 'ask_kind', 'by', 'source', 'risk', 'prior', 'fp', 'outcome', 'refs', 'min', 'note',
           'usage', *SPAWN_FIELDS, 'what', 'severity', 'verdict', 'rank')
 GREEN_BAR = (14, 20)
 SIGNATURES = 'release-signatures'
@@ -141,6 +144,8 @@ def emit_problem(ws, a):
         return f'--subtag sharpens a cause: it goes on a touch or a block and is at most {SUBTAG_CAP} characters'
     if a.ask is not None and a.ev != 'block':
         return '--ask classes the human ask a block records, so it goes on a block'
+    if a.ask_kind is not None and a.ev != 'block':
+        return f"--ask-kind ({', '.join(ASK_KINDS)}) says what an ask to the owner is about, so it goes on a block"
     if a.min is not None and a.min < 0:
         return '--min is minutes, 0 or more'
     if (a.ev == 'usage') != (a.usage is not None):
@@ -1239,6 +1244,17 @@ def comment_lines(everything, since, until):
     return out + ([f'  and {len(rows) - COMMENT_ROWS} more'] if len(rows) > COMMENT_ROWS else [])
 
 
+def asks_by_kind(sids, by_sid):
+    """One line per run that asked its owner anything: the asks by kind, an ask written before kinds as unkinded."""
+    out = []
+    for sid in sids:
+        asks = Counter(e.get('ask_kind') or 'unkinded' for e in by_sid[sid] if e.get('ev') == 'block')
+        if asks:
+            name = next((e['subject'] for e in by_sid[sid] if e.get('subject')), sid)
+            out.append(f"  run {shown(name, 60)} asks to the owner by kind: {', '.join(f'{k} {v}' for k, v in sorted(asks.items()))}")
+    return out
+
+
 def report(ws, since=None, until=None):
     everything = load_events(ws)[0]
     events = [e for e in everything if e.get('ev') != 'usage' and in_window(e, since, until)]
@@ -1267,6 +1283,8 @@ def report(ws, since=None, until=None):
                 f'  touches by cause: {fmt(sum(causes, Counter()))}',
                 f"  prompts by origin: {fmt(Counter(e.get('prompt_origin') or 'unknown' for e in mine if e.get('ev') == 'touch' and e.get('cause') == 'untagged'))}",
                 f"  outcomes: {fmt(Counter(e['outcome'] for e in mine if e.get('ev') == 'end' and e.get('outcome')))}"]
+        if kind == 'run':
+            out += asks_by_kind(sids, by_sid)
     repeats = [f"  {fp}: {len(sids)} sessions ({', '.join(sorted(map(str, sids)))})"
                for fp, sids in sorted(failure_classes(events).items()) if len(sids) > 1]
     verdicts = Counter(e.get('verdict') for e in settled(everything) if measured(e) and in_window(e, since, until))
@@ -1398,6 +1416,7 @@ def main(argv=None):
         s.add_argument('--fp', type=fp_type)
         s.add_argument('--prior', choices=PRIORS)
     e.add_argument('--ev', required=True, choices=(*EVS, *OWN_WRITER))
+    e.add_argument('--ask-kind', choices=ASK_KINDS)
     e.add_argument('--subtag')
     e.add_argument('--by', choices=BYS)
     e.add_argument('--risk', choices=RISKS)

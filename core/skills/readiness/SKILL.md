@@ -45,6 +45,10 @@ step, the check after release, the move to done. At every step ask what the work
 decide itself, one row per need. A step a person owns names who does it, from which runbook, and what starts it. A
 step no item carries is a missing item, and it goes in the ask.
 
+Then read each item's acceptance criteria for the domain values they leave open: a data source, the coverage (all of
+it or part, and which part), the edge cases, the contents of a list, a default. Each is a question in the one ask with
+a proposed default, so no worker or controller asks it on the way.
+
 ## 3. Sort what is left
 
 First match wins.
@@ -75,6 +79,9 @@ Write `sessions/<run>/readiness.md` from `${CLAUDE_PLUGIN_ROOT}/core/templates/r
 `Verdict: READY FOR <items>` or `Verdict: NOT READY` on its first line. A partial start is a valid verdict.
 Under `## Hosts`, one line per item names the hosts its work dials and no more (`- <item>: <host>, <host>`, or
 `- <item>: none`): dispatch gives each worker exactly its line and refuses an item that has none.
+Under `## Domain values`, one line per item settles each value its criteria left open (`- <item>: <value>: <answer>`,
+several apart by `; `, or on lines indented under it, or `- <item>: none`): dispatch refuses an item with no line, or with a
+value whose whole answer is TBC, TBD, to confirm, assumed, unknown, `?` or empty.
 `run.py dispatch` refuses a worker without READY for its item. A run is named for its epic, never for one of its
 items: each worker may write its own item's folder, so `run.py` refuses that name.
 
@@ -84,7 +91,7 @@ At a card's intake, or on a draft before it is shown for approval: steps 1 to 4 
 checks and a walk of its own steps to done, with its remaining questions in one numbered list, each with a default.
 
 - **A card:** the checks and the verdict go in the Readiness block of its own record (`sessions/<item>/session.md`),
-  the questions in the intake's open questions. Write `Verdict: READY` there once nothing is open: at once when
+  the questions, its open domain values among them, in the intake's open questions. Write `Verdict: READY` there once nothing is open: at once when
   nothing is needed from the owner, otherwise when the person has answered. Under a run, or from an approved draft,
   cite those rows and ask nothing they answer. Run the card check first (`python3 core/scripts/card_check.py <card>`):
   each gap's question joins the questions here, with who must answer, so the owner is asked once. A gap the check names

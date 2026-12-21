@@ -6,7 +6,7 @@ One controller session drives a set of work items to done. It never implements: 
 
 ## Readiness
 
-Before the first dispatch, once, through the core `readiness` skill. Look up what can be looked up; prove each capability with a read-only check; then ask the owner every remaining question in one numbered list, each with a default. Record the answers and write the verdict in the first line of `readiness.md`. A gap found later parks the item that found it, and the skill's mid-run pass sweeps the remaining steps of every item before one ask. Each point in that ask is a readiness defect: record it as one.
+Before the first dispatch, once, through the core `readiness` skill. Look up what can be looked up; prove each capability with a read-only check; then ask the owner every remaining question in one numbered list, each with a default. Every domain value an item's criteria leave open (a data source, the coverage, an edge case, a list's contents, a default) is in that list with its default, and its answer goes on the item's line under `## Domain values`: dispatch refuses an item with no line there. Record the answers and write the verdict in the first line of `readiness.md`. A gap found later parks the item that found it, and the skill's mid-run pass sweeps the remaining steps of every item before one ask. Each point in that ask is a readiness defect: record it as one.
 
 When the run starts from a plan and its items do not exist yet, first test whether the plan is a good one with `/trampo:grill-me`, until the owner and you agree on every decision in it or mark it open with who answers it. Then draft the items: the epic and its items with `/trampo:write-epic`, then each story's criteria with `/trampo:write-acceptance-criteria` and each task's or bug's body with `/trampo:write-task-description`. The drafts go to the owner with the questions, and creating them in the tracker is a separate step the owner approves. An existing item whose acceptance criteria cannot be checked gets a redraft from `/trampo:write-acceptance-criteria`, asked as one numbered question with that draft as its default.
 
@@ -24,7 +24,7 @@ Intake, Coding, Local checks, Review request, Waiting build, Reading build, Wait
 
 ## Blockers
 
-One register row per missing thing, not per item: what is missing, the items waiting, the owner, the observable resume condition and the ask class. Park an item only for something irreversible or only a person can give. A blocker owned by a person goes to them through the ask slot once, with the exact thing needed: the row carries its `ask` class, or a `no_ask` saying why nobody is asked, and a batch with neither is refused.
+One register row per missing thing, not per item: what is missing, the items waiting, the owner, the observable resume condition and the ask class. Park an item only for something irreversible or only a person can give. A blocker owned by a person goes to them through the ask slot once, with the exact thing needed: the row carries its `ask` class, or a `no_ask` saying why nobody is asked, and a batch with neither is refused. Every ask you put to the owner, a blocker's or not, is also a `block` line on the run's ledger with what it is about: `event.py emit --ws . --sid <sid> --kind run --ev block --cause <cause> --ask-kind concept|access|merge|framework|process`, and its answer a `clear`. `event.py report` counts them per run by kind; the concept count is the measure of readiness, and it should fall run over run.
 
 ## Outward acts
 

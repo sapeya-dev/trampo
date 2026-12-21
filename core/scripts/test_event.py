@@ -81,6 +81,16 @@ class Emit(Case):
         self.emit('--ev', 'block', '--cause', 'approval-gate', '--ask', 'grant', '--note', 'waits for an approver')
         self.assertEqual(self.events()[-1]['ask'], 'grant')
 
+    def test_an_ask_to_the_owner_carries_what_kind_of_question_it_is(self):
+        self.emit('--ev', 'start', kind='run')
+        self.emit('--ev', 'block', '--cause', 'criteria', '--ask', 'direction', '--ask-kind', 'concept', kind='run')
+        self.assertEqual(self.events()[-1]['ask_kind'], 'concept')
+        self.assertIn('--ask-kind', self.refused('--ev', 'touch', '--cause', 'criteria', '--ask-kind', 'concept', kind='run'))
+        with self.assertRaises(SystemExit):
+            self.emit('--ev', 'block', '--cause', 'criteria', '--ask-kind', 'marketing', kind='run')
+        self.emit('--ev', 'block', '--cause', 'tooling', kind='run')
+        self.assertNotIn('ask_kind', self.events()[-1])
+
     def test_field_shapes_are_checked(self):
         self.emit('--ev', 'start')
         self.refused('--ev', 'touch', '--cause', 'direction', '--subtag', 'x' * 41)
@@ -1379,6 +1389,24 @@ class Report(Case):
         self.emit('--ev', 'touch', '--cause', 'verification', '--fp', 'Exports:Wrong_Total', sid='a', kind='triage')
         self.emit('--ev', 'block', '--cause', 'tooling', '--fp', 'exports:wrong-total', sid='b', kind='triage')
         self.assertIn('exports:wrong-total: 2 sessions (a, b)', self.run_cmd('report'))
+
+    def test_each_run_counts_its_asks_to_the_owner_by_kind_and_an_old_ask_with_none_as_unkinded(self):
+        for sid, subject in (('r1', 'billing'), ('r2', 'exports')):
+            self.emit('--ev', 'start', '--subject', subject, sid=sid, kind='run')
+        for kind in ('concept', 'concept', 'access'):
+            self.emit('--ev', 'block', '--cause', 'criteria', '--ask-kind', kind, sid='r1', kind='run')
+        self.emit('--ev', 'block', '--cause', 'tooling', sid='r1', kind='run')
+        self.emit('--ev', 'block', '--cause', 'approval-gate', '--ask-kind', 'merge', sid='r2', kind='run')
+        self.emit('--ev', 'start', sid='c', kind='card')
+        self.emit('--ev', 'block', '--cause', 'criteria', '--ask-kind', 'concept', sid='c', kind='card')
+        out = self.run_cmd('report')
+        self.assertIn('  run billing asks to the owner by kind: access 1, concept 2, unkinded 1', out)
+        self.assertIn('  run exports asks to the owner by kind: merge 1', out)
+        self.assertEqual(out.count('asks to the owner by kind'), 2)
+
+    def test_a_run_with_no_ask_prints_no_asks_line(self):
+        self.emit('--ev', 'start', '--subject', 'billing', sid='r1', kind='run')
+        self.assertNotIn('asks to the owner', self.run_cmd('report'))
 
     def finding(self, verdict, ref='R1:F1', **more):
         return event.write_finding(self.ws, 'r', verdict, subject='R1', refs=[ref], **more)
