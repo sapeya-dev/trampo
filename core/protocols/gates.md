@@ -105,12 +105,14 @@ name does not say its effect is made strong by listing its name under `strong_ga
   `echo`, `printf`, `ls` or `true`, or fed to a commit as its message on a line that writes no file. A quoted target,
   `1>`, `2>`, `>|`, `<>`, `>&<name>`, `--output=<name>` (or a shorter `--outp...`, and `--output-document`) and
   `curl -o <name>` and `wget -O <name>` (spaced, or joined as `curl -o<name>`, however quotes and backslashes spell the
-  program or the option, in a substitution and in the text given to `bash -c` or `eval` too; `curl -O` names no file)
-  count as writes,
+  program or the option, in a substitution, in a heredoc body the shell expands and in the text given to `eval`, `trap`
+  or the `-c` of a shell or `su` too; `curl -O` names no file) count as writes,
   and so does a line that names the file and runs Python, Node, Ruby or Perl with a write call (Ruby's `File.write`
   and `File.new` with a `w` or `a` mode, Perl's `open` for writing and Node's `writeFile` among them). A name counts
   however its quotes and backslashes spell it. A line with a backslash, a `$'...'` string, a comment or an
-  unclosed quote is read whole.
+  unclosed quote is read whole. Still not seen as a download: a program, option or file name built at run time or by a
+  brace or glob (`$c`, `{curl,-o<name>}`, `cur?`), a here-string (`bash <<< '...'`), text printed into a shell
+  (`echo '...' | sh`) and a file name with a space in it.
   A record new to the team's copy is read against its transcript on the pushing machine and refused without it, so
   it is pushed from the machine where the yes was typed; one the team's copy already holds stands on any machine.
   One record covers one commit: a record another commit already cites is spent. The text of the change is not bound

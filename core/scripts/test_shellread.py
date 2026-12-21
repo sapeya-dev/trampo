@@ -114,9 +114,46 @@ class Writes(unittest.TestCase):
 
     def test_the_commands_of_a_line_are_read_as_bash_quotes_them(self):
         for text, want in (('a "b c" d\\ e', [['a', 'b c', 'd e']]), ('a "x\\y\\$"', [['a', 'x\\y$']]), ("a $'b\\n' # c 'd\ne", [['a', 'b\n'], ['e']]),
-                           ('a "$(b "c")" d', [['b', 'c'], ['a', '$()', 'd']]), ('a > f 2>&1 b', [['a', '2', 'b']]), ('a > >(b) c', [['b'], ['a', 'c']]),
+                           ('a "$(b "c")" d', [['b', 'c'], ['a', '$()', 'd']]), ('a > f 2>&1 b', [['a', 'b']]), ('a > >(b) c', [['b'], ['a', 'c']]),
                            ('a \\\nb; c', [['a', 'b'], ['c']]), ('a "open', [['a', 'open']])):
             self.assertEqual(sr.commands(text), want, text)
+
+    def test_a_descriptor_joined_to_a_redirect_is_no_word(self):
+        for text, want in (('x 2>&1', ['x']), ('x {fd}>f', ['x']), ('x "2">f', ['x', '2']), ('x 2 >f', ['x', '2']), ('x 3<<E\nb\nE', ['x'])):
+            self.assertEqual(sr.commands(text), [want], text)
+
+    def test_a_command_says_whether_its_output_goes_to_a_file(self):
+        for text in ('x >f', 'x >>f', 'x >|f', 'x 1>f', 'x &>f', 'x &>>f', 'x >&f', '>f x', 'x >f 2>&1', 'x 2 >f', 'x > >(b)'):
+            self.assertTrue(sr.commands(text)[-1].writes, text)
+        for text in ('x', 'x >/dev/null', 'x >&2', 'x 2>f', 'x <f', 'x 1>&2', 'x >&-', 'x {fd}>f', 'x "$(y >f)"', 'x &>/dev/null'):
+            self.assertFalse(sr.commands(text)[-1].writes, text)
+
+    def test_a_heredoc_is_read_as_the_shell_reads_it(self):
+        for opener, end in (('E', 'E'), ("'END-1'", 'END-1'), ('\\E', 'E'), ('E"O"F', 'EOF'), ("$'E'", 'E'), ('"a b"', 'a b'), ('- E', '\tE'), ("''", '')):
+            self.assertEqual(sr.commands(f"cat <<{opener} >n\ndon't\n{end}\nb c"), [['cat'], ['b', 'c']], opener)
+        self.assertEqual(sr.commands('cat <<E\n"it\'s" $(b "c d") \\$(no) `e`\nE'), [['cat'], ['b', 'c d'], ['e']])
+        self.assertEqual(sr.commands("cat <<A <<'B'\nit's $(a)\nA\n$(no)\nB\nc"), [['cat'], ['a'], ['c']])
+        self.assertEqual(sr.commands('cat <<E\na \\\nE\nb\nE\nc'), [['cat'], ['c']])
+        for text in ('echo $((1<<2))\nb\n2', 'echo ${x:1<<2}\nb\n2', 'a[1<<2]=3\nb\n2]=3', 'cat <<E\nb'):
+            self.assertIn(['b'], sr.commands(text), text)
+
+    def test_the_caller_may_say_which_heredoc_bodies_are_data(self):
+        cmd, seen = "cd x && cat <<'E-1' > n\nb\nE-1\nz <<F\n$(c)\nF", []
+        line, bodies = sr.split_heredocs(cmd, lambda o: seen.append((o.before, o.quote, o.delimiter, o.rest)) or o.quote)
+        self.assertEqual(seen, [('cd x && cat ', "'", 'E-1', ' > n'), ('z ', '', 'F', '')])
+        self.assertEqual((sr.commands(line), bodies), ([['cd', 'x'], ['cat'], ['z']], ['$(c)\n', '$(c)\n']))
+        self.assertEqual([isinstance(b, sr.Expanded) for b in bodies], [True, False])
+        self.assertEqual(sr.split_heredocs("cat <<'E'\nb\nE")[1], [])
+        self.assertEqual(sr.split_heredocs("bash <<'E'\nb\nE")[1], ['b\n'])
+
+    def test_many_unclosed_heredocs_are_read_in_time(self):
+        import time
+        for unit in ('curl <<E\n', "cat <<'E'\n", 'cat <<E ', 'cat <<E\n$(cat <<F\n', 'sh -c a ', 'tee|'):
+            cmd = unit * (200_000 // len(unit)) + '\n"curl" -o' + self.P
+            for read in (lambda: sr.shell_write(cmd, NAMES), lambda: sr.write_texts(cmd), lambda: sr.live(cmd), lambda: sr.run(cmd)):
+                start = time.process_time()
+                read()
+                self.assertLess(time.process_time() - start, 5, unit)
 
     def test_an_option_whose_value_starts_with_an_output_letter_names_no_output_file(self):
         P = self.P
