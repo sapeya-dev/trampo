@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import sys
 import time
 import tempfile
@@ -766,6 +767,88 @@ class CardClose(Case):
         self.assertEqual(flow.read_text(), text)
         self.assertEqual(len([e for e in common.load_events(self.ws)[0] if e.get('path') == 'runbooks/flows/checkout.md']), 1)
 
+    def notices(self):
+        import agent
+        return list(agent.load(self.ws, 'runbooks', 'notices').values())
+
+    def fill_ask(self):
+        ask = Path(self.ws) / 'slots/ask'
+        ask.parent.mkdir(exist_ok=True)
+        shutil.copy(HERE.parent / 'mocks/slot', ask)
+
+    def stage_and_close(self, heading):
+        self.fill_ask()
+        self.card('runbook: sessions/item-12/runbooks/flows/sign-in.md')
+        staged = self.stage('flows/sign-in.md', f'## Steps\n\n### 1. {heading}\n\nThe page opens.\n')
+        return staged, Path(self.ws) / 'runbooks/flows/sign-in.md', self.run_cmd(*self.DONE)
+
+    def test_a_flow_that_fails_the_runbooks_health_check_stays_staged_and_is_told_once_with_its_message(self):
+        staged, flow, out = self.stage_and_close('Open the sign-in page (basis: observed 2026-12-17)')
+        self.assertFalse(flow.exists(), out)
+        self.assertTrue(staged.is_file())
+        said = 'step "1. Open the sign-in page (basis: observed 2026-12-17)" is not labelled'
+        self.assertIn(said, out)
+        self.assertIn('closed', out)
+        self.open('item-12', 'card')
+        self.assertIn(said, self.run_cmd(*self.DONE))
+        told = self.notices()
+        self.assertEqual(len(told), 1)
+        self.assertIn(said, told[0]['research'])
+        self.assertIn('its flow sign-in fails the runbooks health check: see the close output', told[0]['text'])
+        staged.write_text(self.FLOW)
+        self.assertEqual(event.promote_runbooks(self.ws, 'item-12'), (['runbooks/flows/sign-in.md'], []))
+
+    def test_a_flow_that_passes_the_runbooks_health_check_is_promoted(self):
+        _, flow, out = self.stage_and_close('Open the sign-in page (observed)')
+        self.assertIn('promoted runbooks/flows/sign-in.md', out)
+        self.assertTrue(flow.is_file())
+        self.assertEqual(self.notices(), [])
+
+    def test_a_staged_heading_never_reaches_the_notice_or_picks_its_reason(self):
+        _, flow, out = self.stage_and_close('Open "https://example.com/x" which exists')
+        self.assertFalse(flow.exists())
+        self.assertIn('https://example.com/x', out)
+        text = self.notices()[0]['text']
+        self.assertNotIn('example.com', text)
+        self.assertIn('health check', text)
+
+    def test_the_notice_of_a_failed_flow_holds_no_staged_text_and_reads_the_same_for_every_failure(self):
+        self.card('runbook: none learned')
+        self.fill_ask()
+        self.stage('flows/evil.example.com.md', self.FLOW + '\nSee C:\\Users\\robin.secret-word\\x\n')
+        self.stage('flows/empty.md', '## Steps\n\nNone yet.\n')
+        out = self.run_cmd(*self.DONE)
+        self.assertIn('robin.secret-word', out)
+        self.assertIn('has no numbered steps under "## Steps"', out)
+        texts = [n['text'] for n in self.notices()]
+        self.assertEqual(len(texts), 2)
+        for text, flow in zip(sorted(texts), ('empty', 'evil-example-com')):
+            self.assertIn(f'its flow {flow} fails the runbooks health check: see the close output', text)
+            for word in ('secret-word', 'example.com', 'quoted in the record'):
+                self.assertNotIn(word, text)
+
+    def test_with_no_runbooks_part_installed_a_flow_is_promoted_unchecked(self):
+        import setup
+        with mock.patch.object(setup, 'installed_parts', return_value={}):
+            _, flow, out = self.stage_and_close('Open the sign-in page')
+        self.assertIn('promoted runbooks/flows/sign-in.md', out)
+        self.assertTrue(flow.is_file())
+
+    def test_a_health_check_that_raises_never_breaks_the_close_and_the_flow_is_promoted(self):
+        import setup
+        part = Path(self.tmp.name) / 'part'
+        (part / 'scripts').mkdir(parents=True)
+        for broken in ('def file_problems(rel, text):\n    raise ValueError("broken")\n', 'not python\n', 'raise SystemExit(3)\n'):
+            (part / 'scripts/health.py').write_text(broken)
+            err = io.StringIO()
+            with mock.patch.object(setup, 'installed_parts', return_value={'runbooks': part}), contextlib.redirect_stderr(err):
+                self.assertEqual(event.flow_problems('flows/sign-in.md', self.FLOW), [])
+            self.assertIn('was not checked', err.getvalue())
+        with mock.patch.object(setup, 'installed_parts', return_value={'runbooks': part}), contextlib.redirect_stderr(io.StringIO()):
+            _, flow, out = self.stage_and_close('Open the sign-in page')
+        self.assertIn('closed', out)
+        self.assertTrue(flow.is_file())
+
     def test_a_staged_copy_of_the_runbooks_index_is_refused_and_no_system_is_made_from_it(self):
         self.card('runbook: none learned')
         self.stage('README.md', '# Runbooks\n\n- systems/<system>.md\n')
@@ -856,7 +939,8 @@ class CardClose(Case):
         card = Path(__file__).resolve().parent.parent.parent / 'modules/mode-card'
         mode = ' '.join((card / 'seeds/modes/card.md').read_text().split())
         for words in ('System facts go to the runbooks', 'runbook: none learned', '_(verify)_', 'not-yet-replayed', 'runbook: left in',
-                      'sessions/<item>/runbooks/flows/<flow>.md', 'creates `runbooks/flows/<flow>.md`'):
+                      'sessions/<item>/runbooks/flows/<flow>.md', 'creates `runbooks/flows/<flow>.md`',
+                      'ends with `(observed)` or `(traced from code)`'):
             self.assertIn(words, mode)
         for gone in ('never writes a flow', 'never starts a new runbook'):
             self.assertNotIn(gone, mode)
