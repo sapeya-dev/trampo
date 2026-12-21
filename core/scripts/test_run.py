@@ -71,10 +71,11 @@ class Case(unittest.TestCase):
     def write(self, *records, status=0):
         return self.cmd('write', '-', stdin=json.dumps({'message': 'run export: tick', 'records': list(records)}), status=status)
 
-    def ready(self, verdict='READY', hosts='- W-1: none\n- W-2: none\n- W-3: none\n'):
+    def ready(self, verdict='READY', hosts='- W-1: none\n- W-2: none\n- W-3: none\n', domain='- W-1: none\n- W-2: none\n- W-3: none\n'):
         (self.ws / 'sessions/export').mkdir(parents=True, exist_ok=True)
         (self.ws / 'sessions/export/readiness.md').write_text(f'# Readiness: export   2026-01-05   Verdict: {verdict}\n\n'
-                                                               f'## Hosts\n{hosts}\n## Questions\n1. none\n')
+                                                               f'## Hosts\n{hosts}\n## Domain values\n{domain}\n'
+                                                               '## Questions\n1. none\n')
 
     def team(self, text):
         cfg = self.ws / 'workspace.yaml'
@@ -347,6 +348,23 @@ class Dispatch2(DispatchWorld):
                                                 '    - prod.example.test\n')
         self.assertIn('--bg', self.go())
         self.assertFalse([f for f in doctor.check(self.ws)[0] if 'allowed_domains' in f])
+
+    def test_dispatch_needs_every_domain_value_the_item_leaves_open_settled_or_none(self):
+        for domain, words in (('- W-2: none\n', 'no domain values for W-1'),
+                              ('- W-10: none\n', 'no domain values for W-1'),
+                              ('- W-1:\n', 'no domain values for W-1'),
+                              ('- W-1: source: TBC\n', 'still say "TBC"'),
+                              ('- W-1: coverage: assumed the main regions only\n', 'still say "assumed"')):
+            self.ready(domain=domain)
+            self.assertIn(words, self.go(status=1), domain)
+        self.ready(domain='- W-1: source: the nightly export (default); coverage: every region (owner)\n')
+        self.assertIn('--bg', self.go())
+        self.ready(domain='- W-1: none\n')
+        self.assertIn('--bg', self.go())
+
+    def test_the_readiness_template_and_skill_carry_the_domain_values_heading_dispatch_reads(self):
+        self.assertIn(f'\n{run.DOMAIN}\n', (HERE.parent / 'templates/readiness.md').read_text())
+        self.assertIn(f'`{run.DOMAIN}`', (HERE.parent / 'skills/readiness/SKILL.md').read_text())
 
     def test_the_readiness_template_and_skill_carry_the_hosts_heading_dispatch_reads(self):
         self.assertIn(f'\n{run.HOSTS}\n', (HERE.parent / 'templates/readiness.md').read_text())

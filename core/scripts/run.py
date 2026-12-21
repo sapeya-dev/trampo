@@ -17,7 +17,8 @@
 R names the run, never one of its items: a worker may write sessions/<item>/, so plan, write and dispatch refuse a
 run named after an item, and an item whose folder holds a run. The files are sessions/<R>/run-ledger.md, phase-log.md
 and blockers.md. Dispatch needs `Verdict: READY` (or READY FOR the item) on the first line of sessions/<R>/readiness.md,
-and a line under its `## Hosts` naming the hosts the item dials: the worker gets those and no others. Every credential
+a line under its `## Hosts` naming the hosts the item dials (the worker gets those and no others), and a line
+under its `## Domain values` settling each value the item's criteria leave open, or saying none. Every credential
 probe under `run:` in workspace.yaml must hold first (credentials_unproven).
 
 A batch is JSON, {"message": "<commit subject>", "records": [...]}, each record one of:
@@ -676,6 +677,24 @@ def item_hosts(run, item):
     return None
 
 
+DOMAIN = '## Domain values'
+
+
+def domain_problem(run, item):
+    """Why the item's domain values are not settled in the run's readiness record, or None: a worker cannot ask what
+    its criteria leave open, so each value is answered or defaulted there, or the item's line says none."""
+    f = run.dir / 'readiness.md'
+    part = re.search(rf'(?ms)^{DOMAIN}\s*$(.*?)(?=^## |\Z)', f.read_text(encoding='utf-8') if f.is_file() else '')
+    for line in (part.group(1) if part else '').splitlines():
+        m = re.fullmatch(r'\s*[-*]?\s*(\S+?):(?:\s+(.*))?', line.rstrip())
+        if m and m.group(1) == item and (m.group(2) or '').strip():
+            loose = UNSETTLED.search(m.group(2))
+            return (f'the domain values of {item} under {DOMAIN} still say "{loose.group(0)}": answer it in the readiness ask '
+                    'or state its default') if loose else None
+    return (f'sessions/{run.name}/readiness.md lists no domain values for {item} under {DOMAIN}: one line "- {item}: '
+            '<value>: <answer>; <value>: <answer>" for each value its criteria leave open, or "- {item}: none"')
+
+
 PROBES = '## Probes'
 PROBE_RUNNER = ('srt', '--settings', '{settings}', '-c', '{command}')
 FIXES = ((re.compile(r'(?i)could not resolve host:?\s*([\w.-]+)|getaddrinfo \w+ ([\w.-]+)|ENOTFOUND ([\w.-]+)'),
@@ -986,7 +1005,7 @@ def dispatch(run, item, brief, worktree):
     ledger = run.ledger()
     if item not in ledger:
         raise Refused(f'{item} is not in the run ledger: plan it first')
-    why = unready(run, item)
+    why = unready(run, item) or domain_problem(run, item)
     if why:
         raise Refused(why)
     card_check.snapshot(run.ws, item)

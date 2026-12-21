@@ -123,6 +123,16 @@
       ],
       "description": "on a block, the class of ask"
     },
+    "ask_kind": {
+      "enum": [
+        "concept",
+        "access",
+        "merge",
+        "framework",
+        "process"
+      ],
+      "description": "on a block, what an ask to the owner is about; a block without one counts as unkinded"
+    },
     "by": {
       "enum": [
         "agent",
