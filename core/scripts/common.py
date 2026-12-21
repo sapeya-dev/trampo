@@ -271,8 +271,19 @@ def secret_globs(root):
     return [*(f'{root}/{g}' for g in SECRET_GLOBS), *(f'{root}/**/{g}' for g in SECRET_GLOBS)]
 
 
+# the names hooks.secret_path leaves readable inside `.env.*`; the sandbox's allowRead re-opens a path its denyRead holds
+EXAMPLE_NAMES = ('.env.example', '.env.sample')
+
+
+def example_globs(root):
+    root = str(root).rstrip('/')
+    return [*(f'{root}/{n}' for n in EXAMPLE_NAMES), *(f'{root}/**/{n}' for n in EXAMPLE_NAMES)]
+
+
 def secret_reads(root):
-    return [f'Read(/{g})' for g in secret_globs(root)]
+    """`secret_globs` as Read rules, which match the gitignore way, so a glob character in the root is taken as it is."""
+    root = re.sub(r'([\\\[\]*?])', r'\\\1', str(root).rstrip('/'))
+    return [f'Read(/{root}/{g})' for g in (*SECRET_GLOBS, *(f'**/{g}' for g in SECRET_GLOBS))]
 
 
 def chosen_parts(cfg):

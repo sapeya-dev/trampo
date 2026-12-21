@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A worker and a read worker cannot read the workspace's secret files, however a command spells them: the sandbox
 denies the open, and a Read rule denies Claude's own file tools."""
-import fnmatch
+import re
 import sys
 import tempfile
 import unittest
@@ -15,44 +15,70 @@ import outward  # noqa: E402
 import reader  # noqa: E402
 import run  # noqa: E402
 
-SECRET = ('.env', '.env.local', '.env.production', 'a/b/.env', 'a/.env.test.local', '.claude/settings.json',
-          '.claude/settings.local.json', 'x/.claude/settings.json', 'worker.settings.json', 'deep/dir/team.settings.json',
-          '.pi/settings.json', '.pi/agent/settings.json')
-PLAIN = ('settings.json', 'config/settings.json', 'env', 'src/environment.py', '.envrc', 'a.env', 'README.md',
-         '.claude/commands/x.md')
+DIRS = ('', 'a/', 'a/b/', '.claude/', 'x/.claude/', '.claude/agents/', '.pi/', '.pi/agent/', 'config/')
+NAMES = ('.env', '.env.local', '.env.production', '.env.test.local', '.env.example', '.env.sample', '.env-x', '.envrc', 'env',
+         'a.env', '.env.', 'settings.json', 'settings.local.json', 'worker.settings.json', 'x.settings.json', 'settings.jsonc',
+         'settings.json.bak', 'README.md', '.ENV', '.Env.local', 'Settings.json')
+# `.env.*` also takes an empty suffix, a name no tool writes
+OVER = ('.env.',)
 
 
-def matched(rel, roots):
-    """Whether a path under the first root matches a deny glob. fnmatch's `*` also crosses folders, so this reads `**`
-    as the sandbox does and `*` more loosely; the plain-file half of the test still holds."""
-    globs = [g for r in roots for g in common.secret_globs(r)]
-    return any(fnmatch.fnmatchcase(str(Path(roots[0]) / rel), g) for g in globs)
+def glob_re(g):
+    """A deny glob as the sandbox and the Read rule read it: `**/` is any number of folders, `*` and `?` stay inside one,
+    and a backslash takes the next character as it is."""
+    out, i = '', 0
+    while i < len(g):
+        if g.startswith('**/', i):
+            out, i = out + '(?:[^/]+/)*', i + 3
+        elif g[i] == '\\':
+            out, i = out + re.escape(g[i + 1]), i + 2
+        else:
+            out, i = out + {'*': '[^/]*', '?': '[^/]'}.get(g[i], re.escape(g[i])), i + 1
+    return re.compile(out)
+
+
+def denied(path, globs, allows=()):
+    """Whether the sandbox denies reading `path`: an `allowRead` entry re-opens a path inside a `denyRead` glob."""
+    return any(glob_re(g).fullmatch(path) for g in globs) and not any(glob_re(a).fullmatch(path) for a in allows)
 
 
 class Globs(unittest.TestCase):
-    def test_every_file_the_hook_calls_secret_is_denied_and_every_plain_one_is_not(self):
+    def test_the_globs_deny_what_the_hook_calls_secret_across_a_generated_sample(self):
         root = '/w/tree'
-        for rel in SECRET:
-            self.assertTrue(hooks.secret_path(f'{root}/{rel}'), rel)
-            self.assertTrue(matched(rel, [root]), rel)
-        for rel in PLAIN:
-            self.assertFalse(hooks.secret_path(f'{root}/{rel}'), rel)
-            self.assertFalse(matched(rel, [root]), rel)
+        globs, allows = common.secret_globs(root), common.example_globs(root)
+        for rel in (d + n for d in DIRS for n in NAMES):
+            name = rel.rsplit('/', 1)[-1]
+            hook, glob = bool(hooks.secret_path(f'{root}/{rel}')), denied(f'{root}/{rel}', globs, allows)
+            if name != name.lower():
+                self.assertFalse(glob, rel)
+            elif name in OVER:
+                self.assertEqual((hook, glob), (False, True), rel)
+            else:
+                self.assertEqual(hook, glob, rel)
 
-    def test_the_hooks_examples_are_all_denied(self):
-        for name in (*hooks.SECRET_EXAMPLES, *(s for s in hooks.SETTINGS_EXAMPLES if hooks.secret_path(f'/w/{s}'))):
-            self.assertTrue(matched(name, ['/w']), name)
+    def test_the_hooks_own_examples_are_all_denied(self):
+        for name in (*hooks.SECRET_EXAMPLES, *hooks.SETTINGS_EXAMPLES):
+            if hooks.secret_path(f'/w/{name}'):
+                self.assertTrue(denied(f'/w/{name}', common.secret_globs('/w')), name)
 
     def test_every_glob_starts_at_an_absolute_root_so_linux_reads_it(self):
         for g in common.secret_globs('/w/tree'):
             self.assertTrue(g.startswith('/w/tree/'), g)
-            self.assertNotIn('*', g.split('/')[1], g)
 
-    def test_the_example_files_the_hook_leaves_readable_are_denied_too_and_the_docs_say_so(self):
-        # a sandbox glob cannot leave one name out of a pattern, so the two example names go with the rest
-        self.assertFalse(hooks.secret_path('/w/.env.example'))
-        self.assertTrue(matched('.env.example', ['/w']))
-        self.assertIn('.env.example', (HERE.parent.parent / 'docs/wiki/Security-model.md').read_text())
+    def test_a_read_rule_takes_the_roots_glob_characters_as_they_are(self):
+        root = '/br[1]/t*?/x\\y'
+        rules = common.secret_reads(root)
+        self.assertEqual(rules[0], 'Read(//br\\[1\\]/t\\*\\?/x\\\\y/.env)')
+        self.assertIn('Read(//br\\[1\\]/t\\*\\?/x\\\\y/**/.env.*)', rules)
+        self.assertTrue(denied(f'{root}/.e' 'nv', [rules[0][6:-1]]))
+        self.assertFalse(denied('/br1/t*?/x\\y/.env', [rules[0][6:-1]]))
+
+    def test_the_example_files_the_hook_leaves_readable_are_readable_in_the_sandbox(self):
+        for rel in ('.env.example', 'a/b/.env.sample'):
+            self.assertFalse(hooks.secret_path(f'/w/{rel}'), rel)
+            self.assertFalse(denied(f'/w/{rel}', common.secret_globs('/w'), common.example_globs('/w')), rel)
+        self.assertTrue(denied('/w/.env.local', common.secret_globs('/w'), common.example_globs('/w')))
+        self.assertEqual(common.example_globs('/w'), ['/w/.env.example', '/w/.env.sample', '/w/**/.env.example', '/w/**/.env.sample'])
 
 
 class Case(unittest.TestCase):
@@ -73,6 +99,7 @@ class Worker(Case):
         ws, tree = str(self.ws.resolve()), str(self.tree)
         roots = list(dict.fromkeys([tree, str(self.tree.resolve()), ws]))
         self.assertEqual(box['denyRead'], [g for r in roots for g in common.secret_globs(r)])
+        self.assertEqual(box['allowRead'], [g for r in roots for g in common.example_globs(r)])
         self.assertIn(f'{tree}/.env', box['denyRead'])
         self.assertIn(f'{ws}/**/.env.*', box['denyRead'])
 
@@ -102,6 +129,7 @@ class Reader(Case):
         out = reader.settings(self.ws, own)
         ws = str(self.ws.resolve())
         self.assertEqual(out['sandbox']['filesystem']['denyRead'], common.secret_globs(ws))
+        self.assertEqual(out['sandbox']['filesystem']['allowRead'], common.example_globs(ws))
         self.assertEqual(out['permissions']['deny'], [*reader.denied(self.ws), *common.secret_reads(ws)])
 
 

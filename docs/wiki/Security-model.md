@@ -159,11 +159,18 @@ A standing grant is a written entry in `memory/shared/grants.md` that opens a ga
   `permissions.deny` stop the runtime's own Read tool, which the sandbox does not cover (Grep and Glob honour those
   rules on a best-effort basis). The files are the ones the check names: `.env` and `.env.<anything>`, `*.settings.json`,
   and `settings.json` or `settings.local.json` under a `.claude` or `.pi` folder, at any depth under the worker's tree
-  (by its path and by where its links lead) and under the workspace, alongside the team's `credential_dirs`. A sandbox
-  pattern cannot leave one name out, so `.env.example` and `.env.sample` are denied to a worker too, although the check
-  lets a person read them. A worker whose tests need a secret's value gets it through `run: credential_env`, never from
-  a file. The patterns match case as written, so a file named `.ENV` is not denied by them, and a secret file outside
-  the worker's tree and the workspace is covered only when it sits under `credential_dirs`.
+  (by its path and by where its links lead) and under the workspace, alongside the team's `credential_dirs`. As the check
+  does, the sandbox leaves `.env.example` and `.env.sample` readable: an `allowRead` entry for those two names re-opens
+  them inside the `.env.*` deny (checked in the sandbox runtime on macOS). The `Read(...)` rules still refuse them to the
+  Read tool, since a permission deny rule wins over every allow rule; a worker reads them with `cat`. A worker whose tests need a secret's value gets it through `run: credential_env`, never from
+  a file. The sandbox denies looking a file up as well as opening it, so git in a worker reports a committed file that
+  matches (`.claude/settings.json`, a committed `*.settings.json`) as `Operation not permitted` in `git status` and `git add`, which still
+  exit 0, and `git diff --stat` shows it as deleted; a commit leaves it out. An untracked `.env` that is not git-ignored
+  makes `git add -A` fail (`unable to stat`). Keep `.env` files git-ignored, add paths by name, and expect committed
+  settings files to read as unreadable in a worker. The patterns match letter case as written: on a disk that ignores
+  case (macOS by default) `.ENV` is denied too, and on one that does not (Linux) it is not, although the check calls it
+  secret. A secret file outside the worker's tree and the workspace is covered only when it sits under
+  `credential_dirs`.
 - Known gaps of the `secret-read` check. Each of these calls passes:
   - abbreviated long options: `grep --recur`, `grep --dir=recurse`, `grep --dereference`, `rg --unr --unr`;
   - a `-d` after a letter that takes a value, in the same word: `grep -Td recurse PORT .`;

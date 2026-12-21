@@ -809,7 +809,8 @@ def sandbox(ws, item, tree, hosts=(), git=None):
            'filesystem': {'allowWrite': [str(tree), str(ws / 'sessions' / item), *git_paths, str(ws / 'telemetry' / 'events'), str(state),
                                          *writable_dirs(cfg, keys, ws)],
                           'denyWrite': ['~/.ssh', str(state / 'ask'), str(state / 'items'), str(common.proof_dir(ws)), *git_deny, *keys],
-                          'denyRead': [*keys, *(g for r in secret_roots(ws, tree) for g in common.secret_globs(r))]},
+                          'denyRead': [*keys, *(g for r in secret_roots(ws, tree) for g in common.secret_globs(r))],
+                          'allowRead': [g for r in secret_roots(ws, tree) for g in common.example_globs(r)]},
            'network': {'strictAllowlist': True, 'allowLocalBinding': True, 'allowedDomains': list(hosts)}}
     sockets = [os.path.expanduser(s) for s in common.listed(cfg, 'unix_sockets')]
     if sockets:
