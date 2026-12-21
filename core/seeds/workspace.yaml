@@ -61,6 +61,8 @@ owner_validation: on
 # with, pointing its tools at credentials that reach the test accounts only. No worker starts until each command
 # under probe_must_pass exits 0 (the test account answers) and each under probe_must_fail exits non-zero (a
 # production one does not), each run with those variables. A probe is one program and its plain arguments.
+# denied_env: names of variables taken from every shell command a worker runs, beside the fixed list of common
+# credentials it never gets. Names only, never NAME=value; not one under credential_env or one a worker needs (PATH).
 # probe_runner: the command readiness probes run through, a list naming {settings} (the worker's sandbox rules as a
 # file) and {command} (one line under ## Probes in the readiness record); default srt --settings {settings} -c {command}.
 # A worker writes no outward state. outward_tools: the team's own tools that write to the tracker or the chat; every
@@ -86,6 +88,8 @@ owner_validation: on
 #     - ~/.cloud-credentials
 #   credential_env:
 #     - CLOUD_CONFIG_FILE=/home/worker/.cloud-test/config
+#   denied_env:
+#     - TEAM_VAULT_PIN
 #   probe_must_pass:
 #     - cloud-cli whoami --profile test
 #   probe_must_fail:

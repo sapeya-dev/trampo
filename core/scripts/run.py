@@ -56,6 +56,7 @@ import claims
 import common
 import mask
 import outward
+import reader
 from untrusted import held_text, shown, walked
 
 LADDER = ('Intake', 'Coding', 'Local checks', 'Review request', 'Waiting build', 'Reading build', 'Waiting review',
@@ -612,17 +613,72 @@ def ported(ports):
     return {'TRAMPO_PORTS': f'{ports[0]}-{ports[1]}'} if ports else {}
 
 
+def before_value(line):
+    """What a refusal may show of a line that can hold a credential: the text before its value."""
+    return shown(re.split(r'[=:\s]', line.strip(' {\'"'), maxsplit=1)[0].strip('\'"'), 60)
+
+
 def credential_env(cfg):
     """(the variables every worker starts with, the lines under run: credential_env that are not NAME=value)."""
     env, bad = {}, []
-    for line in common.listed(cfg, 'credential_env'):
+    for n, line in enumerate(common.listed(cfg, 'credential_env'), 1):
         m = CREDENTIAL_VAR.fullmatch(line.strip())
         if m:
             env[m.group(1)] = m.group(2)
         else:
-            bad.append(f'run: credential_env holds "{shown(line, 60)}", which is not NAME=value: no worker starts until a person '
-                       'fixes it')
+            named = f' ("{before_value(line)}")' if re.search(r'[=:\s]', line.strip()) else ''
+            bad.append(f'run: credential_env, entry {n}{named}, is not NAME=value: no worker starts until a person fixes it')
     return env, bad
+
+
+ENV_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+# what a worker's shell and the Trampo scripts it runs read, and what the runtime sets in each session for its own tools
+WORKER_NEEDS = {'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TERM', 'TZ', 'DO_NOT_TRACK',
+                'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'TRAMPO_AGENT', 'TRAMPO_CONTROLLER', 'TRAMPO_SESSION_ID',
+                'TRAMPO_SID', 'TRAMPO_TELEMETRY', 'TRAMPO_USER', 'CLAUDECODE', 'CLAUDE_CONFIG_DIR', 'CLAUDE_PLUGIN_ROOT',
+                'CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN'}
+
+
+def set_env(item, ports, cache):
+    """What a worker's settings set beside the team's own credential_env."""
+    return {**ported(ports), WORKER_ENV: item, **({'XDG_CACHE_HOME': cache, 'PIP_CACHE_DIR': str(Path(cache) / 'pip')} if cache else {})}
+
+
+def needed():
+    return {*WORKER_NEEDS, *set_env('', (0, 0), '/'), *reader.set_env('')}
+
+
+def denied_env(cfg):
+    """(the variables no worker's command starts with, why a name under run: denied_env starts no worker)."""
+    names, bad, given = list(common.DENIED_ENV), [], credential_env(cfg)[0]
+    if cfg.get('denied_env') is not None and not isinstance(cfg['denied_env'], list):
+        bad.append('run: denied_env is not a list of names: no worker starts until a person fixes it')
+    needs = needed()
+    for name in common.listed(cfg, 'denied_env'):
+        why = ('is not a variable name (the list takes names only)' if not ENV_NAME.fullmatch(name)
+               else 'is also under run: credential_env, which gives it to every worker' if name in given
+               else 'a worker needs' if name in needs else None)
+        if why:
+            bad.append(f'run: denied_env lists "{before_value(name)}", which {why}: no worker starts until a person fixes it')
+        elif name not in names:
+            names.append(name)
+    return names, bad
+
+
+def uncovered(cfg):
+    """The credential-like names in this process's environment that no list takes from a worker's commands."""
+    settled = {*denied_env(cfg)[0], *credential_env(cfg)[0], *needed()}
+    return sorted(n for n in os.environ if ENV_NAME.fullmatch(n) and common.credential_like(n) and n not in settled)
+
+
+def env_warning(cfg):
+    names = uncovered(cfg)
+    if not names:
+        return ''
+    return ('warning: this shell holds variables that look like credentials, and a worker\'s commands may see them. This is only what '
+            'this shell holds: the runtime\'s background service, which starts the worker, may hold others. To take them from every '
+            'worker, a person adds these lines under run: in workspace.yaml (to the denied_env list, if there is one), then dispatches '
+            'again:\n  denied_env:\n' + '\n'.join(f'    - {n}' for n in names))
 
 
 def team_problems(cfg):
@@ -635,7 +691,7 @@ def team_problems(cfg):
     if cfg.get('ports') is not None and not claims.port_range(cfg):
         bad.append(f'run: ports is "{shown(cfg.get("ports"), 40)}", which is not a range FIRST-LAST of at least {claims.BLOCK} '
                    'ports between 1024 and 65535: no worker starts until a person fixes it')
-    return host_problems(cfg) + bad
+    return host_problems(cfg) + bad + denied_env(cfg)[1]
 
 
 def credentials_unproven(ws):
@@ -861,7 +917,9 @@ def sandbox(ws, item, tree, hosts=(), git=None):
                           'denyWrite': ['~/.ssh', str(state / 'ask'), str(state / 'items'), str(common.proof_dir(ws)), *git_deny, *keys],
                           'denyRead': [*keys, *(g for r in secret_roots(ws, tree) for g in common.secret_globs(r))],
                           'allowRead': [g for r in secret_roots(ws, tree) for g in common.example_globs(r)]},
-           'network': {'strictAllowlist': True, 'allowLocalBinding': True, 'allowedDomains': list(hosts)}}
+           'network': {'strictAllowlist': True, 'allowLocalBinding': True, 'allowedDomains': list(hosts)},
+           # one the team gives its workers points at a test account, and the settings' own value wins over the person's
+           'credentials': common.env_denials(n for n in denied_env(cfg)[0] if n not in credential_env(cfg)[0])}
     sockets = [os.path.expanduser(s) for s in common.listed(cfg, 'unix_sockets')]
     if sockets:
         box['network']['allowUnixSockets'] = sockets
@@ -913,11 +971,7 @@ def worker_cache(tree, git=None):
 
 def settings(ws, item, tree, hosts=(), ports=(), controller=None, git=None):
     """The whole settings file of a worker's start. The spawn check compares the file with this, key for key."""
-    env = {**credential_env(worker_config(ws))[0], **ported(ports), WORKER_ENV: item}
-    cache = worker_cache(tree, git)
-    if cache:
-        env['XDG_CACHE_HOME'] = cache
-        env['PIP_CACHE_DIR'] = str(Path(cache) / 'pip')
+    env = {**credential_env(worker_config(ws))[0], **set_env(item, ports, worker_cache(tree, git))}
     # the runtime's background guard holds file writes to the workspace's checkout; the gate fences them to the
     # sandbox's own folders instead (hooks.worker_reach_why), so the worker can write its record. The runtime holds
     # messages between sessions of different permission modes, and the controller prompts while the worker does not;
@@ -1485,6 +1539,9 @@ def main(argv=None):
             print('\n'.join(merge(run, a.item)))
         elif a.cmd == 'dispatch':
             print(dispatch(run, a.item, a.brief, a.worktree))
+            warning = env_warning(worker_config(run.ws))
+            if warning:
+                print(warning, file=sys.stderr)
         elif a.cmd == 'probe':
             rows = probe(run, a.item, a.worktree)
             print('\n'.join(probe_report(a.item, rows, run.ws)))
