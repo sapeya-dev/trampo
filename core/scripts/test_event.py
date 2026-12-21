@@ -671,7 +671,7 @@ class CardClose(Case):
         self.assertRegex(text, r'\n## From item-12 \(\d{4}-\d{2}-\d{2}\)\n\n- The export button moved to Reports \(observed\)\n$')
         writes = [e for e in common.load_events(self.ws)[0] if e.get('ev') == 'write' and e.get('path') == 'runbooks/systems/billing.md']
         self.assertEqual([e.get('subject') for e in writes], ['item-12'])
-        self.assertEqual(event.promote_runbooks(self.ws, 'item-12'), ([], []))
+        self.assertEqual(event.promote_runbooks(self.ws, 'item-12'), ([], {}, []))
         self.assertEqual(billing.read_text(), text)
 
     def test_a_runbook_that_is_not_utf8_is_a_told_refusal_never_a_crash(self):
@@ -763,7 +763,7 @@ class CardClose(Case):
         writes = [e for e in common.load_events(self.ws)[0] if e.get('ev') == 'write' and e.get('path') == 'runbooks/flows/checkout.md']
         self.assertEqual([e.get('subject') for e in writes], ['item-12'])
         text = flow.read_text()
-        self.assertEqual(event.promote_runbooks(self.ws, 'item-12'), ([], []))
+        self.assertEqual(event.promote_runbooks(self.ws, 'item-12'), ([], {}, []))
         self.assertEqual(flow.read_text(), text)
         self.assertEqual(len([e for e in common.load_events(self.ws)[0] if e.get('path') == 'runbooks/flows/checkout.md']), 1)
 
@@ -796,7 +796,7 @@ class CardClose(Case):
         self.assertIn(said, told[0]['research'])
         self.assertIn('its flow sign-in fails the runbooks health check: see the close output', told[0]['text'])
         staged.write_text(self.FLOW)
-        self.assertEqual(event.promote_runbooks(self.ws, 'item-12'), (['runbooks/flows/sign-in.md'], []))
+        self.assertEqual(event.promote_runbooks(self.ws, 'item-12'), (['runbooks/flows/sign-in.md'], {}, []))
 
     def test_a_flow_that_passes_the_runbooks_health_check_is_promoted(self):
         _, flow, out = self.stage_and_close('Open the sign-in page (observed)')
@@ -905,7 +905,7 @@ class CardClose(Case):
         self.card('runbook: none learned')
         self.stage('flows/checkout.md', self.FLOW)
         self.stage('ledger.md', '- a fact\n')
-        self.assertEqual(event.promote_runbooks(self.ws, 'item-12'), ([], []))
+        self.assertEqual(event.promote_runbooks(self.ws, 'item-12'), ([], {}, []))
         self.assertFalse((Path(self.ws) / 'runbooks/flows').exists())
         self.assertFalse((Path(self.ws) / 'runbooks/systems/ledger.md').exists())
 
@@ -913,7 +913,7 @@ class CardClose(Case):
         self.card('runbook: sessions/item-12/runbooks/billing.md')
         billing = Path(self.ws) / 'runbooks/systems/billing.md'
         self.stage('billing.md', '- The export button moved to Reports (observed)\n')
-        self.assertEqual(event.promote_runbooks(self.ws, 'item-12'), ([], []))
+        self.assertEqual(event.promote_runbooks(self.ws, 'item-12'), ([], {}, []))
         self.assertEqual(billing.read_text(), '# billing\n')
         self.assertIn('promoted runbooks/systems/billing.md', self.run_cmd(*self.DONE))
 

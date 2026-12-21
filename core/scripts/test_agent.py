@@ -238,6 +238,8 @@ class CardAgent2(CardAgentWorld):
         (self.bot / 'runbooks/systems').mkdir(parents=True)
         target = self.bot / 'runbooks/systems/billing.md'
         target.write_text('# billing\n')
+        testenv.sh(self.bot, 'git', 'add', 'runbooks')
+        testenv.sh(self.bot, 'git', 'commit', '-q', '-m', 'the runbooks')
         staged = self.bot / 'sessions' / item / 'runbooks'
         (staged / 'flows').mkdir(parents=True)
         (staged / 'billing.md').write_text('- Sign-in now asks for a code (observed)\n')
@@ -252,7 +254,7 @@ class CardAgent2(CardAgentWorld):
         self.tick()
         self.tick()
         self.assertEqual(target.read_text().count('Sign-in now asks for a code (observed)'), 1)
-        self.assertTrue(common.git(self.bot, 'log', '--oneline', '--', 'runbooks/systems/billing.md')[1])
+        self.assertEqual(testenv.sh(self.bot, 'git', 'show', 'HEAD:runbooks/systems/billing.md'), target.read_text().strip())
         notes = [n['text'] for n in run.slot_rows(self.lead, 'ask', 'sim-notes')]
         self.assertEqual(len([n for n in notes if 'was not promoted' in n]), 1)
         self.assertIn('runbooks/flows', ' '.join(n['research'] for n in agent.load(self.bot, 'runbooks', 'notices').values()))
@@ -756,6 +758,201 @@ class SharedState(World):
         later = said(time.time() + 9 * 3600)
         self.assertIn('card-agent: no tick within', later)
         self.assertIn(f'{self.items[0]} has been in progress over 8 hours', later)
+
+
+class PromotedRunbooks(CardAgentWorld):
+    FLOW = '## Steps\n\n### 1. Open the page (observed)\n\nThe page opens.\n'
+    REL = 'runbooks/flows/refund.md'
+
+    def setUp(self):
+        super().setUp()
+        self.put('runbooks/systems/billing.md', '# billing\n')
+        self.git('add', '-A')
+        self.git('commit', '-q', '-m', 'the workspace')
+        self.item = self.items[0]
+        run.slot_rows(self.lead, 'tracker', 'move', self.item, 'ready for release')
+        common.append(self.bot, 'w1', {'kind': 'card', 'ev': 'start', 'subject': self.item})
+        common.append(self.bot, 'w1', {'kind': 'card', 'ev': 'end', 'outcome': 'done'})
+
+    def git(self, *args):
+        return testenv.sh(self.bot, 'git', *args)
+
+    def put(self, rel, text):
+        f = self.bot / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(text)
+        return f
+
+    def stage(self, name, text):
+        return self.put(f'sessions/{self.item}/runbooks/{name}', text)
+
+    def in_git(self, rel):
+        return common.git(self.bot, 'cat-file', '-e', f'HEAD:{rel}')[0]
+
+    def notes(self):
+        return agent.tick(self.bot, 'card-agent')[1]
+
+    def told(self):
+        return [n for n in agent.load(self.bot, 'card-agent', 'notices').values() if 'promoted runbook' in n['text']]
+
+    def test_a_runbook_promoted_in_the_tick_is_in_its_commit_with_and_without_staged_front_matter(self):
+        self.stage('flows/refund.md', '---\nstatus: verified\n---\n' + self.FLOW)
+        self.stage('flows/checkout.md', self.FLOW)
+        self.stage('ledger.md', '---\nbasis: observed\n---\n- closes at midnight\n')
+        self.stage('billing.md', '- the export moved\n')
+        notes = self.notes()
+        for rel in (self.REL, 'runbooks/flows/checkout.md', 'runbooks/systems/ledger.md', 'runbooks/systems/billing.md'):
+            self.assertTrue(self.in_git(rel), (rel, notes))
+            self.assertTrue(any(f'promoted {rel}' in n for n in notes), notes)
+        self.assertEqual(self.git('status', '--porcelain', '--', 'runbooks', 'telemetry'), '')
+        self.assertFalse(any('not shared' in n for n in notes), notes)
+
+    def test_a_promoted_runbook_an_earlier_tick_left_untracked_is_picked_up_with_its_ledger(self):
+        self.stage('flows/refund.md', self.FLOW)
+        self.stage('billing.md', '- the export moved\n')
+        event.promote_runbooks(self.bot, self.item)
+        self.git('add', 'telemetry')
+        self.git('commit', '-q', '-m', 'the ledger alone')
+        run.slot_rows(self.lead, 'tracker', 'move', self.item, 'done')
+        self.tick()
+        self.assertTrue(self.in_git(self.REL))
+        self.assertIn('the export moved', self.git('show', 'HEAD:runbooks/systems/billing.md'))
+
+    def test_a_persons_unfinished_runbook_is_never_committed_or_named(self):
+        self.stage('flows/refund.md', self.FLOW)
+        self.put('runbooks/flows/draft.md', self.FLOW)
+        self.put('runbooks/systems/billing.md', '# billing\n\nhalf a sent\n')
+        notes = self.notes()
+        self.assertTrue(self.in_git(self.REL))
+        self.assertFalse(self.in_git('runbooks/flows/draft.md'))
+        self.assertEqual(self.git('show', 'HEAD:runbooks/systems/billing.md'), '# billing')
+        self.assertFalse(any('draft' in n or 'billing' in n for n in notes), notes)
+
+    def test_a_promotion_onto_a_persons_uncommitted_text_is_left_for_them_and_told_once(self):
+        for rel, base in (('runbooks/systems/billing.md', '# billing\n\nhalf a sent\n'), ('runbooks/systems/orders.md', '# orders, a draft\n')):
+            self.put(rel, base)
+            self.stage(Path(rel).name, '- a fact\n')
+        for _ in range(2):
+            notes = self.notes()
+            for rel in ('runbooks/systems/billing.md', 'runbooks/systems/orders.md'):
+                self.assertTrue(any(n.startswith(f'{rel}: promoted and not shared') for n in notes), notes)
+        self.assertNotIn('half a sent', self.git('show', 'HEAD:runbooks/systems/billing.md'))
+        self.assertFalse(self.in_git('runbooks/systems/orders.md'))
+        self.assertEqual(len(self.told()), 2)
+
+    def test_a_promoted_runbook_edited_before_it_was_shared_is_left_and_the_tick_says_so(self):
+        self.stage('flows/refund.md', self.FLOW)
+        event.promote_runbooks(self.bot, self.item)
+        f = self.bot / self.REL
+        f.write_text(f.read_text() + 'a note to self\n')
+        self.assertTrue(any('not shared' in n for n in self.notes()))
+        self.assertFalse(self.in_git(self.REL))
+
+    def test_an_edit_to_a_runbook_already_shared_is_the_persons_and_nothing_is_said(self):
+        self.stage('flows/refund.md', self.FLOW)
+        self.tick()
+        f = self.bot / self.REL
+        f.write_text(f.read_text() + 'a note to self\n')
+        self.assertFalse(any('not shared' in n for n in self.notes()))
+        self.assertNotIn('a note to self', self.git('show', f'HEAD:{self.REL}'))
+
+    def test_two_promotions_onto_one_runbook_are_shared_together(self):
+        self.stage('billing.md', '- first\n')
+        event.promote_runbooks(self.bot, self.item)
+        self.stage('billing.md', '- second\n')
+        self.tick()
+        shared = self.git('show', 'HEAD:runbooks/systems/billing.md')
+        self.assertIn('- first', shared)
+        self.assertIn('- second', shared)
+
+    def test_a_runbook_git_ignores_or_a_link_never_stops_the_agents_own_commit_and_is_said(self):
+        self.stage('flows/refund.md', self.FLOW)
+        self.stage('flows/checkout.md', self.FLOW)
+        event.promote_runbooks(self.bot, self.item)
+        self.put('.gitignore', '.trampo/state/\nrunbooks/flows/refund.md\n')
+        link = self.bot / 'runbooks/flows/checkout.md'
+        link.rename(self.bot / 'elsewhere.md')
+        link.symlink_to(self.bot / 'elsewhere.md')
+        notes = self.notes()
+        self.assertEqual(len([n for n in notes if 'promoted and not shared' in n]), 2, notes)
+        self.assertTrue(self.in_git('sessions/agents/card-agent.json'))
+        self.assertFalse(self.in_git(self.REL))
+
+    def test_a_ledger_line_that_names_another_file_never_makes_the_agent_commit_it(self):
+        for n, rel in enumerate(('notes.md', 'runbooks/../notes.md', 'runbooks/README.md')):
+            f = self.put(rel, 'x\n')
+            common.append(self.bot, 'w1', {'ev': 'write', 'path': rel, 'prev_sha': '', 'text': f.read_text(), 'note': f'runbook promotion: {n}'})
+        self.put('runbooks/flows/draft.md', 'x\n')
+        common.append(self.bot, 'w1', {'ev': 'write', 'path': 'runbooks/flows/draft.md', 'prev_sha': '', 'text': 'x\n', 'note': 'a journal write'})
+        self.tick()
+        self.assertEqual([r for r in ('notes.md', 'runbooks/README.md', 'runbooks/flows/draft.md') if self.in_git(r)], [])
+
+    def test_a_malformed_ledger_line_never_stops_the_tick_and_its_runbook_is_held_and_named(self):
+        whole = {'sid': 'w1', 'ts': '2026-01-05T09:00:00Z', 'ev': 'write', 'prev_sha': '', 'text': 'x\n', 'note': 'runbook promotion: x'}
+        lines, rels = [{'ev': 'start', 'subject': self.item, 'ts': '2099-01-05T09:00:00Z'}], []
+        for field in ('sid', 'ts', 'prev_sha', 'text'):
+            for bad in ('gone',) if field == 'ts' else ('gone', 7, ['x']):
+                rel = f'runbooks/flows/f{len(rels)}.md'
+                self.put(rel, 'x\n')
+                rels.append(rel)
+                line = {**whole, 'path': rel, field: bad}
+                lines.append({k: v for k, v in line.items() if v != 'gone'})
+        self.put('telemetry/events/odd.jsonl', ''.join(json.dumps(l) + '\n' for l in lines))
+        self.stage('flows/refund.md', self.FLOW)
+        notes = self.notes()
+        self.assertTrue(self.in_git('sessions/agents/card-agent.json'))
+        self.assertTrue(self.in_git(self.REL), notes)
+        for rel in rels:
+            self.assertFalse(self.in_git(rel), rel)
+            self.assertTrue(any(n.startswith(f'{rel}: promoted and not shared') for n in notes), (rel, notes))
+
+    def test_a_new_hold_on_a_runbook_is_told_after_the_first_was_resolved_and_an_edit_to_a_held_one_is_not(self):
+        rel = 'runbooks/systems/billing.md'
+        for n, ticked_between in enumerate((True, False, False), 1):
+            self.put(rel, f'# billing\n\ndraft {n}\n')
+            self.stage('billing.md', f'- fact {n}\n')
+            self.tick()
+            f = self.bot / rel
+            f.write_text(f.read_text() + 'more\n')
+            self.tick()
+            self.assertEqual(len(self.told()), n)
+            self.git('add', rel)
+            self.git('commit', '-q', '-m', 'a person settles it')
+            if ticked_between:
+                self.tick()
+
+    def test_the_same_hold_met_again_after_it_was_resolved_is_told_again(self):
+        self.stage('flows/refund.md', self.FLOW)
+        event.promote_runbooks(self.bot, self.item)
+        f, away = self.bot / self.REL, self.bot / 'elsewhere.md'
+        for n in (1, 2):
+            f.rename(away)
+            f.symlink_to(away)
+            self.tick()
+            self.tick()
+            self.assertEqual(len(self.told()), n)
+            f.unlink()
+            away.rename(f)
+            self.tick()
+
+    def test_a_promotion_onto_a_shared_runbook_with_other_line_endings_is_shared(self):
+        (self.bot / 'runbooks/systems/billing.md').write_bytes(b'# billing\r\n\r\n- old\r\n')
+        self.git('commit', '-q', '-am', 'other line endings')
+        self.stage('billing.md', '- the export moved\n')
+        notes = self.notes()
+        self.assertIn('the export moved', self.git('show', 'HEAD:runbooks/systems/billing.md'), notes)
+        self.assertNotIn(b'\r', (self.bot / 'runbooks/systems/billing.md').read_bytes())
+
+    def test_a_commit_a_hook_refuses_is_said_and_the_next_tick_shares_the_runbook(self):
+        self.stage('flows/refund.md', self.FLOW)
+        hook = self.bot / '.git/hooks/pre-commit'
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text('#!/bin/sh\nexit 1\n')
+        hook.chmod(0o755)
+        self.assertTrue(any(n.startswith(f'{self.REL}: promoted and not shared') for n in self.notes()))
+        hook.unlink()
+        self.tick()
+        self.assertTrue(self.in_git(self.REL))
 
 
 class NeverList(World):

@@ -713,7 +713,7 @@ STAGED_MAX = 64 * 1024
 
 def card_sid(ws, item, events=None):
     events = load_events(ws)[0] if events is None else events
-    return next((e['sid'] for e in reversed(events) if e.get('ev') == 'start' and e.get('subject') == item), f'runbooks-{item}')
+    return next((e['sid'] for e in reversed(events) if e.get('sid') and e.get('ev') == 'start' and e.get('subject') == item), f'runbooks-{item}')
 
 
 def staged_file(dfd, name):
@@ -791,6 +791,8 @@ def new_runbook(name, item, day, text):
             f'\n## From {item} ({day})\n\n{text.strip()}\n')
 
 
+PROMOTION = 'runbook promotion: '
+PROMOTED_FILE = re.compile(r'runbooks/(?:systems|flows)/\w[\w.-]*\.md')
 STEERS = re.compile(r'(?mi)^[\s>*`-]*(?:#+\s*production\s+watch\b|(?:run|timeout|action|security|query|threshold)\s*:)')
 
 
@@ -809,19 +811,19 @@ def promote_runbooks(ws, item):
     """Promote what a card staged in sessions/<item>/runbooks/ from outside the worker's sandbox and only once the card's
     session has ended, once per content, as a journal write in the ledger: a system file is appended under a dated heading,
     or created when the system has no runbook; a flow under flows/ is created when it has none and passes the health check,
-    never touched when it has. The promoter writes a new file's front matter. (promoted paths, refusals)"""
-    ws, promoted, refused = Path(ws), [], []
+    never touched when it has. The promoter writes a new file's front matter. (promoted paths, {path: note}, refusals)"""
+    ws, promoted, notes, refused = Path(ws), [], {}, []
     events = load_events(ws)[0]
     sid = card_sid(ws, item, events)
     if not any(e.get('ev') == 'end' and e.get('sid') == sid for e in events):
-        return promoted, refused
+        return promoted, notes, refused
     done = {e.get('note') for e in events if e.get('ev') == 'write'}
     day = datetime.now(timezone.utc).strftime('%Y-%m-%d')
     for name, text, why in staged(ws, item):
         rel = f'sessions/{item}/runbooks/{name}'
         dest = f'runbooks/{"" if name.startswith("flows/") else "systems/"}{name}'
         target = ws / dest
-        if text is not None and (not text.strip() or f'runbook promotion: {rel} {sha(text)}' in done):
+        if text is not None and (not text.strip() or f'{PROMOTION}{rel} {sha(text)}' in done):
             continue
         # a worker may have read untrusted item text: what it stages may add facts, never steer how a runbook is trusted,
         # so its own front matter is dropped and the promoter writes the one a new file gets
@@ -862,12 +864,75 @@ def promote_runbooks(ws, item):
                       'It stays staged for a person to judge.', f'{rel} {why}')
             continue
         try:
-            journal_write(ws, sid, dest, new, extra={'note': f'runbook promotion: {rel} {sha(text)}', 'subject': item})
+            journal_write(ws, sid, dest, new, extra={'note': f'{PROMOTION}{rel} {sha(text)}', 'subject': item})
         except OSError:
             # a worker's own close runs in its sandbox, where the runbooks are not writable: the tick or the controller promotes
             break
-        promoted.append(dest + (' (staged front matter dropped: the promoter writes its own)' if dropped else ''))
-    return promoted, refused
+        promoted.append(dest)
+        if dropped:
+            notes[dest] = 'staged front matter dropped: the promoter writes its own'
+    return promoted, notes, refused
+
+
+def promotions_said(promoted, notes):
+    return [f'promoted {p}' + (f' ({notes[p]})' if p in notes else '') for p in promoted]
+
+
+def newlines(text):
+    return text.replace('\r\n', '\n').replace('\r', '\n')
+
+
+def unshared_promotions(ws):
+    """({path: ledger files} for runbooks only promotions changed since HEAD, {path: (why, text id)} for the rest)."""
+    ws, writes, ours, held = Path(ws), {}, {}, {}
+    if storage_of(ws) != 'git':
+        return ours, held
+    for e in load_events(ws)[0]:
+        if e.get('ev') == 'write' and str(e.get('note')).startswith(PROMOTION) and PROMOTED_FILE.fullmatch(str(e.get('path'))):
+            made = writes.setdefault(e['path'], [])
+            made += [e] if all(isinstance(e.get(k), str) for k in ('sid', 'ts', 'text', 'prev_sha')) and SID_RE.fullmatch(e['sid']) else []
+    tracked, changed = (common.git(ws, *args, '-z', 'HEAD', '--', 'runbooks')
+                        for args in (('ls-tree', '-r', '--name-only'), ('diff', '--relative', '--name-only')))
+    in_head = set(tracked[1].split('\0'))
+    clean = in_head - set(changed[1].split('\0')) if changed[0] else set()
+    for rel, made in writes.items():
+        if rel in clean or not os.path.lexists(ws / rel):
+            continue
+        why, ledgers = path_problem(ws, rel) and 'it is or passes through a link', set()
+        if not why:
+            why, ledgers = promoted_whole(ws, rel, made, rel in in_head)
+        if not why and rel not in in_head and common.git(ws, 'check-ignore', '-q', '--', rel)[0]:
+            why = 'git ignores it'
+        if why:
+            held[rel] = why, sha(made[-1]['text']) if made else ''
+        elif ledgers:
+            ours[rel] = ledgers
+    return ours, held
+
+
+def promoted_whole(ws, rel, made, in_head):
+    """(why disk is not HEAD plus promotions alone, their ledgers); (None, empty) when there is nothing to commit."""
+    import subprocess
+    import prepush
+    try:
+        now = sha(newlines((ws / rel).read_text(encoding='utf-8')))
+        before = sha(newlines(prepush.at(ws, 'HEAD', f'./{rel}')) if in_head else None)
+    except (OSError, UnicodeDecodeError, subprocess.SubprocessError):
+        return 'it could not be read', set()
+    steps, ledgers = {sha(newlines(e['text'])): e for e in made}, set()
+    if now == before:
+        return None, ledgers
+    while now != before and now in steps:
+        step = steps.pop(now)
+        now = step['prev_sha']
+        ledgers.add(ws / 'telemetry' / 'events' / f'{step["sid"]}.jsonl')
+    if now == before:
+        return None, ledgers
+    committed = common.git(ws, 'log', '-1', '--format=%ct', '--', rel)[1]
+    # a promotion already in git leaves only a person's own edit here
+    if in_head and made and (sha(newlines(made[-1]['text'])) == before or int(committed or 0) > (epoch(made[-1]['ts']) or 0)):
+        return None, set()
+    return 'it holds text no promotion wrote', set()
 
 
 def told_once(ws, key, text, research=''):
@@ -910,9 +975,9 @@ def close_session(ws, a):
         sys.exit(why)
     emit(ws, emit_args(sid=sid, kind=kind, ev='end', outcome=a.outcome, goal_met=a.goal_met, fp=a.fp, prior=a.prior, note=a.note))
     active_file(ws, a.session).unlink(missing_ok=True)
-    promoted, refused = promote_runbooks(ws, subject) if card_done else ([], [])
+    promoted, notes, refused = promote_runbooks(ws, subject) if card_done else ([], {}, [])
     flag = qa_flag(ws, subject) if card_done else None
-    said = [f'promoted {p}' for p in promoted] + [f'not promoted: {r}' for r in refused] + ([warn] if warn else []) + ([flag] if flag else [])
+    said = promotions_said(promoted, notes) + [f'not promoted: {r}' for r in refused] + ([warn] if warn else []) + ([flag] if flag else [])
     return f'closed {sid} ({a.outcome}).{tags}' + ''.join(f'\n{s}' for s in said)
 
 
