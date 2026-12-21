@@ -259,6 +259,33 @@ def listed(cfg, key):
     return [str(v) for v in value] if isinstance(value, list) else []
 
 
+# the files hooks.secret_path calls secret, as sandbox globs; test_secretsandbox keeps the two in step
+SECRET_GLOBS = ('.env', '.env.*', '*.settings.json', '.claude/settings.json', '.claude/settings.local.json',
+                '.claude/**/settings.json', '.claude/**/settings.local.json', '.pi/settings.json', '.pi/settings.local.json',
+                '.pi/**/settings.json', '.pi/**/settings.local.json')
+
+
+def secret_globs(root):
+    """The secret files under `root`, as absolute sandbox paths with no wildcard before the root, which Linux needs."""
+    root = str(root).rstrip('/')
+    return [*(f'{root}/{g}' for g in SECRET_GLOBS), *(f'{root}/**/{g}' for g in SECRET_GLOBS)]
+
+
+# the names hooks.secret_path leaves readable inside `.env.*`; the sandbox's allowRead re-opens a path its denyRead holds
+EXAMPLE_NAMES = ('.env.example', '.env.sample')
+
+
+def example_globs(root):
+    root = str(root).rstrip('/')
+    return [*(f'{root}/{n}' for n in EXAMPLE_NAMES), *(f'{root}/**/{n}' for n in EXAMPLE_NAMES)]
+
+
+def secret_reads(root):
+    """`secret_globs` as Read rules, which match the gitignore way, so a glob character in the root is taken as it is."""
+    root = re.sub(r'([\\\[\]*?])', r'\\\1', str(root).rstrip('/'))
+    return [f'Read(/{root}/{g})' for g in (*SECRET_GLOBS, *(f'**/{g}' for g in SECRET_GLOBS))]
+
+
 def chosen_parts(cfg):
     """The parts a workspace lists, by part name: `parts:`, or while it names none the older `modes:`, which named
     modes without their `mode-` prefix. An empty `parts:` beside a filled `modes:` is a copy of the seed's line, not a
