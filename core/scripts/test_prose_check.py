@@ -62,6 +62,15 @@ class Blocks(unittest.TestCase):
         self.assertEqual(found(f'"""{"a" * prose.WIDTH}"""\n'), [])
 
 
+    def test_a_module_docstring_its_own_module_uses_is_output_and_not_prose(self):
+        usage = '"""Do it.\n  x.py go"""\n'
+        for use in ('print(__doc__)', 'def main():\n    sys.exit(__doc__)', 'P(description=__doc__.split("\\n")[0])'):
+            self.assertEqual(found(f'{usage}{use}\n'), [], use)
+        for other in ('print(main.__doc__)', 'x = "__doc__"', '# __doc__', '__doc__ = "a"'):
+            self.assertEqual(found(f'{usage}{other}\n'), [('docstring', '<module>', 2)], other)
+        self.assertEqual(found(f'{usage}print(__doc__)\n' + LONG_DOC), [('docstring', 'f', 3)])
+
+
 class Tree(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -144,6 +153,68 @@ class Check(Tree):
             self.write(source)
             [said] = prose.check(self.root)
             self.assertIn(prose.COMMAND, said)
+
+
+class Blame(Tree):
+    def two(self, first, second):
+        body = ''.join(''.join(f'    # {word}{n}\n' for n in range(lines)) + f'    x = {lines}\n'
+                       for word, lines in (first, second))
+        return f'def f():\n{body}'
+
+    def test_the_comment_that_grew_is_named_and_not_the_one_reworded(self):
+        for a, b, grown in ((3, 2, 3), (2, 3, 4), (3, 3, 4), (5, 2, 4)):
+            for word in ('new', 'other', 'fresh', 'late'):
+                self.baselined(self.two(('a', a), ('b', b)))
+                self.write(self.two((word, a), ('b', grown)))
+                [said] = prose.check(self.root)
+                self.assertTrue(said.startswith(f'{AGENT}:{a + 3} '), said)
+                self.assertIn(f'from {b} lines to {grown}', said)
+
+    def test_the_first_comment_is_named_when_it_is_the_one_that_grew(self):
+        self.baselined(self.two(('a', 2), ('b', 3)))
+        self.write(self.two(('a', 3), ('new', 3)))
+        [said] = prose.check(self.root)
+        self.assertTrue(said.startswith(f'{AGENT}:2 '), said)
+
+    def test_when_it_cannot_tell_it_names_the_function_and_lists_every_candidate(self):
+        self.baselined(self.two(('a', 3), ('b', 1)))
+        self.write(self.two(('new', 3), ('other', 2)))
+        [said] = prose.check(self.root)
+        self.assertIn('in f', said)
+        self.assertIn('line 2 (3 lines)', said)
+        self.assertIn('line 6 (2 lines)', said)
+
+    def test_edits_that_all_fit_pass_in_any_order(self):
+        self.baselined(self.two(('a', 2), ('b', 3)))
+        self.write(self.two(('new', 3), ('other', 2)))
+        self.assertEqual(prose.check(self.root), [])
+
+
+class Unreadable(Tree):
+    def refused(self, *words):
+        for said in (prose.check(self.root), self.update()[1].splitlines()):
+            self.assertEqual(len(said), 1)
+            for word in words:
+                self.assertIn(word, said[0])
+
+    def test_a_syntax_error_is_one_line_with_its_place(self):
+        self.write('x = 1\ny = )\n')
+        self.refused(f'{AGENT}:2', 'cannot be parsed')
+
+    def test_a_byte_order_mark_is_one_line(self):
+        self.write('\ufeffx = 1\n')
+        self.refused(AGENT, 'byte-order mark')
+
+    def test_a_file_that_is_not_utf_8_is_one_line(self):
+        self.write('')
+        (self.root / AGENT).write_bytes(b'# \xff\n')
+        self.refused(AGENT, 'UTF-8')
+
+    def test_conflict_markers_in_the_baseline_are_one_line_and_stay_in_place(self):
+        self.write('x = 1\n')
+        self.write('<<<<<<< HEAD\n', prose.BASELINE)
+        self.refused(f'{prose.BASELINE}:1', 'take either side')
+        self.assertEqual((self.root / prose.BASELINE).read_text(), '<<<<<<< HEAD\n')
 
 
 class Update(Tree):

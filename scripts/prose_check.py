@@ -18,10 +18,16 @@ MODULE = '<module>'
 # scripts/deny-scan.sh reads twelve digits in a row as an account id
 LETTERS = str.maketrans('0123456789abcdef', 'abcdefghijklmnop')
 DEFS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+COUNTED = f'Each {WIDTH} characters count as a line.'
+USAGE = 'Usage text that the module prints with __doc__ is not counted. '
 DO = 'delete it, rename the code so it needs no comment, or move the fact to docs/ and keep one line'
 
 Block = namedtuple('Block', 'path owner kind lines text at')
-Match = namedtuple('Match', 'kept added spare')
+Match = namedtuple('Match', 'kept over spare')
+
+
+class Unreadable(Exception):
+    pass
 
 
 def is_test(path):
@@ -35,10 +41,16 @@ def measured(path, owner, kind, rows, span, at):
     return Block(path, owner, kind, span + wrapped, text, at)
 
 
+def prints_its_docstring(tree):
+    return any(isinstance(n, ast.Name) and n.id == '__doc__' and isinstance(n.ctx, ast.Load) for n in ast.walk(tree))
+
+
 def docstrings(path, tree):
+    usage = tree if prints_its_docstring(tree) else None
+
     def walk(node, owner):
         first = node.body[0] if isinstance(node, (ast.Module, *DEFS)) and node.body else None
-        if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+        if node is not usage and isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
             doc = first.value
             yield measured(path, owner or MODULE, 'docstring', doc.value.split('\n'),
                            doc.end_lineno - doc.lineno + 1, doc.lineno)
@@ -75,72 +87,128 @@ def comments(path, source, tree):
 
 
 def blocks(path, source):
-    tree = ast.parse(source, path)
+    if source.startswith('\ufeff'):
+        raise Unreadable(f'{path} starts with a byte-order mark: save it as plain UTF-8.')
+    try:
+        tree = ast.parse(source, path)
+    except SyntaxError as e:
+        raise Unreadable(f'{path}:{e.lineno or 1} cannot be parsed: {e.msg}. Fix it and run the check again.') from e
     return [b for b in (*docstrings(path, tree), *comments(path, source, tree)) if b.lines > 1]
+
+
+def source_of(root, f):
+    try:
+        return f.read_text(encoding='utf-8')
+    except UnicodeDecodeError as e:
+        raise Unreadable(f'{f.relative_to(root).as_posix()} is not UTF-8: save it as plain UTF-8.') from e
 
 
 def scan(root):
     files = {f for folder in FOLDERS for top in root.glob(folder) for f in top.rglob('*.py') if not is_test(f)}
-    return sorted(b for f in files for b in blocks(f.relative_to(root).as_posix(), f.read_text(encoding='utf-8')))
+    return sorted((b for f in files for b in blocks(f.relative_to(root).as_posix(), source_of(root, f))), key=place)
+
+
+def owner_of(b):
+    return b.path, b.owner, b.kind
+
+
+def place(b):
+    return *owner_of(b), b.at
 
 
 def load(root):
     f = root / BASELINE
-    rows = f.read_text(encoding='utf-8').splitlines() if f.is_file() else []
-    return [Block(path, owner, kind, int(lines), text, 0) for path, owner, kind, lines, text in map(str.split, rows)]
+    rows = [r.split() for r in f.read_text(encoding='utf-8').splitlines()] if f.is_file() else []
+    for n, row in enumerate(rows, 1):
+        if len(row) != 5 or not row[3].isdecimal():
+            raise Unreadable(f'{BASELINE}:{n} is not an entry. On a merge conflict, take either side and run: {COMMAND}')
+    return [Block(path, owner, kind, int(lines), text, 0) for path, owner, kind, lines, text in rows]
 
 
 def save(root, found):
     f = root / BASELINE
     f.parent.mkdir(parents=True, exist_ok=True)
-    f.write_text(''.join(f'{b.path} {b.owner} {b.kind} {b.lines} {b.text}\n' for b in sorted(found)), encoding='utf-8')
+    f.write_text(''.join(f'{b.path} {b.owner} {b.kind} {b.lines} {b.text}\n' for b in sorted(found, key=place)),
+                 encoding='utf-8')
+
+
+def fitted(mine, entries):
+    left, pairs = sorted(entries, key=lambda e: e.lines), []
+    for b in sorted(mine, key=lambda b: b.lines):
+        entry = next((e for e in left if b.lines <= e.lines), None)
+        if entry is None:
+            return None
+        left.remove(entry)
+        pairs.append((b, entry))
+    return pairs
 
 
 def matched(found, entries):
-    left, spare, kept = sorted(found, key=lambda b: b.lines), sorted(entries, key=lambda e: e.lines), []
-    same = lambda *names: lambda b, e: all(getattr(b, n) == getattr(e, n) for n in names)
-    for fits in (same('kind', 'text', 'lines', 'path', 'owner'), same('kind', 'text', 'lines', 'path'),
-                 same('kind', 'text', 'lines'), lambda b, e: same('kind', 'path', 'owner')(b, e) and b.lines <= e.lines):
-        added = []
-        for b in left:
-            entry = next((e for e in spare if fits(b, e)), None)
+    left, spare, kept, over = sorted(found, key=place), list(entries), [], []
+    for names in (('path', 'owner'), ('path',), ()):
+        for b in list(left):
+            entry = next((e for e in spare if all(getattr(b, n) == getattr(e, n)
+                                                  for n in ('text', 'kind', 'lines', *names))), None)
             if entry:
                 spare.remove(entry)
+                left.remove(b)
                 kept.append((b, entry))
-            else:
-                added.append(b)
-        left = added
-    return Match(kept, sorted(left, key=lambda b: (b.path, b.at)), sorted(spare))
+    for owner in sorted({owner_of(b) for b in left}):
+        mine = [b for b in left if owner_of(b) == owner]
+        allowed = [e for e in spare if owner_of(e) == owner]
+        pairs = fitted(mine, allowed)
+        if pairs is None:
+            over.append((mine, allowed))
+        else:
+            kept += pairs
+        used = allowed if pairs is None else [e for _, e in pairs]
+        for e in used:
+            spare.remove(e)
+    return Match(kept, sorted(over, key=lambda group: (group[0][0].path, group[0][0].at)), spare)
 
 
 def refusals(match):
-    shorter = {(e.path, e.owner, e.kind): e.lines for e in match.spare}
-    for b in match.added:
-        was = shorter.get((b.path, b.owner, b.kind))
-        said = (f'grew from {was} lines to {b.lines}: cut it back to {was}, or move the fact to docs/' if was else
-                f'has {b.lines} lines, and a new one may have 1: {DO}')
-        yield f'{b.path}:{b.at} the {b.kind} in {b.owner} {said}. Each {WIDTH} characters count as a line.'
+    for mine, allowed in match.over:
+        path, owner, kind = owner_of(mine[0])
+        sizes = [e.lines for e in allowed]
+        if len(mine) == 1 and sizes:
+            sizes = [max(sizes)]
+        if sizes and len(sizes) != len(mine):
+            places = ', '.join(f'line {b.at} ({b.lines} lines)' for b in mine)
+            yield (f'{path} in {owner}, at least one {kind} is new or grew: {places}. {BASELINE} allows '
+                   f'{", ".join(map(str, sizes))} lines there. For the new or longer one: {DO}. {COUNTED}')
+            continue
+        for b, was in zip(mine, sizes or [1] * len(mine)):
+            if b.lines > was:
+                said = (f'grew from {was} lines to {b.lines}: cut it back to {was}, or move the fact to docs/' if sizes else
+                        f'has {b.lines} lines, and a new one may have 1: {DO}')
+                usage = USAGE if (owner, kind) == (MODULE, 'docstring') else ''
+                yield f'{path}:{b.at} the {kind} in {owner} {said}. {usage}{COUNTED}'
 
 
-def check(root):
-    match = matched(scan(root), load(root))
-    grown = {(b.path, b.owner, b.kind) for b in match.added}
+def report(match):
     allows = lambda e: f'{e.path} {e.owner}: {BASELINE} allows a {e.kind} of {e.lines} lines'
     slack = [f'{allows(e)}, the code has {b.lines}. Run: {COMMAND}' for b, e in match.kept if b.lines < e.lines]
-    gone = [f'{allows(e)} that is gone. Run: {COMMAND}. If you renamed or moved the code and edited the {e.kind} too, '
-            'put the new path and name on that line instead' for e in match.spare
-            if (e.path, e.owner, e.kind) not in grown]
+    gone = [f'{allows(e)} that is gone or is printed as usage text. Run: {COMMAND}. If you renamed or moved the code and '
+            f'edited the {e.kind} too, put the new path and name on that line instead' for e in match.spare]
     return [*refusals(match), *slack, *gone]
+
+
+def check(root, update=False):
+    try:
+        match = matched(scan(root), load(root))
+        if update and not match.over:
+            save(root, [b for b, _ in match.kept])
+            return []
+        return report(match)
+    except Unreadable as e:
+        return [str(e)]
 
 
 def main(argv=None, root=ROOT):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--update', action='store_true', help='drop and lower baseline entries; it never adds or raises one')
-    if p.parse_args(argv).update:
-        match = matched(scan(root), load(root))
-        if not match.added:
-            save(root, [b for b, _ in match.kept])
-    problems = check(root)
+    problems = check(root, p.parse_args(argv).update)
     print('\n'.join(problems) or 'OK')
     return 1 if problems else 0
 
