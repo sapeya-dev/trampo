@@ -68,6 +68,57 @@ class Case(unittest.TestCase):
         self.put(f'.trampo/state/ask/{profile}.jsonl', ''.join(json.dumps(e) + '\n' for e in events))
 
 
+class SubjectOfTheCommand(Case):
+    YES = ('human', 'yes, send refund-letter')
+
+    def test_a_subject_named_only_where_the_output_goes_is_not_what_the_command_runs_for(self):
+        for tail in ('> refund-letter.log', '2>refund-letter.log', '&> sessions/refund-letter/log', '>> "refund-letter.log"', '>refund-letter 2>&1',
+                     '2>&1 | tee refund-letter.log'):
+            with self.subTest(tail):
+                self.assertIn('names no refund-letter', self.bash(f'./deliver.sh sessions/price-list/reply.txt {tail}', self.YES) or '')
+        self.assertIn('names no refund-letter', self.bash('> refund-letter ./deliver.sh sessions/price-list/reply.txt', self.YES) or '')
+
+    def test_a_subject_the_command_names_counts_whatever_its_redirects(self):
+        for command in (SEND + ' 2>&1', SEND + ' > price-list.log', '2>err.txt ' + SEND, './deliver.sh < sessions/refund-letter/reply.txt',
+                        './deliver.sh -m "price-list -> refund-letter"', SEND + ' 2>&1 | head', 'echo a > b; ' + SEND):
+            with self.subTest(command):
+                self.assertIn('needs a yes for refund-letter from', self.bash(command, ('human', 'please draft it')) or '')
+        self.assertIsNone(self.bash(SEND + ' > price-list.log 2>&1', self.YES))
+
+    def test_a_yes_for_one_subject_does_not_cover_a_second_command_on_the_line(self):
+        for command in (f'{SEND}; ./deliver.sh sessions/price-list/reply.txt', f'{SEND} && ./deliver.sh sessions/price-list/reply.txt > refund-letter'):
+            with self.subTest(command):
+                self.assertIn('names no refund-letter', self.bash(command, self.YES) or '')
+        self.assertIsNone(self.bash(f'{SEND}; {SEND}', self.YES))
+
+    def test_a_redirect_inside_a_slot_call_does_not_hide_its_verb(self):
+        why = hooks.gated_why(self.ws, {'gated_commands': {'reply': r'slot\.py \S+ tracker reply'}},
+                              {'session_id': 'c1', 'cwd': str(self.ws)}, 'python3 slot.py . 2>err.txt tracker reply price-list')
+        self.assertIn('names no refund-letter', why or '')
+
+    def test_a_grant_is_not_met_by_a_target_that_only_takes_the_output(self):
+        granted = [{'title': 'x', 'problems': [], 'gate': 'send to client', 'expires': '', 'holder': ['any'], 'scope': ['sessions'],
+                    'target': 'sessions/refund-letter/reply.txt'}]
+        with mock.patch.object(approval, 'grants', return_value=granted):
+            self.assertIsNone(self.bash(SEND + ' 2>&1'))
+            self.assertIn('names no refund-letter', self.bash('./deliver.sh sessions/price-list/reply.txt > sessions/refund-letter/reply.txt') or '')
+
+    def test_a_proposal_is_named_by_the_option_whatever_stands_between(self):
+        self.put('proposals/2026-01-05-tone.md', 'target: memory/x.md\n')
+        for command in ('event.py journal --approval 2>err.txt proposals/2026-01-05-tone.md', 'event.py journal --approval proposals/2026-01-05-tone.md>out.txt',
+                        'event.py journal --approval proposals/2026-01-05-tone.md)'):
+            with self.subTest(command):
+                self.assertIn('needs a yes for 2026-01-05-tone from', self.bash(('(' if command.endswith(')') else '') + 'python3 core/scripts/' + command,
+                                                                                    ('human', 'go on')) or '')
+
+    def test_a_close_without_qa_is_seen_with_a_redirect_between_the_option_and_its_value(self):
+        with mock.patch.object(event, 'qa_verdict', return_value=(None, 'SKIPPED')):
+            for command in ('--outcome done 2>&1', '--outcome 2>err.txt done', '> done --outcome=done', '--outcome done>x', '--outcome done)'):
+                with self.subTest(command):
+                    self.assertIn('needs a yes for refund-letter from', self.bash(('(' if command.endswith(')') else '') + f'python3 core/scripts/event.py close {command}',
+                                                                                  ('human', 'go on')) or '')
+
+
 class TypedYes(Case):
     def test_a_gated_command_waits_for_a_yes(self):
         why = self.bash(SEND, ('human', 'please draft the refund-letter reply'))

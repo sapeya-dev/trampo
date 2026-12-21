@@ -338,6 +338,9 @@ class AdoptedCommit(Case):
 
     def test_nothing_is_recorded_without_the_approvers_own_yes_naming_that_commit(self):
         self.assertIn('needs a yes', self.adopt(('human', 'please sort out that push')))
+        for command in (f'2>&1 {self.short}', f'{self.short} > 0123abcd', f'{self.short}>out.txt', f'> 0123abcd {self.short} 2>&1', f'{self.short})'):
+            self.assertIn(f'needs a yes for {self.short} from', self.adopt(('human', 'please sort it out'), commit=command))
+        self.assertIn('name the commit', self.adopt(('human', 'Yes, I approve commit 2>&1.'), commit='2>&1'))
         self.assertIn('needs a yes', self.adopt(('human', 'Yes, I approve commit 0123abcd.')))
         self.assertIn('not an approver', self.adopt(('human', f'Yes, I approve commit {self.short}.'), who='Sam Okoro'))
         self.assertEqual(self.records(), [])

@@ -69,7 +69,10 @@ Three things open a gate, and the assistant can write none of them.
 3. **A standing grant** in `memory/shared/grants.md`: gate, scope and holder required; target, ceiling, expiry and
    review date optional. It must name an approver and where they said yes.
 
-A gated command needs an open session and must name the session's subject: a yes is for one subject. When the hook
+A gated command needs an open session and must name the session's subject: a yes is for one subject. Each gated command
+on the line must name it, and a file its output goes to does not count. The approvals that read an item from a command (a
+validate, a merge, an adopted commit, a proposal, a close without QA) leave its redirects out, and a validate or merge whose
+review request cannot be read as one plain id is refused without asking for a yes. When the hook
 reads a yes it writes an `approve` line to the ledger with a hash of the message it read; `event.py approvals` lists
 them. Nothing else writes that line, and `event.py emit` refuses to.
 
