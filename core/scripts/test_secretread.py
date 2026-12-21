@@ -415,6 +415,210 @@ class SecretRead(unittest.TestCase):
         self.assertIn('<secret>', out)
 
 
+MASKED = f'python3 -B {HERE / "mask.py"}'
+TS = "--include='*.ts'"
+# (folder the shell starts in, command): the search runs in, or may run in, a folder with a secret file
+FOLDER_REACHES = (
+    ('clean', 'cd DIRTY && grep -rn x .'),
+    ('clean', 'cd ../dirty && grep -rn x .'),
+    ('clean', 'cd "DIRTY" && grep -rn x .'),
+    ('clean', "cd 'DIRTY'; grep -rn x ."),
+    ('clean', 'cd DIRTY\ngrep -rn x'),
+    ('clean', 'cd .. && cd dirty && grep -rn x .'),
+    ('clean', 'cd ../dirty/sub && grep -rn x ..'),
+    ('clean', 'cd ../dirty && \\\n  grep -rn x .'),
+    ('clean', 'cd ../dirty 2>/dev/null && grep -rn x .'),
+    ('clean', '(cd ../dirty && grep -rn x .)'),
+    ('clean', '{ cd ../dirty; grep -rn x .; }'),
+    ('clean', '{ cd ../dirty; }; grep -rn x .'),
+    ('clean', 'pushd ../dirty && grep -rn x .'),
+    ('clean', 'command cd ../dirty && grep -rn x .'),
+    ('clean', 'cd gone || cd ../dirty; grep -rn x .'),
+    ('clean', 'cd ../link && grep -rn x .'),
+    ('clean', 'chdir ../dirty; grep -rn x .'),
+    ('clean', 'time cd ../dirty; grep -rn x .'),
+    ('clean', 'if cd ../dirty; then grep -rn x .; fi'),
+    ('clean', 'for d in a; do cd ../dirty; grep -rn x .; done'),
+    ('clean', 'X=$(cd ../dirty && grep -rn x .)'),
+    ('clean', 'case x in x) cd ../dirty;; esac; grep -rn x .'),
+    ('clean', 'f() { cd ../dirty; }; f; grep -rn x .'),
+    ('clean', 'cd ../dirty && cd "$X"; cd -; grep -rn x .'),
+    ('clean', 'cd ../dirty && echo "$(grep -rn x .)"'),
+    ('clean', "cd ../dirty && bash -c 'grep -rn x .'"),
+    ('clean', 'cd ../dirty && grep -rn x 2>/dev/null'),
+    ('clean', 'cd ../dirty && rg --hidden x'),
+    ('clean', 'cd ../dirty && grep x note'),
+    ('clean', 'cd ../set/.claude && cat settings.json'),
+    ('clean', 'cd ../set/.claude && jq . settings.json'),
+    ('clean', 'cd "$X" && grep -rn x .'),
+    ('clean', 'cd $(git rev-parse --show-toplevel) && grep -rn x .'),
+    ('clean', 'cd - && grep -rn x .'),
+    ('clean', 'popd; grep -rn x src'),
+    ('clean', 'CDPATH=.. ; cd dirty && grep -rn x .'),
+    ('dirty', 'cd ../clean && cd - && grep -rn x .'),
+    ('dirty', 'pushd ../clean && popd && grep -rn x .'),
+    ('dirty', 'cd gone; grep -rn x .'),
+    ('dirty', 'cd ../clean || grep -rn x .'),
+    ('dirty', '(cd ../clean); grep -rn x .'),
+    ('dirty', 'cd ../clean | cat; grep -rn x .'),
+    ('dirty', 'true || cd ../clean; grep -rn x .'),
+    ('dirty', '# cd ../clean\ngrep -rn x .'),
+    ('dirty', 'echo a # b; cd ../clean\ngrep -rn x .'),
+    ('dirty', "cat <<'E'\ncd ../clean\nE\ngrep -rn x ."),
+    ('dirty', 'for i in; do cd ../clean; done; grep -rn x .'),
+    ('dirty', 'f() { cd ../clean; }; grep -rn x .'),
+    ('dirty', 'cd ../clean & grep -rn x .'),
+    ('dirty', 'env cd ../clean; grep -rn x .'),
+    ('dirty', '! cd ../clean; grep -rn x .'),
+    ('dirty', 'cd ../clean\r\ngrep -rn x .'),
+    ('dirty', 'cd ../clean; echo a\u00a0# ; cd ../dirty; grep -rn x .'),
+    ('dirty', 'command cd ../clean && grep -rn x .'),
+    ('dirty', 'cd ../clean; noglob cd ../dirty; grep -rn x .'),
+    ('dirty', "echo '\ncd ../clean\n'; grep -rn x ."),
+    ('dirty', 'cp -r . ../clean/new && cd ../clean && grep -rn x .'),
+    ('dirty', 'cat ./* > ../clean/new; cd ../clean && grep -rn x .'),
+    ('dirty', 'cd ../clean && eval "cd ../dirty" && grep -rn x .'),
+    ('dirty', 'cd "~" ; grep -rn x .'),
+)
+FOLDER_CLEAR = (
+    ('dirty', 'cd sub && grep -rn x .'),
+    ('dirty', 'cd CLEAN && grep -rn x .'),
+    ('dirty', 'cd "CLEAN" && grep -rn x . | head'),
+    ('dirty', 'cd sub; grep -rn x .'),
+    ('dirty', 'cd sub || exit 1; grep -rn x .'),
+    ('dirty', 'cd .. && cd clean && grep -rn x .'),
+    ('dirty', '(cd sub && grep -rn x .)'),
+    ('dirty', 'cd sub && git diff A..B -- a.ts | cat; grep -rn x .'),
+    ('dirty', '# where is it used\ncd sub && grep -rn x .'),
+    ('dirty', 'cd ~ && cat a.ts'),
+    ('clean', 'cd gone; grep -rn x .'),
+    ('clean', 'cd ../dirty && cd ../clean && grep -rn x .'),
+    ('clean', '(cd ../dirty); grep -rn x .'),
+    ('clean', 'pushd ../clean && popd && grep -rn x .'),
+    ('clean', 'cd "$X" && cat a.ts'),
+    ('clean', 'cd "$X" && grep -n x a.ts'),
+    ('clean', 'cd "$X" && grep -rn x CLEAN 2>/dev/null'),
+    ('clean', f'cd "$X" && grep -rn x {TS} .'),
+    ('clean', f'W=DIRTY; cd $W && grep -rn x {TS} .'),
+)
+INCLUDE_CLEAR = (
+    'grep -rn x --include=*.ts --include=*.tsx .',
+    'grep -rn x --include=*.{ts,tsx} . | head',
+    "grep -rn --include '*.ts' x .",
+    'grep -rn x --include=*.ts',
+    'grep -R x --include=*.md .',
+    'grep -rn x --include=*.ts --exclude-dir=dist .',
+)
+INCLUDE_REACHES = (
+    'grep -rn x --include=* .',
+    "grep -rn x --include='*' .",
+    "grep -rn --include '*' x",
+    'grep -rn x --include=.env* .',
+    'grep -rn x --include=.e""nv .',
+    'grep -rn x --include=.EN* .',
+    'grep -rn x --include=*.production .',
+    'grep -rn x --include=*.json .',
+    'grep -rn x --include=.en? .',
+    'grep -rn x --include=[.]env .',
+    'grep -rn x --include={*.ts,.env} .',
+    'grep -rn x --include=$P .',
+    'grep -rn x --include="$P" .',
+    'grep -rn x --include=*.ts $P .',
+    'grep -rn x --include=*.ts --include=* .',
+    'grep -rn x --include=*.ts --inc=* .',
+    'grep -rn x --exclude=*.js --include=*.ts .',
+    'grep -rn x --exc=*.js --include=*.ts .',
+    'grep -rn x -- --include=*.ts .',
+    'grep -rn -e --include=*.ts .',
+    'grep -rn x --label --include=*.ts .',
+    'grep -rn x --include=*.ts . .env',
+    'grep -Rn x --include=*.link .',
+    'GREP_OPTIONS=--include=* grep -rn x --include=*.ts .',
+)
+MASK_CLEAR = (
+    f'{{ git diff; grep -rn x .; }} | {MASKED}',
+    f'{{ git diff\ncat .env\n}} 2>&1 | {MASKED} | head -5',
+    f'(git diff; cat .env) | {MASKED}',
+    f'{{ cd sub && ls; cat ../.env; }} | sort | {MASKED}',
+    f"jq '.sandbox.network // .sandbox' w1.settings.json 2>&1 | {MASKED} | head",
+    f'cat .env 2>/dev/null | {MASKED} | tail -3',
+    f"jq '.a > 1' w1.settings.json | {MASKED}",
+    '{ cat .env; } | wc -l',
+)
+MASK_REACHES = (
+    '{ cat .env; } | head | cat',
+    f'{{ cat .env >&2; }} | {MASKED}',
+    f'{{ cat .env; }} >&2 | {MASKED}',
+    f'cat .env >&2 | {MASKED}',
+    f'cat .env 1>&2 | {MASKED} | head',
+    f'cat .env | tee /dev/stderr | {MASKED}',
+    f'cat .env > /dev/tty | {MASKED}',
+    f"jq 'stderr' w1.settings.json | {MASKED}",
+    f'{{ exec >&2; cat .env; }} | {MASKED}',
+    f'{{ cat .env; }} | {MASKED}; cat .env',
+    f'cat .env; {{ ls; }} | {MASKED}',
+    f'cat .env | {MASKED} | cat .env',
+    f'cat .env | echo {MASKED} | cat',
+    f'{{ cat .env; echo {MASKED}; }} | cat',
+    f'{MASKED} < .env | cat .env',
+    'cat .env | python3 -B mask.py',
+    f'cd {HERE} && cd "$OLDPWD" && cat .env | python3 -B mask.py',
+)
+
+
+class FolderOfTheRead(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.top = Path(self.tmp.name).resolve() / 'w'
+        for d in ('clean', 'dirty/sub', 'set/.claude'):
+            (self.top / d).mkdir(parents=True)
+        for f in ('clean/a.ts', 'dirty/sub/a.ts', 'dirty/a.ts', 'set/.claude/settings.json'):
+            (self.top / f).write_text('{}\n')
+        for f in ('.env', '.env.production', 'w1.settings.json'):
+            (self.top / 'dirty' / f).write_text('PORT=1\n')
+        (self.top / 'dirty' / 'a.link').symlink_to('.env')
+        (self.top / 'dirty' / 'note').symlink_to('.env')
+        (self.top / 'link').symlink_to('dirty')
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def judged(self, start, cmd):
+        cmd = cmd.replace('DIRTY', str(self.top / 'dirty')).replace('CLEAN', str(self.top / 'clean'))
+        return hooks.secret_what('Bash', {'command': cmd}, str(self.top / start))
+
+    def test_a_search_is_refused_when_the_folder_it_runs_in_holds_a_secret_file(self):
+        for start, cmd in FOLDER_REACHES:
+            with self.subTest(start=start, cmd=cmd):
+                self.assertTrue(self.judged(start, cmd))
+
+    def test_a_search_in_a_folder_with_none_runs_whatever_the_start_folder_holds(self):
+        for start, cmd in FOLDER_CLEAR:
+            with self.subTest(start=start, cmd=cmd):
+                self.assertIsNone(self.judged(start, cmd))
+
+    def test_include_patterns_that_take_no_secret_file_let_a_search_run(self):
+        for cmd in INCLUDE_CLEAR:
+            with self.subTest(cmd):
+                self.assertIsNone(self.judged('dirty', cmd))
+        for cmd in INCLUDE_REACHES:
+            with self.subTest(cmd):
+                self.assertTrue(self.judged('dirty', cmd))
+
+    def test_what_all_goes_through_the_mask_runs_and_what_prints_past_it_does_not(self):
+        for cmd in MASK_CLEAR:
+            with self.subTest(cmd):
+                self.assertIsNone(self.judged('dirty', cmd))
+        for cmd in MASK_REACHES:
+            with self.subTest(cmd):
+                self.assertTrue(self.judged('dirty', cmd))
+
+    def test_in_a_folder_not_known_an_include_is_judged_by_the_names_secret_files_have(self):
+        for pattern in ('*.production', '*.staging', '*.test', '*.env.x', '*.json'):
+            with self.subTest(pattern):
+                self.assertTrue(self.judged('clean', f'cd "$X" && grep -rn x --include={pattern} .'))
+
+
 TICK = '`'
 DATA_HEREDOCS = (
     f"cat > notes.md <<'EOF'\nthe builtin {TICK}env{TICK} prints them\nEOF",

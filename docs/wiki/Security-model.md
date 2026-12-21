@@ -145,7 +145,15 @@ A standing grant is a written entry in `memory/shared/grants.md` that opens a ga
   `--dereference-recursive`, `-d recurse`, `-drecurse` or `--directories=recurse` (and `--directories recurse`), and
   follows links for `-R` and `--dereference-recursive`; rg always walks, and counts a hidden file only with
   `--hidden`, `-.`, or `-u` given twice (`-uu`, `-u -u`, `--unrestricted` twice). rg's `-L` follows links and prints
-  matches, so it is not read as grep's quiet `-L`. A Grep glob is refused when it names a `.env` or settings file
+  matches, so it is not read as grep's quiet `-L`. A shell read is judged in the folder it runs in, after each `cd`,
+  `pushd` or `popd` in front of it, inside a `( )` or `{ }` group, and in the start folder again after a `( )` closes. The
+  start folder stays judged too when the line has a loop, a condition, a function, a heredoc, a substitution or a background
+  part, or when a program that may change files runs before the `cd`. When the folder cannot be worked out (`cd "$X"`,
+  `cd $(...)`, a first `cd -`), a recursive search is refused as if it could reach a secret file; a file read by name there
+  is judged by its name alone. `--include` patterns limit a recursive grep when each is made of letters, digits, `*` and
+  `{a,b}` and none takes a secret file's name. They are not counted beside `--exclude`, after `--`, or next to a word the
+  shell builds. Output counts as masked when every command that prints it feeds `mask.py`, as a stage or in a group, with
+  more stages after it or none; a command that prints past the pipe (`>&2`, `/dev/stderr`) is refused. A Grep glob is refused when it names a `.env` or settings file
   (`settings.local.json`, `*.settings.json`), and is otherwise matched against `.env` files only, so a broad glob such
   as `*.json` can reach a settings file; a Read or shell command naming one is still refused. A command substitution
   inside a heredoc body that is data (a quoted delimiter, fed to `cat`, `tee` or a commit message, on a line where
@@ -182,12 +190,21 @@ A standing grant is a written entry in `memory/shared/grants.md` that opens a ga
   - `rg -L` following a link that sits inside a walked folder, which the walk does not follow;
   - a secret file under `node_modules` or `.git`, which the walk skips;
   - a link swapped between the check and the run, as for every file check;
+  - a folder change the line hides: in `eval`, in a `trap`, in a script or a function defined elsewhere;
+  - a folder the line itself replaces before the `cd` (`rm -rf sub; ln -s ../other sub; cd sub && grep -r PORT .`), judged as
+    it stands before the run;
+  - a program other than grep and rg that reads a folder or a link without naming the file: `tar cf - .`,
+    `find . -exec cat {} +`, `cat notes` where `notes` links to a secret file;
+  - in a folder that cannot be worked out, `cat settings.json` when that folder is `.claude`, `rg` without `--hidden` over a
+    worker's settings file, and an `--include` that takes an unusual name, such as `*.ts` and `.env.ts`;
   - a shell search over more than 5000 folders, judged by what the walk saw (the Grep tool still refuses past the
     limit).
 - A false refusal the check keeps: text that only names a secret file, such as a grep pattern for the runtime's
   settings file or a script that mentions it, is refused as a read, since the check cannot tell that text from a real
   read. The way around: search with the Grep tool, give the pattern after `-e` in quotes or in a pattern file, and
   write a script that names the file with the file tool.
+- Another false refusal it keeps: a recursive search after a `cd` to a folder that cannot be worked out, where that folder
+  holds no secret file. The way around: name the folder, or add `--include`.
 - Another runtime that only reads `AGENTS.md` gets the rules as text and none of the hooks.
 
 ## The backstop each gated action must name

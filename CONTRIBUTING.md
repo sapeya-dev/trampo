@@ -14,7 +14,7 @@ repository.
    Update `CHANGELOG.md` in the same change: one plain line on what changes for a team.
 4. **Test first, and run every suite** from `core/scripts`: `python3 -B -m unittest discover -p 'test_*.py'`. `scripts/test.py` runs the same suites in parallel and is much faster.
 5. **Security paths are changed by maintainers.** The hooks and the checks they run (`core/hooks/`,
-   `core/scripts/hooks.py`, `shellread.py`, `approval.py`, `prepush.py`, `pushcheck.py`), the gate protocol
+   `core/scripts/hooks.py`, `shellread.py`, `shellwalk.py`, `approval.py`, `prepush.py`, `pushcheck.py`), the gate protocol
    (`core/protocols/gates.md`) and the seeds every workspace copies (`core/seeds/`) are the product's safety boundary.
    A pull request from outside that changes them is closed; open an issue that describes the problem instead.
 6. **Work from current main, and say how it was made.** Rebase on main before you open the pull request, and check the
