@@ -680,19 +680,50 @@ def item_hosts(run, item):
 DOMAIN = '## Domain values'
 
 
+OPEN_ANSWERS = ('tbc', 'tbd', 'to confirm', 'to be confirmed', 'assumed', 'unknown')
+
+
+def item_entries(run, item):
+    """The `<value>: <answer>` entries under the Domain values heading for the item, from every line that names it and the
+    lines indented under each."""
+    f = run.dir / 'readiness.md'
+    part = re.search(rf'(?ms)^{DOMAIN}\s*$(.*?)(?=^## |\Z)', f.read_text(encoding='utf-8') if f.is_file() else '')
+    said, depth = [], None
+    for line in (part.group(1) if part else '').splitlines():
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip())
+        named = re.fullmatch(r'\s*[-*]?\s*(\S+?):(?:\s+(.*))?', line.rstrip())
+        if named and named.group(1) == item:
+            depth = indent
+            said.append(named.group(2) or '')
+        elif depth is None or indent <= depth:
+            depth = None
+        elif re.match(r'\s*(?:[-*]\s|[^:;]+:(?:\s|$))', line):
+            said.append(re.sub(r'^\s*[-*]\s+', '', line))
+        else:
+            said[-1] += ' ' + line.strip()
+    # a semicolon or colon inside a URL separates nothing
+    return [e.strip() for text in said for e in re.split(r';(?=\s|$)', text) if e.strip()]
+
+
+def left_open(entry):
+    """Whether the entry's whole answer is a marker or nothing: the same word inside an answer is part of the answer."""
+    answer = re.sub(r'^[^:]*:(?!//)', '', entry, count=1).strip()
+    answer = re.sub(r'(?<=\S)(?:\s*[(\[][^()\[\]]*[)\]])+[\s.,*_]*$', '', answer)
+    return not answer.strip(' ?.,-') or ' '.join(re.sub(r'^\W+|\W+$', '', answer).lower().split()) in OPEN_ANSWERS
+
+
 def domain_problem(run, item):
     """Why the item's domain values are not settled in the run's readiness record, or None: a worker cannot ask what
     its criteria leave open, so each value is answered or defaulted there, or the item's line says none."""
-    f = run.dir / 'readiness.md'
-    part = re.search(rf'(?ms)^{DOMAIN}\s*$(.*?)(?=^## |\Z)', f.read_text(encoding='utf-8') if f.is_file() else '')
-    for line in (part.group(1) if part else '').splitlines():
-        m = re.fullmatch(r'\s*[-*]?\s*(\S+?):(?:\s+(.*))?', line.rstrip())
-        if m and m.group(1) == item and (m.group(2) or '').strip():
-            loose = UNSETTLED.search(m.group(2))
-            return (f'the domain values of {item} under {DOMAIN} still say "{loose.group(0)}": answer it in the readiness ask '
-                    'or state its default') if loose else None
-    return (f'sessions/{run.name}/readiness.md lists no domain values for {item} under {DOMAIN}: one line "- {item}: '
-            '<value>: <answer>; <value>: <answer>" for each value its criteria leave open, or "- {item}: none"')
+    entries = item_entries(run, item)
+    if not entries:
+        return (f'sessions/{run.name}/readiness.md lists no domain values for {item} under {DOMAIN}: one line "- {item}: '
+                f'<value>: <answer>; <value>: <answer>" for each value its criteria leave open, or "- {item}: none"')
+    loose = next((e for e in entries if left_open(e)), None)
+    return loose and (f'the domain values of {item} under {DOMAIN} leave "{shown(loose, 80)}" open: answer it in the readiness '
+                      'ask or state its default')
 
 
 PROBES = '## Probes'
