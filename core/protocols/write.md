@@ -65,7 +65,8 @@ and on a refused file type git would take. The session that sees a warning fixes
 ## Sharing
 
 - **storage: git.** Commit only your own paths, by name; then `scripts/sync.py <workspace>` sends them through a
-  throwaway worktree and moves the branch to origin's. Never pull, stash or rebase in a shared checkout. The stop
+  throwaway worktree and moves the branch to origin's. In a dispatched worker the script says one line and does nothing:
+  the controller shares a worker's commits. Never pull, stash or rebase in a shared checkout. The stop
   hook holds a turn that leaves a file it wrote with a file tool, its session ledger or a file one of its shell
   commands wrote uncommitted or unshared; the start hook syncs in the
   background, installs the pre-push hook, and says what the last sync set aside.

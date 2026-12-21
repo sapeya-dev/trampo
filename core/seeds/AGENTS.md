@@ -112,8 +112,8 @@ installed on the machine that ran setup; on another machine, use the `core` fold
   follow-up on a subject closed minutes ago resumes that subject's record instead of starting a second one.
 - Before a control-file change: `python3 -B <core>/scripts/approval.py check <file> "<the person's words>"` must
   say yes, and the commit carries `Approved-by:`.
-- Before you stop: commit your own paths, run `python3 -B <core>/scripts/sync.py .` and
-  `python3 -B <core>/scripts/doctor.py .`, and close or park the ledger.
+- Before you stop: commit your own paths, run `python3 -B <core>/scripts/sync.py .` (not in a dispatched worker:
+  the controller shares a worker's commits) and `python3 -B <core>/scripts/doctor.py .`, and close or park the ledger.
 
 ## Untrusted content
 
@@ -161,4 +161,5 @@ Short conversational answers need none of this. Name things, never their index; 
 
 Commit and share in the same turn, every turn that writes: the stop hook holds a turn that leaves your own files
 uncommitted or unshared. Commit only the paths you wrote, by name. Never pull, stash or rebase in a shared checkout;
-the sync script shares through a clean worktree. Another session's files are theirs.
+the sync script shares through a clean worktree. Another session's files are theirs. A dispatched worker
+commits in its own worktree and stops there: the controller shares a worker's commits.

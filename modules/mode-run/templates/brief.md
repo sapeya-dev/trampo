@@ -11,7 +11,8 @@ The files to read before anything else: the item's session record, `modes/card.m
 
 ## Rails
 - You cannot ask a person. Every answer you need is in the files above or it is a park.
-- You work in your own worktree and your own branch. A worker writes no outward state: no push, review request,
+- You work in your own worktree and your own branch. Commit there and never run `sync.py`: the controller shares your
+  commits. A worker writes no outward state: no push, review request,
   tracker or chat write, deploy, merge or release. Those are the controller's, done from three files in your record: a line
   `Commit: <id>` in `sessions/<item>/report.md`, your proof in `sessions/<item>/proof.md` (the card mode's proof
   template) and one question for a person in `sessions/<item>/ask.md` (the question on one line, `Risk:`, `Flagged:`, two or three lettered answers and `Recommended:`, each line at most 200 characters and no path, hash or state key in it). What the controller
