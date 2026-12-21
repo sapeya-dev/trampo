@@ -72,6 +72,7 @@ not.
 from the index; a flow marked verified with no replay record, or edited since; a step with no label, or traced from
 code with no stamp; a machine-local path; a system file with no `## Local` section; a drafted skill that depends on
 the workspace, or was added with no approver. `scripts/health.py <workspace>` runs the same checks alone.
+A flow a card staged is read by the same check before it is promoted, and one that fails stays staged.
 
 ## With the other parts
 
