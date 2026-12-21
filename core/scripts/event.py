@@ -794,16 +794,13 @@ def new_runbook(name, item, day, text):
 STEERS = re.compile(r'(?mi)^[\s>*`-]*(?:#+\s*production\s+watch\b|(?:run|timeout|action|security|query|threshold)\s*:)')
 
 
-QUOTED = re.compile(r'".*"')
-
-
 def flow_problems(name, text):
     """What the runbooks health check fails in this flow; a missing part or a broken check holds nothing back."""
     try:
         import doctor
         part = doctor.part_health('runbooks')
         return [said for level, said in part.file_problems(name, text) if level == 'FAIL'] if part else []
-    except Exception as e:
+    except (Exception, SystemExit) as e:
         print(f'{name} was not checked: the runbooks health check did not run ({shown(e)})', file=sys.stderr)
         return []
 
@@ -855,8 +852,8 @@ def promote_runbooks(ws, item):
             break
         if why:
             refused.append(f'{rel} {why}')
-            # a worker wrote the step's words, and the notice reaches a channel
-            reason = (f'the runbooks health check fails it: {QUOTED.sub("(quoted in the record)", failed[0])}' if failed else
+            # the check's message quotes what a worker wrote, and the notice reaches a channel
+            reason = (f'its flow {re.sub(r"[^a-zA-Z0-9_-]", "-", Path(name).stem)} fails the runbooks health check: see the close output' if failed else
                       'its flow already has a runbook, which a promotion never changes' if 'which exists' in why else
                       'it would change what a check runs or alerts on, which only a person writes' if 'only a person writes' in why else
                       'the runbook is not valid UTF-8, and a promotion never rewrites what it cannot read' if 'UTF-8' in why else

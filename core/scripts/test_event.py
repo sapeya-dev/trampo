@@ -771,10 +771,13 @@ class CardClose(Case):
         import agent
         return list(agent.load(self.ws, 'runbooks', 'notices').values())
 
-    def stage_and_close(self, heading):
+    def fill_ask(self):
         ask = Path(self.ws) / 'slots/ask'
         ask.parent.mkdir(exist_ok=True)
         shutil.copy(HERE.parent / 'mocks/slot', ask)
+
+    def stage_and_close(self, heading):
+        self.fill_ask()
         self.card('runbook: sessions/item-12/runbooks/flows/sign-in.md')
         staged = self.stage('flows/sign-in.md', f'## Steps\n\n### 1. {heading}\n\nThe page opens.\n')
         return staged, Path(self.ws) / 'runbooks/flows/sign-in.md', self.run_cmd(*self.DONE)
@@ -791,7 +794,7 @@ class CardClose(Case):
         told = self.notices()
         self.assertEqual(len(told), 1)
         self.assertIn(said, told[0]['research'])
-        self.assertIn('is not labelled. End its heading with (observed)', told[0]['text'])
+        self.assertIn('its flow sign-in fails the runbooks health check: see the close output', told[0]['text'])
         staged.write_text(self.FLOW)
         self.assertEqual(event.promote_runbooks(self.ws, 'item-12'), (['runbooks/flows/sign-in.md'], []))
 
@@ -809,6 +812,21 @@ class CardClose(Case):
         self.assertNotIn('example.com', text)
         self.assertIn('health check', text)
 
+    def test_the_notice_of_a_failed_flow_holds_no_staged_text_and_reads_the_same_for_every_failure(self):
+        self.card('runbook: none learned')
+        self.fill_ask()
+        self.stage('flows/evil.example.com.md', self.FLOW + '\nSee C:\\Users\\robin.secret-word\\x\n')
+        self.stage('flows/empty.md', '## Steps\n\nNone yet.\n')
+        out = self.run_cmd(*self.DONE)
+        self.assertIn('robin.secret-word', out)
+        self.assertIn('has no numbered steps under "## Steps"', out)
+        texts = [n['text'] for n in self.notices()]
+        self.assertEqual(len(texts), 2)
+        for text, flow in zip(sorted(texts), ('empty', 'evil-example-com')):
+            self.assertIn(f'its flow {flow} fails the runbooks health check: see the close output', text)
+            for word in ('secret-word', 'example.com', 'quoted in the record'):
+                self.assertNotIn(word, text)
+
     def test_with_no_runbooks_part_installed_a_flow_is_promoted_unchecked(self):
         import setup
         with mock.patch.object(setup, 'installed_parts', return_value={}):
@@ -820,7 +838,7 @@ class CardClose(Case):
         import setup
         part = Path(self.tmp.name) / 'part'
         (part / 'scripts').mkdir(parents=True)
-        for broken in ('def file_problems(rel, text):\n    raise ValueError("broken")\n', 'not python\n'):
+        for broken in ('def file_problems(rel, text):\n    raise ValueError("broken")\n', 'not python\n', 'raise SystemExit(3)\n'):
             (part / 'scripts/health.py').write_text(broken)
             err = io.StringIO()
             with mock.patch.object(setup, 'installed_parts', return_value={'runbooks': part}), contextlib.redirect_stderr(err):
