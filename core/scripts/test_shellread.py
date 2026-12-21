@@ -105,11 +105,24 @@ class Writes(unittest.TestCase):
 
     def test_a_long_line_of_repeated_program_names_is_read_in_time(self):
         import time
-        for program in ('curl ', 'wget ', 'cp ', 'tee ', 'sed -i ', 'curl -o', 'curl -sSLox ', 'wget -Ox '):
+        for program in ('curl ', 'wget ', 'cp ', 'tee ', 'sed -i ', 'curl -o', 'curl -sSLox ', 'wget -Ox ', 'c"url" -oa ', '"$(curl ',
+                        'eval c"url" ', "bash -c 'curl' "):
             cmd = program * (200_000 // len(program)) + self.P
             start = time.monotonic()
             sr.shell_write(cmd, NAMES)
             self.assertLess(time.monotonic() - start, 3, program)
+
+    def test_the_commands_of_a_line_are_read_as_bash_quotes_them(self):
+        for text, want in (('a "b c" d\\ e', [['a', 'b c', 'd e']]), ('a "x\\y\\$"', [['a', 'x\\y$']]), ("a $'b\\n' # c 'd\ne", [['a', 'b\n'], ['e']]),
+                           ('a "$(b "c")" d', [['b', 'c'], ['a', '$()', 'd']]), ('a > f 2>&1 b', [['a', '2', 'b']]), ('a > >(b) c', [['b'], ['a', 'c']]),
+                           ('a \\\nb; c', [['a', 'b'], ['c']]), ('a "open', [['a', 'open']])):
+            self.assertEqual(sr.commands(text), want, text)
+
+    def test_an_option_whose_value_starts_with_an_output_letter_names_no_output_file(self):
+        P = self.P
+        for cmd in (f'c"url" -H -o{P} https://x', f'c"url" -Ho{P} https://x', f'c"url" --output-dir {P} -O https://x', f'c"url" -d "a -o{P}" https://x'):
+            self.assertEqual(sr.downloads_spelled_out(cmd), '', cmd)
+        self.assertEqual(sr.downloads_spelled_out(f'c"url" -sSLo{P} https://x; w"get" -qO {P} https://x'), f'\ncurl -o {P}\nwget -o {P}')
 
     def test_curl_capital_o_names_no_file_and_wget_capital_o_does(self):
         self.assertFalse(self.w(f'curl -O https://x/{self.P}'))

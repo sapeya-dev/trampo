@@ -6,6 +6,7 @@ its text shows: a script file, a name built at run time, another language. The h
 the forms an assistant reaches for, and the boundary that holds is elsewhere (git's own pre-push hook, the health
 check). The known ways around are tests in test_shellread.py, class Ceilings, and a list in docs/decisions.md.
 """
+import functools
 import re
 import shlex
 
@@ -364,11 +365,11 @@ def joined_outputs_split(cmd):
 
 
 class Split(str):
-    """write_texts output: its downloads are already split, and its unquoted word copies must not be split again."""
+    """write_texts output: its downloads are already spelled out, and its word copies no longer show where a word ends."""
 
 
 def write_rules(cmd, names, raw=False, by_target=False):
-    cmd = cmd if isinstance(cmd, Split) else joined_outputs_split(cmd)
+    cmd = cmd if isinstance(cmd, Split) else joined_outputs_split(cmd) + downloads_spelled_out(cmd)
     name = '(?:' + '|'.join(names if raw else map(re.escape, names)) + ')'
     if not re.search(name, cmd):
         return False, False
@@ -478,31 +479,219 @@ def heredoc_data(cmd):
     return data
 
 
-def write_texts(cmd):
-    """The command as a check on what it writes reads it: each part as typed and as the shell splits it into words,
-    so a name spelled with quotes or backslashes inside it is still the name, and each heredoc body it keeps, whole.
-    Left out: a part outside a heredoc body that only reads or prints to the screen and runs nothing, and the body of
-    each heredoc heredoc_data reads as data."""
+def split_heredocs(cmd):
+    """(the command without its heredoc bodies, the bodies that heredoc_data does not read as data)."""
     data = heredoc_data(cmd)
-    piped = bool(PIPED_TO_A_RUNNER.search(HEREDOC.sub(lambda m: m.group(1) + m.group(4), cmd)))
     shell, bodies, at = [], [], 0
     for m in HEREDOC.finditer(cmd):
         shell += [cmd[at:m.start()], m.group(1) + m.group(4)]
         if not data(m):
             bodies.append(m.group(0).split('\n', 1)[1])
         at = m.end()
-    shell.append(cmd[at:])
-    line = ''.join(shell)
+    return ''.join([*shell, cmd[at:]]), bodies
+
+
+ANSI_C = re.compile(r"\$'((?:[^'\\]|\\.)*)'?", re.S)
+BARE_RUN = re.compile(r'''[^\s;&|<>()'"`$\\#]+''')
+PLAIN_WORDS = re.compile(r'''(?:[^\s;&|<>()'"`$\\#]+[ \t]+)+''')
+DOUBLE_RUN = re.compile(r'[^"`$\\]+')
+REDIRECT = re.compile(r'&>>?|[<>]+[|&]?')
+
+
+def ansi_c(text):
+    """What the inside of a $'...' string stands for."""
+    try:
+        return text.encode('latin-1', 'backslashreplace').decode('unicode_escape')
+    except UnicodeDecodeError:
+        return text
+
+
+def commands(text):
+    """The words of each command as bash quotes them, substitutions included, without comments and redirect files."""
+    out, outer, i = [], [], 0
+    toks, word, in_double, to_file = [], None, False, False
+
+    def end_word():
+        nonlocal word, to_file
+        if word is not None:
+            if not to_file:
+                toks.append(''.join(word))
+            word, to_file = None, False
+
+    def end_command():
+        nonlocal toks, to_file
+        end_word()
+        if toks:
+            out.append(toks)
+        toks, to_file = [], False
+
+    def enter(opener):
+        nonlocal toks, word, in_double, to_file
+        outer.append((opener, toks, word, in_double, to_file))
+        toks, word, in_double, to_file = [], None, False, False
+
+    def leave():
+        nonlocal toks, word, in_double, to_file
+        end_command()
+        _, toks, word, in_double, to_file = outer.pop()
+
+    while i < len(text):
+        ch, two = text[i], text[i:i + 2]
+        if ch == '\\':
+            if two != '\\\n':
+                word = word or []
+                word.append(two if in_double and two[1:] not in ('"', '`', '$', '\\') else two[1:])
+            i += 2
+        elif ch == '"':
+            word, in_double, i = word or [], not in_double, i + 1
+        elif ch == '`':
+            if outer and outer[-1][0] == '`':
+                leave()
+            else:
+                word = word or []
+                word.append('$()')
+                enter('`')
+            i += 1
+        elif two == '$(':
+            word = word or []
+            word.append('$()')
+            enter('(')
+            i += 2
+        elif in_double:
+            run = DOUBLE_RUN.match(text, i)
+            word.append(run.group(0) if run else ch)
+            i = run.end() if run else i + 1
+        elif two == "$'":
+            run = ANSI_C.match(text, i)
+            word = word or []
+            word.append(ansi_c(run.group(1)))
+            i = run.end()
+        elif ch == "'":
+            end = text.find("'", i + 1)
+            end = len(text) if end < 0 else end
+            word = word or []
+            word.append(text[i + 1:end])
+            i = end + 1
+        elif ch in '<>' or two == '&>':
+            end_word()
+            to_file, i = True, REDIRECT.match(text, i).end()
+        elif ch == '(':
+            end_word()
+            to_file = False
+            enter('(')
+            i += 1
+        elif ch == ')':
+            if outer and outer[-1][0] == '(':
+                leave()
+            else:
+                end_command()
+            i += 1
+        elif ch in SEPARATORS:
+            end_command()
+            i += 1
+        elif ch.isspace():
+            end_word()
+            i += 1
+        elif word is None and not to_file and (run := PLAIN_WORDS.match(text, i)):
+            toks += run.group(0).split()
+            i = run.end()
+        elif ch == '#' and word is None:
+            end = text.find('\n', i)
+            i = len(text) if end < 0 else end
+        else:
+            run = BARE_RUN.match(text, i)
+            if two != '$"':
+                word = word or []
+                word.append(run.group(0) if run else ch)
+            i = run.end() if run else i + 1
+    while outer:
+        leave()
+    end_command()
+    return out
+
+
+DOWNLOAD_PROGRAM = re.compile(r'(?:\S*/)?(curl|wget)')
+BEFORE_PROGRAM = re.compile(r'(?s)\w+=.*|-.*|\d+[smhd]?|\{\}|[{!]|if|then|elif|else|while|until|do|(?:\S*/)?(?:sudo|doas|xargs|builtin|coproc|stdbuf|'
+                            r'ionice|' + '|'.join(WRAPPERS) + ')')
+# short options that take the rest of their word, or the next word, as their value
+VALUED = {'curl': 'AbcCdDeEFHKmPQrtTuUwxXyYz', 'wget': 'aABDeiIlPQRtTUwX'}
+OUTPUT_LETTERS = {'curl': 'o', 'wget': 'oO'}
+OUTPUT = {p: re.compile(rf'(?s)-[^-{VALUED[p]}{o}]*[{o}](.*)') for p, o in OUTPUT_LETTERS.items()}
+TAKES_NEXT = {p: re.compile(rf'-[^-{VALUED[p]}{o}]*[{VALUED[p]}]') for p, o in OUTPUT_LETTERS.items()}
+LONG_OUTPUT = re.compile(r'(?s)--outp(?!ut-dir)[a-z-]*(?:=(.*))?')
+RUN_TEXT_DEPTH = 3
+
+
+def program_at(toks):
+    """The index of the word that names the program a command runs."""
+    at = 0
+    while at < len(toks) and BEFORE_PROGRAM.fullmatch(toks[at]):
+        at += 2 if toks[at] == '-u' else 1
+    return at
+
+
+def text_to_run(toks):
+    """The text that eval or a shell's -c runs, or ''."""
+    if toks[:1] == ['eval']:
+        return ' '.join(toks[1:])
+    if toks and SHELL.fullmatch(toks[0].rsplit('/', 1)[-1]):
+        return next((text for option, text in zip(toks, toks[1:]) if re.fullmatch(r'-[a-z]*c', option)), '')
+    return ''
+
+
+def files_downloaded(text, depth=0):
+    """(curl or wget, the file) for each output file of a download the text runs, however the shell's quotes spell it."""
+    out = []
+    for toks in commands(text):
+        start = program_at(toks)
+        inner = text_to_run(toks[start:])
+        if inner and depth < RUN_TEXT_DEPTH:
+            out += files_downloaded(inner, depth + 1)
+        at = next((n for n, t in enumerate(toks) if DOWNLOAD_PROGRAM.fullmatch(t)), None)
+        lead = '' if at is None else ' '.join(toks[start:at])
+        if at is None or ONLY_READS.search(lead) or COMMIT.search(lead):
+            continue
+        program, args = DOWNLOAD_PROGRAM.fullmatch(toks[at]).group(1), iter(toks[at + 1:])
+        for arg in args:
+            if not arg.startswith('-'):
+                continue
+            found = LONG_OUTPUT.fullmatch(arg) or OUTPUT[program].fullmatch(arg)
+            if found:
+                out.append((program, found.group(1) or next(args, '')))
+            elif TAKES_NEXT[program].fullmatch(arg):
+                next(args, '')
+    return out
+
+
+@functools.lru_cache(maxsize=8)
+def downloads_spelled_out(cmd):
+    """A plain `curl -o <file>` line for each file the command downloads onto, to read beside the command."""
+    bare = re.sub(r"""\\\n|["'\\]|\$(?=["'])""", '', cmd)
+    if not re.search('curl|wget', bare) and "$'" not in cmd:
+        return ''
+    line, bodies = split_heredocs(cmd)
+    found = [f for text in (line, *bodies) for f in files_downloaded(text)]
+    return ''.join(f'\n{program} -o {name}' for program, name in dict.fromkeys(found) if name and not re.search(r'[\s;&|<>]', name))
+
+
+def write_texts(cmd):
+    """The command as a check on what it writes reads it: each part as typed and as the shell splits it into words,
+    so a name spelled with quotes or backslashes inside it is still the name, and each heredoc body it keeps, whole.
+    Left out: a part outside a heredoc body that only reads or prints to the screen and runs nothing, and the body of
+    each heredoc heredoc_data reads as data."""
+    piped = bool(PIPED_TO_A_RUNNER.search(HEREDOC.sub(lambda m: m.group(1) + m.group(4), cmd)))
+    line, bodies = split_heredocs(cmd)
+    downloads = downloads_spelled_out(cmd)
     if UNMODELLED.search(line) or comment_or_open_quote(line):
         cmd = joined_outputs_split(cmd)
-        return Split(cmd + '\n' + '\n'.join(' '.join(w) for w in words(cmd)))
+        return Split(cmd + '\n' + '\n'.join(' '.join(w) for w in words(cmd)) + downloads)
     out = []
     for seg, into_pipe in zip(segments(line), feeds_a_pipe(line)):
         if piped or into_pipe or WRITES_FILE.search(UNQUOTED(seg)) or OUTPUT_OPTION.search(seg) or not ONLY_READS.search(seg) \
                 or RUNS_INSIDE.search(seg) or RUNS_TEXT.search(seg):
             seg = joined_outputs_split(seg)
             out.extend([seg, *(' '.join(w) for w in words(seg))])
-    return Split('\n'.join(out + [joined_outputs_split(b) for b in bodies]))
+    return Split('\n'.join(out + [joined_outputs_split(b) for b in bodies]) + downloads)
 
 
 def spoken(cmd):
