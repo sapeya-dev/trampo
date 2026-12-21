@@ -312,19 +312,29 @@ def packages_filled(ws):
     return f.is_file() and 'is not filled in' not in f.read_text(encoding='utf-8', errors='ignore')
 
 
+def part_health(name):
+    """The scripts/health.py of an installed part, loaded, or None."""
+    import importlib.util
+    import setup
+    top = setup.installed_parts().get(name)
+    f = top / 'scripts' / 'health.py' if top else None
+    if not f or not f.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location('health_' + re.sub(r'\W', '_', name), f)
+    part = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(part)
+    return part
+
+
 def part_checks(ws):
     """(fails, warns, names) from each installed part that ships scripts/health.py. Only parts under modules/ beside
     the core at the core's version load."""
-    import importlib.util
     import setup
     fails, warns, names = [], [], []
-    for name, top in sorted(setup.installed_parts().items()):
-        f = top / 'scripts' / 'health.py'
-        if not f.is_file():
+    for name in sorted(setup.installed_parts()):
+        part = part_health(name)
+        if not part:
             continue
-        spec = importlib.util.spec_from_file_location('health_' + re.sub(r'\W', '_', name), f)
-        part = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(part)
         f2, w2 = part.check(ws)
         fails, warns, names = fails + f2, warns + w2, names + [name]
     return fails, warns, names

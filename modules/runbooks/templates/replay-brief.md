@@ -36,7 +36,8 @@ working copy that may lag it.
   <item> --cwd <your folder>` (the listeners in your port block and working directory), names each process, and only then
   stops it.
 - If there is no runbook for a flow on the path, write one as you replay: stage the flow's steps in
-  `sessions/<item>/runbooks/flows/<flow>.md` and the system facts in `sessions/<item>/runbooks/<system>.md`. Stage no
+  `sessions/<item>/runbooks/flows/<flow>.md`, each a heading under `## Steps` that ends with `(observed)` or
+  `(traced from code)`, and the system facts in `sessions/<item>/runbooks/<system>.md`. Stage no
   front matter: once your session has ended, the runbook promotion creates the flow as `not-yet-replayed` and appends the
   system facts, and a second agent's replay is what verifies it.
 

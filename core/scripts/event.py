@@ -38,7 +38,7 @@ import checks
 import common
 import severity
 from common import append, config, identity, load_events, path_problem, session_events, state_dir, stats_lines, storage_of
-from untrusted import DATA, SID_RE, lines as file_lines, outlast_reader, shown
+from untrusted import DATA, FILE_LINE_CHARS, SID_RE, lines as file_lines, outlast_reader, shown
 
 KINDS = ('adhoc', 'card', 'triage', 'run', 'review', 'monitor')
 EVS = ('start', 'touch', 'block', 'clear', 'spawn', 'end', 'usage', 'wrong')
@@ -794,11 +794,25 @@ def new_runbook(name, item, day, text):
 STEERS = re.compile(r'(?mi)^[\s>*`-]*(?:#+\s*production\s+watch\b|(?:run|timeout|action|security|query|threshold)\s*:)')
 
 
+QUOTED = re.compile(r'".*"')
+
+
+def flow_problems(name, text):
+    """What the runbooks health check fails in this flow; a missing part or a broken check holds nothing back."""
+    try:
+        import doctor
+        part = doctor.part_health('runbooks')
+        return [said for level, said in part.file_problems(name, text) if level == 'FAIL'] if part else []
+    except Exception as e:
+        print(f'{name} was not checked: the runbooks health check did not run ({shown(e)})', file=sys.stderr)
+        return []
+
+
 def promote_runbooks(ws, item):
     """Promote what a card staged in sessions/<item>/runbooks/ from outside the worker's sandbox and only once the card's
     session has ended, once per content, as a journal write in the ledger: a system file is appended under a dated heading,
-    or created when the system has no runbook; a flow under flows/ is created when it has none and never touched when it
-    has. The promoter writes a new file's front matter. (promoted paths, refusals)"""
+    or created when the system has no runbook; a flow under flows/ is created when it has none and passes the health check,
+    never touched when it has. The promoter writes a new file's front matter. (promoted paths, refusals)"""
     ws, promoted, refused = Path(ws), [], []
     events = load_events(ws)[0]
     sid = card_sid(ws, item, events)
@@ -828,16 +842,22 @@ def promote_runbooks(ws, item):
             old, why = None, why or 'is not valid UTF-8, which a promotion never rewrites'
         except OSError:
             break
+        failed = []
         try:
             if why is None:
                 new = (old.rstrip('\n') + f'\n\n## From {item} ({day})\n\n{body.strip()}\n') if old is not None else new_runbook(name, item, day, body)
                 if checks.watch_parts(new) != checks.watch_parts(old or ''):
                     why = 'would change the runbook\'s production watch entries, which only a person writes'
+                elif name.startswith('flows/'):
+                    failed = flow_problems(name, new)
+                    why = shown(f'fails the runbooks health check: {"; ".join(failed)}', FILE_LINE_CHARS) if failed else None
         except OSError:
             break
         if why:
             refused.append(f'{rel} {why}')
-            reason = ('its flow already has a runbook, which a promotion never changes' if 'which exists' in why else
+            # a worker wrote the step's words, and the notice reaches a channel
+            reason = (f'the runbooks health check fails it: {QUOTED.sub("(quoted in the record)", failed[0])}' if failed else
+                      'its flow already has a runbook, which a promotion never changes' if 'which exists' in why else
                       'it would change what a check runs or alerts on, which only a person writes' if 'only a person writes' in why else
                       'the runbook is not valid UTF-8, and a promotion never rewrites what it cannot read' if 'UTF-8' in why else
                       'the staged file could not be used safely')
