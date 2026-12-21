@@ -259,6 +259,17 @@ def listed(cfg, key):
     return [str(v) for v in value] if isinstance(value, list) else []
 
 
+# named one by one because the sandbox takes no pattern; the key agent's socket is here since it lends the person's keys
+DENIED_ENV = ('GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITLAB_TOKEN', 'SSH_AUTH_SOCK',
+              'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_MESSAGING_TOKEN',
+              'OPENAI_API_KEY', 'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN', 'NPM_TOKEN',
+              'NODE_AUTH_TOKEN', 'TWINE_PASSWORD', 'PGPASSWORD', 'MYSQL_PWD', 'DATABASE_URL')
+
+
+def env_denials(names):
+    return {'envVars': [{'name': n, 'mode': 'deny'} for n in names]}
+
+
 # the files hooks.secret_path calls secret, as sandbox globs; test_secretsandbox keeps the two in step
 SECRET_GLOBS = ('.env', '.env.*', '*.settings.json', '.claude/settings.json', '.claude/settings.local.json',
                 '.claude/**/settings.json', '.claude/**/settings.local.json', '.pi/settings.json', '.pi/settings.local.json',

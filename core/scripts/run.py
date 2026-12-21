@@ -625,6 +625,50 @@ def credential_env(cfg):
     return env, bad
 
 
+ENV_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+# what a worker's shell, its caches and the Trampo scripts it runs read: without them it has no binding, record or cache
+WORKER_NEEDS = re.compile(r'PATH|HOME|USER|LOGNAME|SHELL|TMPDIR|LANG|LC_\w+|TERM|TZ|PIP_CACHE_DIR|DO_NOT_TRACK|(?:XDG|TRAMPO|CLAUDE)_?\w*')
+
+
+def denied_env(cfg):
+    """(the variables no worker's command starts with, why a name under run: denied_env starts no worker)."""
+    names, bad, given = list(common.DENIED_ENV), [], credential_env(cfg)[0]
+    if cfg.get('denied_env') is not None and not isinstance(cfg['denied_env'], list):
+        bad.append(f'run: denied_env is "{shown(cfg["denied_env"], 60)}", which is not a list: no worker starts until a person fixes it')
+    for name in common.listed(cfg, 'denied_env'):
+        why = ('is not a variable name' if not ENV_NAME.fullmatch(name)
+               else 'is also under run: credential_env, which gives it to every worker' if name in given
+               else 'a worker needs' if WORKER_NEEDS.fullmatch(name) and name not in common.DENIED_ENV else None)
+        if why:
+            bad.append(f'run: denied_env lists "{shown(name, 60)}", which {why}: no worker starts until a person fixes it')
+        elif name not in names:
+            names.append(name)
+    return names, bad
+
+
+CREDENTIAL_WORDS = {'TOKEN', 'TOKENS', 'SECRET', 'SECRETS', 'PASSWORD', 'PASSWD', 'PASSPHRASE', 'KEY', 'KEYS', 'APIKEY', 'SESSION',
+                    'CREDENTIAL', 'CREDENTIALS', 'AUTH', 'PAT'}
+# credential-like in name only: git's settings by variable, and a terminal's or a desktop's session
+NOT_CREDENTIALS = re.compile(r'GIT_CONFIG_\w+|(?:TERM|ITERM|DESKTOP|DBUS)_SESSION\w*|DESKTOP_SESSION')
+
+
+def uncovered(cfg):
+    """The credential-like names in this process's environment that no list takes from a worker's commands."""
+    settled = {*denied_env(cfg)[0], *credential_env(cfg)[0]}
+    return sorted(n for n in os.environ if ENV_NAME.fullmatch(n) and CREDENTIAL_WORDS & set(n.upper().split('_'))
+                  and n not in settled and not WORKER_NEEDS.fullmatch(n) and not NOT_CREDENTIALS.fullmatch(n))
+
+
+def env_warning(cfg):
+    names = uncovered(cfg)
+    if not names:
+        return ''
+    return ('warning: this shell holds variables that look like credentials, and a worker\'s commands may see them. This is only what '
+            'this shell holds: the runtime\'s background service, which starts the worker, may hold others. To take them from every '
+            'worker, a person adds these lines under run: in workspace.yaml (to the denied_env list, if there is one), then dispatches '
+            'again:\n  denied_env:\n' + '\n'.join(f'    - {n}' for n in names))
+
+
 def team_problems(cfg):
     """What in the team's worker settings no worker may start under. The one check dispatch, an agent's start and the
     health check share."""
@@ -635,7 +679,7 @@ def team_problems(cfg):
     if cfg.get('ports') is not None and not claims.port_range(cfg):
         bad.append(f'run: ports is "{shown(cfg.get("ports"), 40)}", which is not a range FIRST-LAST of at least {claims.BLOCK} '
                    'ports between 1024 and 65535: no worker starts until a person fixes it')
-    return host_problems(cfg) + bad
+    return host_problems(cfg) + bad + denied_env(cfg)[1]
 
 
 def credentials_unproven(ws):
@@ -861,7 +905,9 @@ def sandbox(ws, item, tree, hosts=(), git=None):
                           'denyWrite': ['~/.ssh', str(state / 'ask'), str(state / 'items'), str(common.proof_dir(ws)), *git_deny, *keys],
                           'denyRead': [*keys, *(g for r in secret_roots(ws, tree) for g in common.secret_globs(r))],
                           'allowRead': [g for r in secret_roots(ws, tree) for g in common.example_globs(r)]},
-           'network': {'strictAllowlist': True, 'allowLocalBinding': True, 'allowedDomains': list(hosts)}}
+           'network': {'strictAllowlist': True, 'allowLocalBinding': True, 'allowedDomains': list(hosts)},
+           # one the team gives its workers points at a test account, and the settings' own value wins over the person's
+           'credentials': common.env_denials(n for n in denied_env(cfg)[0] if n not in credential_env(cfg)[0])}
     sockets = [os.path.expanduser(s) for s in common.listed(cfg, 'unix_sockets')]
     if sockets:
         box['network']['allowUnixSockets'] = sockets
@@ -1485,6 +1531,9 @@ def main(argv=None):
             print('\n'.join(merge(run, a.item)))
         elif a.cmd == 'dispatch':
             print(dispatch(run, a.item, a.brief, a.worktree))
+            warning = env_warning(worker_config(run.ws))
+            if warning:
+                print(warning, file=sys.stderr)
         elif a.cmd == 'probe':
             rows = probe(run, a.item, a.worktree)
             print('\n'.join(probe_report(a.item, rows, run.ws)))

@@ -71,13 +71,15 @@ def settings(ws, own):
     where it cannot run, the tools it may use and the deny list, ENV, which the gate reads, and no auto-memory, the person's own. The folders under run: credential_dirs are neither
     read nor written."""
     import run
-    keys = common.listed(run.worker_config(ws), 'credential_dirs')
+    cfg = run.worker_config(ws)
+    keys = common.listed(cfg, 'credential_dirs')
     return {'sandbox': {'enabled': True, 'failIfUnavailable': True, 'autoAllowBashIfSandboxed': True,
                         'allowUnsandboxedCommands': False,
                         'filesystem': {'allowWrite': [str(own)], 'denyWrite': ['~/.ssh', *keys],
                                        'denyRead': [*keys, *common.secret_globs(Path(ws).resolve())],
                                        'allowRead': common.example_globs(Path(ws).resolve())},
-                        'network': {'strictAllowlist': True, 'allowLocalBinding': False, 'allowedDomains': []}},
+                        'network': {'strictAllowlist': True, 'allowLocalBinding': False, 'allowedDomains': []},
+                        'credentials': common.env_denials(run.denied_env(cfg)[0])},
             'permissions': {'allow': list(READ_TOOLS), 'deny': [*denied(ws), *common.secret_reads(Path(ws).resolve())]}, 'env': common.read_only_git({ENV: str(own)}), 'autoMemoryEnabled': False}
 
 

@@ -23,6 +23,9 @@ os.environ['GIT_CONFIG_GLOBAL'] = '/dev/null'
 os.environ['GIT_CONFIG_NOSYSTEM'] = '1'
 for name in ('TRAMPO_USER', 'TRAMPO_SID', 'TRAMPO_SESSION_ID', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_PROJECT_DIR', 'CLAUDECODE'):
     os.environ.pop(name, None)
+# dispatch warns of these by name, so what a developer's own shell holds would change what a test reads
+for name in [n for n in os.environ if not n.startswith('GIT_CONFIG_') and {'TOKEN', 'SECRET', 'PASSWORD', 'KEY', 'SESSION', 'AUTH', 'CREDENTIALS'} & set(n.upper().split('_'))]:
+    os.environ.pop(name)
 STAND_IN = os.path.join(ROOT, 'bin')
 os.makedirs(STAND_IN)
 with open(os.path.join(STAND_IN, 'claude'), 'w') as f:
