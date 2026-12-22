@@ -11,8 +11,11 @@ per done session, by group, and per week. Prints only relative figures, never co
 import argparse
 import collections
 import datetime
-import json
 import pathlib
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'core' / 'scripts'))
+from common import ledger_event  # noqa: E402
 
 YEAR, FIRST_WEEK, LAST_WEEK = 2026, 41, 47
 BLOCK = 3
@@ -22,10 +25,8 @@ def load_events(events_dir):
     events = []
     for path in sorted(pathlib.Path(events_dir).glob('*.jsonl')):
         for line in path.read_text(encoding='utf-8').splitlines():
-            try:
-                events.append(json.loads(line))
-            except ValueError:
-                continue
+            e = ledger_event(line)
+            events += [e] if e else []
     return events
 
 
@@ -156,5 +157,4 @@ def self_test():
 
 
 if __name__ == '__main__':
-    import sys
     self_test() if '--self-test' in sys.argv else main()

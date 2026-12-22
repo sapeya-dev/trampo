@@ -521,6 +521,25 @@ def ledger_files(ws):
             if not path_problem(ws, f'telemetry/events/{f.name}')]
 
 
+EVENT_TYPES = {'ts': str, 'ns': (int, float), 'event_id': str}
+
+
+def well_typed(event):
+    """Whether each of the fields readers sort and count by has its type, where the line has the field."""
+    given = ((event[k], t) for k, t in EVENT_TYPES.items() if k in event)
+    # NaN is the one value not equal to itself, and as a sort key it leaves the lines around it out of order
+    return all(isinstance(v, t) and not isinstance(v, bool) and v == v for v, t in given)
+
+
+def ledger_event(line):
+    """The event on one ledger line, or None when it is not a JSON object or a field of EVENT_TYPES has another type."""
+    try:
+        e = json.loads(line)
+        return clean(e) if isinstance(e, dict) and well_typed(e) else None
+    except (ValueError, RecursionError):
+        return None
+
+
 def load_events(ws, files=None):
     """(events in time order, unreadable lines). A line a sync client copied twice counts once, by its event_id."""
     events, bad, seen = [], [], set()
@@ -528,17 +547,14 @@ def load_events(ws, files=None):
         for n, line in enumerate(f.read_bytes().decode('utf-8', 'replace').splitlines(), 1):
             if not line.strip():
                 continue
-            try:
-                e = json.loads(line)
-            except ValueError:
-                e = None
-            if not isinstance(e, dict):
+            e = ledger_event(line)
+            if e is None:
                 bad.append(f'{f.name}:{n}')
                 continue
             if e.get('event_id') and e['event_id'] in seen:
                 continue
             seen.add(e.get('event_id'))
-            events.append(clean(e))
+            events.append(e)
     events.sort(key=lambda e: (e.get('ts', ''), e.get('ns', 0)))
     return events, bad
 

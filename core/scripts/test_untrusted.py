@@ -41,5 +41,37 @@ class Untrusted(unittest.TestCase):
             self.assertEqual((block['note'], write['text']), ('line one line two', 'one\ntwo\n'))
 
 
+class WrongTypes(unittest.TestCase):
+    AT = '"ts": "2026-01-05T09:00:00Z"'
+    GOOD = [{'ts': '2026-01-05T09:00:00Z', 'ns': n, 'event_id': f'g{n}', 'sid': 's1', 'ev': 'note'} for n in (3, 1, 2)]
+
+    def load(self, fields):
+        """(the ids loaded, the lines reported) of a ledger with this line second, between good lines out of order."""
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / 's1.jsonl'
+            first, *rest = map(json.dumps, self.GOOD)
+            f.write_text('\n'.join([first, f'{{"sid": "s1", "ev": "note", {fields}}}', *rest]) + '\n')
+            events, bad = common.load_events(tmp, [f])
+            return [e.get('event_id') for e in events], bad
+
+    def test_a_line_whose_time_order_or_id_has_the_wrong_type_is_reported_and_the_rest_load_in_order(self):
+        wrong = {'ts': ('7', '7.5', 'null', 'true', 'NaN', '["a"]', '{"a": 1}', '[' * 100000 + ']' * 100000),
+                 'ns': ('"5"', 'null', 'true', 'false', 'NaN', '[1]', '{"a": 1}'),
+                 'event_id': ('7', 'null', 'true', '[]', '["a"]', '{}', '{"a": 1}')}
+        for field, values in wrong.items():
+            for value in values:
+                with self.subTest(field=field, value=value[:20]):
+                    at = '' if field == 'ts' else f'{self.AT}, '
+                    self.assertEqual(self.load(f'{at}"{field}": {value}'), (['g1', 'g2', 'g3'], ['s1.jsonl:2']))
+
+    def test_a_line_with_a_field_missing_or_an_odd_value_of_the_right_type_loads_where_it_did(self):
+        first, last = ([None, 'g1', 'g2', 'g3'], []), (['g1', 'g2', 'g3', None], [])
+        for fields, want in {'"note": "no ts, ns or id"': first, self.AT: first, '"ts": ""': first, '"ts": "soon"': last,
+                             f'{self.AT}, "ns": 1.5': (['g1', None, 'g2', 'g3'], []), f'{self.AT}, "ns": -Infinity': first,
+                             f'{self.AT}, "ns": Infinity': last, f'{self.AT}, "ns": 1{"0" * 400}': last}.items():
+            with self.subTest(fields=fields[:60]):
+                self.assertEqual(self.load(fields), want)
+
+
 if __name__ == '__main__':
     unittest.main()

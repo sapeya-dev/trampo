@@ -172,6 +172,14 @@ class CardAgent(CardAgentWorld):
         self.assertEqual(self.tick(), 'capped')
         self.assertEqual(self.sent(), self.items[:2])
 
+    def test_wrong_typed_ledger_lines_neither_stop_a_tick_nor_reach_a_person(self):
+        day = agent.day_file(self.bot, 'card-agent', time.time())
+        day.parent.mkdir(parents=True, exist_ok=True)
+        day.write_text('{"sid": "a", "ts": 7, "ev": "note"}\n{"sid": "a", "ns": "x", "ev": "note"}\n{"sid": "a", "event_id": [], "ev": "note"}\n')
+        self.assertEqual([self.tick(), self.tick()], ['launched', 'capped'])
+        self.assertEqual(self.sent(), self.items[:2])
+        self.assertEqual(agent.load(self.bot, 'card-agent', 'notices'), {})
+
     def test_no_worker_starts_while_a_credential_probe_does_not_hold_and_one_that_starts_gets_the_scoped_environment(self):
         top = Path(self.tmp.name)
         (top / 'probe.sh').write_text('#!/bin/sh\n[ "$CLOUD_PROFILE" = "$1" ]\n')
@@ -6311,6 +6319,14 @@ class LensSettings(ReviewAgentWorld):
                 self.assertTrue(notice)
                 self.ledger().unlink()
                 self.cost.clear()
+
+    def test_a_wrong_typed_line_holds_the_cap_for_its_own_day_only(self):
+        self.priced_day()
+        with self.ledger().open('a') as f:
+            f.write('{"sid": "a", "ts": 7, "ev": "note"}\n')
+        self.assertEqual(self.reviewer()[0], 'single')
+        self.now += 86400
+        self.assertEqual(self.reviewer(), ('lens', None))
 
     def test_a_ledger_that_is_a_folder_a_link_or_unreadable_counts_as_the_cap_spent(self):
         import shutil

@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import unittest
@@ -260,6 +261,13 @@ class Frozen(Judged):
     def thirty(self, extra=0):
         for n in range(1, 31 + extra):
             self.change(n)
+
+    def test_a_line_with_no_ns_does_not_stop_the_readers_that_order_by_it(self):
+        self.change(1)
+        for f in (self.bot / 'telemetry/events').glob('*-run.jsonl'):
+            f.write_text(re.sub(r'"ns": \d+, ', '', f.read_text(), count=1))
+        self.assertEqual([ref for ref, _ in review_judge.labelled_changes(self.bot)], ['repo#1'])
+        self.assertEqual(len(review_judge.records(self.bot, 'finding')), 4)
 
     def test_a_posted_finding_carries_its_review_and_head(self):
         self.go()
