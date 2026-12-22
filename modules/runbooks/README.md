@@ -86,9 +86,10 @@ A flow a card staged is read by the same check before it is promoted, and one th
 | `systems/<system>.md`, or a flow outside `flows/` (its `status:` is `not-yet-replayed` or `verified` and it has numbered steps) | stays staged; the close names the place to move it to |
 | another folder or name, a file with no text, front matter that is not closed, a file that is not text, a link | stays staged; the close says why |
 
-The `runbook:` entry may be bold, a bullet, indented or in backticks, and may run on over wrapped or bulleted lines up to a blank
-line, a heading or the next `word:` entry. It names a file by its path, by `runbooks/<system>.md` or `systems/<system>.md`, or by
-its name alone. `none learned` names nothing, and neither does a mention elsewhere in the record.
+The `runbook:` entry is a list, on one line, wrapped or as bullets under it, with commas, semicolons, "and" or line ends between
+its items. An item is a path, `runbooks/<system>.md`, `systems/<system>.md` or the file name alone, and may be bold, a link or in
+backticks. The first thing that is no path ends the list, so a file named in a remark, in brackets or after `none learned` or
+`left in` is not listed: `runbook: ledger.md (CHANGES.md is a note)` lists `ledger.md` alone.
 
 ## With the other parts
 

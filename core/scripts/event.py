@@ -722,8 +722,9 @@ def qa_problem(ws, subject):
 
 RUNBOOK_LINE = re.compile(r'(?mi)^runbook:[ \t]*([^<\s].*)$')
 RUNBOOK_PATH = re.compile(r'(?<![\w./-])(?:sessions/[\w.-]+/)?runbooks/[\w./-]+\.md')
-# a "runbook:" entry in any markup, with its lines up to a blank one, a heading or the next "word:" entry
-RUNBOOK_ENTRY = re.compile(r'(?mi)^[ \t>#*+`_\d.)\[\]x-]*runbooks?[*_`]*:(.*(?:\n(?![ \t>]*(?:$|#)|[ \t>*+`_-]*[a-z][\w-]*[*_`]*:(?:[\s*_`]|$)).+)*)')
+RUNBOOK_LABEL = re.compile(r'(?i)[ \t>#*+`_\d.)\[\]x-]*runbooks?[*_`]*:[*_`]*')
+# a path or a link to one that ends its item, or that a remark follows
+RUNBOOK_ITEM = re.compile(r'(?:\d+[.)]\s+)?(?:\[[^\]]*\]\()?[`*<]*([\w./-]+\.\w+)[`*>)]*(?:(?P<whole>(?:\.[`*]*)?\s*$)|\.\s|\s+[(\[\u2013\u2014-])')
 
 
 def runbook_line(ws, sid):
@@ -737,30 +738,49 @@ def runbook_line(ws, sid):
     m = RUNBOOK_LINE.search(record.read_text(encoding='utf-8', errors='replace'))
     said = m.group(1).strip() if m else ''
     paths = RUNBOOK_PATH.findall(said)
-    named = named_runbooks(ws, subject)
-    waiting = {f.name for folder in ('', 'flows', 'systems') for f in (record.parent / 'runbooks' / folder).glob('*.md')}
-    lost = [p for p in paths if '..' in p.split('/') or not (Path(ws) / p).is_file() and Path(p).name not in waiting]
+    waiting = waiting_paths(ws, subject)
+    lost = [p for p in paths if '..' in p.split('/') or not (Path(ws) / p).is_file() and p not in waiting]
     if lost:
         return (f'the "runbook:" line of {record.relative_to(ws)} names what is not a file here: {", ".join(lost)}. Write the '
                 'fact into the runbook, or correct the line, then close'), None
-    if said.lower().rstrip('.') == 'none learned' or paths or named & waiting or (said and not (Path(ws) / 'runbooks').is_dir()):
+    if said.lower().rstrip('.') == 'none learned' or paths or named_runbooks(ws, subject) & {Path(p).name for p in waiting} or (said and not (Path(ws) / 'runbooks').is_dir()):
         return None, None
     return None, (f'warning: {record.relative_to(ws)} has no "runbook:" line that says where this card\'s system facts went. '
                   'Write "runbook: <paths of the runbooks changed>" or "runbook: none learned" in its close-out'
                   + ('' if (Path(ws) / 'runbooks').is_dir() else ', or "runbook: left in <where>" since there is no runbooks folder'))
 
 
+def waiting_paths(ws, item):
+    """The paths a record may name for each staged text that waits for its promotion or whose runbook is there."""
+    folder, done, out = f'sessions/{item}/runbooks/', {e.get('note') for e in load_events(ws)[0]}, set()
+    for name, text, _ in staged(ws, item):
+        dest, base = runbook_path(staged_home(name, text)), Path(name).name
+        if (text or '').strip() and (f'{PROMOTION}{folder}{name} {sha(text)}' not in done or (Path(ws) / dest).is_file()):
+            out |= {dest, f'runbooks/{base}', folder + base, f'{folder}systems/{base}'}
+    return out
+
+
 def named_runbooks(ws, item):
-    """The file names of the systems that the "runbook:" entries of the item's record name, by any path that fits."""
+    """The file names listed in the "runbook:" entries of the item's record; the first thing that is no path ends a list."""
     record = Path(ws) / 'sessions' / item / 'session.md'
     try:
         text = record.read_text(encoding='utf-8', errors='replace') if record.is_file() else ''
     except OSError:
         text = ''
-    paths = [Path(p) for said in RUNBOOK_ENTRY.findall(text) if not re.match(r'[\s*_`]*none learned', said, re.I)
-             for p in re.findall(r'[\w./-]+\.md\b', said)]
-    return {p.name for p in paths if p.parent.name in ('', 'runbooks', 'systems')
-            and ('sessions' not in p.parts or f'sessions/{item}/' in p.as_posix())}
+    names, listing = set(), False
+    for line in text.splitlines():
+        label = RUNBOOK_LABEL.match(line)
+        listing = bool(label or listing and line.strip(' \t>'))
+        for part in re.split(r'[,;]|(?:^|\s)and\s', line[label.end() if label else 0:]) if listing else ():
+            part = part.lstrip(' \t>*+`<-')
+            found = RUNBOOK_ITEM.match(part)
+            path = found and Path(found[1])
+            if path and path.parent.name in ('', 'runbooks', 'systems') and ('sessions' not in path.parts or f'sessions/{item}/' in path.as_posix()):
+                names.add(path.name)
+            if part and not (found and found['whole'] is not None):
+                listing = False
+                break
+    return names
 
 
 SYSTEM_FILE = re.compile(r'(?!(?i:readme)\.md\Z)\w[\w.-]*\.md')
@@ -876,6 +896,10 @@ def placing_step(item, name, home, named, taken, settled):
             + f'move it to {"the flows folder of the" if "/" in home else "the top of the"} item\'s staged runbooks' + (f' and {short}' if line else ''))
 
 
+def runbook_path(home):
+    return f'runbooks/{"" if home.startswith("flows/") else "systems/"}{home}'
+
+
 def new_runbook(name, item, day, text):
     if name.startswith('flows/'):
         return f'---\nstatus: not-yet-replayed\nwaits: none\nlast-replay: none\nfrom: {item} {day}\n---\n\n{text.strip()}\n'
@@ -915,7 +939,7 @@ def promote_runbooks(ws, item):
         rel = f'sessions/{item}/runbooks/{name}'
         home = staged_home(name, text)
         flow = home.startswith('flows/')
-        dest = f'runbooks/{"" if flow else "systems/"}{home}'
+        dest = runbook_path(home)
         target = ws / dest
         if text is not None and f'{PROMOTION}{rel} {sha(text)}' in done:
             settled.add(name)

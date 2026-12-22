@@ -1114,7 +1114,7 @@ class CardClose(Case):
         'from item folder': 'runbook: runbooks/ledger.md, runbooks/audit.md', 'dot': 'runbook: ./{A}, ./{B}', 'abs': 'runbook: {WS}/{A}, {WS}/{B}',
         'names after path': 'runbook: {A}, audit.md', 'two lines': 'runbook: {A}\nrunbook: {B}', 'team home': 'runbook: runbooks/systems/ledger.md, runbooks/systems/audit.md',
         'angle': 'runbook: <{A}>, <{B}>', 'crlf': 'runbook: {A}, {B}\r', 'Runbooks:': 'runbooks: {A}, {B}', 'team folder': 'runbook: systems/ledger.md, systems/audit.md',
-        'bold outside the colon': '- **Runbook**: {A}\n  and {B}'}
+        'bold outside the colon': '- **Runbook**: {A}\n  and {B}', 'beside another file': 'runbook: sessions/item-12/runbooks/a.txt, {A}, {B}'}
     NAMES_NOTHING = {
         'folder only': 'runbook: sessions/item-12/runbooks/', 'braces': 'runbook: sessions/item-12/runbooks/{{ledger,audit}}.md', 'none learned': 'runbook: none learned',
         'none learned, a note': 'runbook: none learned, ledger.md and audit.md are notes', 'no line': 'nothing', 'placeholder': 'runbook: <the staged paths>',
@@ -1137,6 +1137,75 @@ class CardClose(Case):
                         self.assertEqual(event.runbook_line(self.ws, sid), (None, None))
                     promoted, _, refused = event.promote_runbooks(self.ws, 'item-12')
                     self.assertEqual((len(promoted), len(refused)), (2, 0) if taken else (0, 2), refused)
+
+    MENTIONS = {
+        'none learned see after': ('runbook: none learned, see CHANGES.md for why', ''), 'see before none learned': ('see CHANGES.md for why, runbook: none learned', ''),
+        'none': ('runbook: none, my notes are in CHANGES.md', ''), 'nothing new': ('runbook: nothing new learned. CHANGES.md is only a note', ''),
+        'aside': ('runbook: {A} (CHANGES.md is a note, not a runbook)', 'ledger.md'), 'why aside': ('runbook: {A}, see CHANGES.md for why', 'ledger.md'),
+        'next line prose': ('runbook: {A}\nThe diff is explained in CHANGES.md.', 'ledger.md'), 'next bullet': ('- runbook: {A}\n- wrote CHANGES.md for the reviewer', 'ledger.md'),
+        'list after entry': ('runbook: {A}\n- [ ] delete CHANGES.md', 'ledger.md'), 'task list': ('- [x] runbook: none learned\n- [ ] tidy CHANGES.md', ''),
+        'none learned then second none': ('runbook: none learned\n\nrunbook: left in CHANGES.md', ''), 'left in note': ('runbook: left in CHANGES.md', ''),
+        'left in path': ('runbook: left in {N}', ''), 'heading': ('## Runbook: what I did, CHANGES.md', ''), 'other item': ('runbook: sessions/item-13/runbooks/CHANGES.md', ''),
+        'other item abs': ('runbook: /w/sessions/item-13/runbooks/CHANGES.md', ''), 'item suffix': ('runbook: sessions/item-12b/runbooks/CHANGES.md', ''),
+        'other folder docs': ('runbook: docs/CHANGES.md', ''), 'url': ('runbook: https://x.example/repo/systems/CHANGES.md', ''),
+        'placeholder': ('runbook: <the staged paths | none learned>\nCHANGES.md holds the diff', ''), 'no line': ('I kept CHANGES.md', ''),
+        'quoted': ('> runbook: see CHANGES.md', ''), 'not a runbook': ('runbook: not CHANGES.md', ''),
+        'code fence': ('```\nrunbook: {N}\n```', 'CHANGES.md'), 'comment': ('<!--\nrunbook: {N}\n-->', 'CHANGES.md'),
+        'name then words': ('runbook: {A}\nCHANGES.md holds the diff', 'ledger.md'), 'dash and remark': ('runbook: `{A}` - new, CHANGES.md is a note', 'ledger.md'),
+        'full stop and remark': ('runbook: {A}. CHANGES.md is a note', 'ledger.md'), 'left in, then a path': ('runbook: left in the notes, {N}', '')}
+
+    def test_a_file_the_entry_mentions_and_does_not_list_stays_staged(self):
+        self.card('runbook: none learned')
+        self.run_cmd(*self.DONE)
+        for n, (form, (entry, taken)) in enumerate(self.MENTIONS.items()):
+            with self.subTest(form=form):
+                for name in ('ledger.md', 'CHANGES.md'):
+                    (Path(self.ws) / 'runbooks/systems' / name).unlink(missing_ok=True)
+                    self.stage(name, f'- fact {n}\n')
+                self.record(entry.format(A=f'{self.ITEM}ledger.md', N=f'{self.ITEM}CHANGES.md'))
+                promoted, _, refused = event.promote_runbooks(self.ws, 'item-12')
+                self.assertEqual(promoted, [f'runbooks/systems/{taken}'] if taken else [])
+                self.assertEqual(len([r for r in refused if 'write "runbook: ' in r]), 1 if taken else 2)
+
+    def test_a_name_that_holds_the_word_and_is_one_item(self):
+        self.card('runbook: pay-and-go.md and ledger.md')
+        for name in ('pay-and-go.md', 'ledger.md', 'go.md'):
+            self.stage(name, self.FACT)
+        self.run_cmd(*self.DONE)
+        self.assertEqual(set(self.team()), {'systems/billing.md', 'systems/pay-and-go.md', 'systems/ledger.md'})
+
+    def test_reading_the_record_grows_with_its_length_and_not_with_its_square(self):
+        self.card('nothing')
+        for form in (lambda n: 'runbook: ' + 'x' * n, lambda n: 'runbook: a\na' + '_' * n + ' z', lambda n: 'runbook: ' + '-' * n + ' z', lambda n: '-' * n + ' z',
+                     lambda n: 'runbook: a.md\n' * (n // 14), lambda n: 'runbook: ' + 'a.md' * (n // 4), lambda n: 'runbook: ' + 'a.md, ' * (n // 6),
+                     lambda n: 'runbook: ' + ' ' * n + 'z', lambda n: 'runbook: ' + '[' * n, lambda n: 'runbook: a.md' + '`' * n + ' z'):
+            took = []
+            for n in (4000, 32000):
+                self.record(form(n))
+                runs = []
+                for _ in range(3):
+                    start = time.process_time()
+                    event.named_runbooks(self.ws, 'item-12')
+                    runs.append(time.process_time() - start)
+                took.append(min(runs))
+            self.assertLess(took[1], 24 * took[0] + 0.02, form(20))
+
+    def test_a_named_runbook_that_is_gone_refuses_the_close_unless_its_file_waits_to_be_promoted(self):
+        self.card('runbook: ledger.md')
+        ws, sid = Path(self.ws), event.card_sid(self.ws, 'item-12')
+        self.stage('ledger.md', self.FACT)
+        self.stage('empty.md', '')
+        for path, lost in (('runbooks/systems/ledger.md', False), ('runbooks/flows/ledger.md', True), ('runbooks/sytems/ledger.md', True),
+                           ('sessions/item-13/runbooks/ledger.md', True), ('runbooks/systems/empty.md', True)):
+            self.record(f'runbook: {path}')
+            self.assertEqual(bool(event.runbook_line(self.ws, sid)[0]), lost, path)
+        self.record('runbook: ledger.md')
+        self.assertIn('promoted runbooks/systems/ledger.md', self.run_cmd(*self.DONE))
+        self.record(f'runbook: {self.ITEM}systems/ledger.md')
+        self.assertIsNone(event.runbook_line(self.ws, sid)[0])
+        (ws / 'runbooks/systems/ledger.md').unlink()
+        self.record('runbook: runbooks/systems/ledger.md')
+        self.assertIn('names what is not a file', event.runbook_line(self.ws, sid)[0])
 
     def test_a_path_that_is_no_file_and_was_never_staged_still_refuses_the_close(self):
         self.card(f'runbook: {self.ITEM}gone.md')
@@ -1253,7 +1322,7 @@ class CardClose(Case):
                 self.stage(name, head + (body and f'{body}\nround {n} {name}\n'))
             listed = {name for name in made if rnd.random() < .5}
             named = {name.split('/')[-1] for name in listed if name.rpartition('/')[0] in ('', 'systems')}
-            self.record('runbook: ' + ', '.join(self.ITEM + name for name in listed))
+            self.record('runbook: ' + ', '.join(self.ITEM + name for name in sorted(listed)))
             before = self.files()
             self.assertIsNone(event.runbook_line(self.ws, sid)[0])
             promoted, _, refused = event.promote_runbooks(self.ws, 'item-12')
