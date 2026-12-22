@@ -327,11 +327,16 @@ stop one that is trying. Known ways past, all confirmed on the system these hook
   zsh's own forms `repeat 3 { }`, `=( )`, `{x}` with no spaces and `if [[ ]] { }`.
 - **A `cd` or `pushd` that fails leaves the shell where it was.** When its folder can't be entered at the moment the gate
   looks, what follows is judged in both folders and the stricter answer counts. What only runs when the `cd` worked is not:
-  the commands tied to it by `&&`, and those after `|| exit` or `|| { ...; exit 1; }`. So a line that makes a folder first
-  (`mkdir x; cd x; ...`), one that relies on `set -e`, and `if ! cd x; then exit 1; fi` are judged in the first folder too.
+  the commands tied to it by `&&`, and those after `|| exit` or `|| { echo ...; exit 1; }` with nothing but `echo` and
+  `printf` before the `exit`. Every folder that `..` leaves has to be there too, as in the shell: `cd nope/../sub` fails.
+  So a line that makes a folder first (`mkdir x; cd x; ...`), one that relies on `set -e`, `if cd x; then ...; fi`,
+  `if ! cd x; then exit 1; fi; ...` and `cd x && a || exit 1; ...` are judged in the first folder too, and so is a `cd`
+  over a link where the text and the disk lead to different folders and one of them is missing.
   The refusal names what works: `cd <folder> && ...`, or full paths. Still read as if the `cd` had worked: a folder with
-  `$`, a backtick, a pattern or `{` in its name, a `cd` with a word too many, a folder removed between the look and the
-  run, and a line that mixes a folder it makes first with a `cd` that fails.
+  `$`, a backtick, a pattern or `{` in its name, a `cd` that may not have run (`true || cd sub; ...`,
+  `if cd nope; then cd sub; fi; ...`), one in a function that is called, a `cd` with a word too many, a folder removed
+  between the look and the run, a line that mixes a folder it makes first with a `cd` that fails, and a line that gives
+  `exit`, `echo` or `printf` another meaning first.
 - A hook that reads a command is passed by rewording it: quoting, a variable, a wrapper script, a function, command
   substitution, a tool the wiring does not list.
 - A shell write to the workspace's own `AGENTS.md` or `CLAUDE.md` passes the gate hook when the text can't tell which

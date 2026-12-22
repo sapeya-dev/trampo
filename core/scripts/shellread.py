@@ -1079,7 +1079,7 @@ def step(here, to):
     return short if len(short) < LONGEST_PATH / 2 else path
 
 
-def moved_to(here, args):
+def moved_to(here, args, step=step):
     """The folder `cd` leads to, or None when the text can't tell."""
     to = os.path.expanduser(next((a for a in args if not re.fullmatch(r'-[LPe@]+|--', a)), '~'))
     return None if here is None and not os.path.isabs(to) else step(here or '', to)
@@ -1087,14 +1087,21 @@ def moved_to(here, args):
 
 # a folder the text doesn't tell
 UNTOLD = re.compile(r'[$`*?\[{]')
-# `|| exit` or `|| { ...; exit; }`, with \0 between words and \x02 after each step; one that a pipe or & ends leaves the shell running
-GIVES_UP = re.compile(r'(?s)\|\|\x02(?:exit(?:\0\d+)?(?=\x02(?!\||&\x02).)|\{(?:\0|\x02\n\x02)(?:[^\x02{]*\x02[;\n]\x02)*exit(?:\0\d+)?(?=\x02[;\n]\x02\}\x02(?!\||&\x02).))')
+# `|| exit` or `|| { echo ...; exit; }`, with \0 between words and \x02 after each step; one that a pipe or & ends leaves the shell running
+GIVES_UP = re.compile(r'(?s)\|\|\x02(?:exit(?:\0\d+)?(?=\x02(?!\||&\x02).)|\{(?:\0|\x02\n\x02)(?:(?:echo|printf)\0[^\x02{]*\x02[;\n]\x02)*exit(?:\0\d+)?(?=\x02[;\n]\x02\}\x02(?!\||&\x02).))')
 
 
 @functools.lru_cache(maxsize=None)
 def enterable(folder):
     # the /. asks for the right to enter it, not only to see it
     return os.path.isdir(folder + '/.')
+
+
+@functools.lru_cache(maxsize=None)
+def enters(path):
+    """Whether `cd` works by both readings of `..`: a shell takes it off the text once what stands before it is there, the system follows links."""
+    left = [m.start() for m in re.finditer(r'/\.\.(?=/|$)', path)]
+    return (not left or enterable(path)) and all(enterable(os.path.normpath(path[:end])) for end in [*left, None])
 
 
 def take(toks, count, levels, header):
@@ -1159,7 +1166,7 @@ def placed(text, cwd='.', stays=False):
                 to = moved_to(level.here, said[1:]) if said[:1] in (['cd'], ['pushd']) else None
                 if at == last:
                     level.here = None
-                elif stays and to and not UNTOLD.search(' '.join(said)) and not enterable(os.path.normpath(to)):
+                elif stays and to and not UNTOLD.search(' '.join(said)) and not enters(moved_to(level.here and os.path.normpath(level.here), said[1:], os.path.join)):
                     after = [] if '!' in step[:step.taken] else steps[at + 1:at + 12]
                     if after[:1] == ['&&']:
                         level.here, level.back = None, level.here
@@ -1186,6 +1193,7 @@ def placed_within(text, cwd, stays=False, depth=0):
     return out + [found for folder, t in inner for found in placed_within(t, folder, stays, depth + 1)]
 
 
+@functools.lru_cache(maxsize=8)
 def placed_if_cd_fails(text, cwd):
     """placed_within() with each `cd` that would fail now read so, or [] when that puts no command in another folder."""
     stayed = placed_within(text, cwd, True)
