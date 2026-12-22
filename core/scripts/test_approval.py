@@ -1216,13 +1216,18 @@ class ControlFiles(Case):
         self.assertIn('declared by a person', self.bash('echo Robin Vale > ~/.config/trampo/user'))
 
 
+    def test_the_version_that_took_no_proposal_moves_with_each_release_that_leaves_the_change_out(self):
+        waiting = (ROOT / 'CHANGELOG.md').read_text().split('\n## [')[1]
+        self.assertTrue('(issue #209' not in waiting or [int(n) for n in common.core_version().split('.')] <= approval.LAST_WITHOUT,
+                        'a release went out without issue #209: set approval.LAST_WITHOUT, and the version in gates.md, to it')
+
     def test_an_instruction_file_journaled_before_the_upgrade_stays_valid_and_a_later_one_needs_its_proposal(self):
-        for version, sound in (('0.11.1', True), ('0.9.3', True), ('0.12.0', False), (None, False)):
+        for version, sound in (('0.12.0', True), ('0.9.3', True), ('0.12.1', False), (None, False)):
             for name in approval.INSTRUCTIONS:
                 with self.subTest(version=version, name=name):
                     events = [{'ev': 'start', 'sid': 's7', 'core_version': version}, {'ev': 'write', 'sid': 's7', 'path': name, 'text': 'x'}]
                     self.assertEqual(approval.unapproved_control_writes(self.ws, events) == [], sound)
-        events = [{'ev': 'start', 'sid': 's7', 'core_version': '0.11.1'}, {'ev': 'write', 'sid': 's7', 'path': 'constitution.md', 'text': 'x'}]
+        events = [{'ev': 'start', 'sid': 's7', 'core_version': '0.12.0'}, {'ev': 'write', 'sid': 's7', 'path': 'constitution.md', 'text': 'x'}]
         self.assertEqual(len(approval.unapproved_control_writes(self.ws, events)), 1)
         with self.assertRaises(SystemExit) as cm:
             self.journal('AGENTS.md', 'x')
@@ -1287,17 +1292,80 @@ class InstructionFiles(Case):
         self.assertIn('more than one control file', self.bash('echo x > AGENTS.md; echo x > CLAUDE.md'))
         self.asked('CLAUDE.md', self.bash('cp AGENTS.md CLAUDE.md'))
 
-    def test_a_link_is_judged_by_its_place_and_by_the_file_it_leads_to(self):
+    def test_each_command_is_judged_in_its_own_folder(self):
+        for name in approval.INSTRUCTIONS:
+            for cmd in ('cat {f}; cd code && echo x > {f}', 'cd code && echo x > {f} && cd .. && cat {f}', 'cat {f} && (cd code && echo x > {f})',
+                        "bash -c 'cd code && echo x > {f}'", 'cp {f} /tmp/a; cd code; cp x {f}', 'F={f}; cd code; echo x > $F', 'echo "write > {f}"',
+                        'echo "a > {f}" > notes.md', "git commit -m 'write > {f}'"):
+                self.assertIsNone(self.bash(cmd.format(f=name)), cmd)
+            for cmd in ('cat code/{f}; echo x > {f}', '(cd code && echo x > {f}); echo x > {f}', 'echo x > {f}; cd code && echo x > {f}',
+                        "cd code; bash -c 'cd .. && echo x > {f}'", 'echo x > "$PWD/{f}"', f'D={self.ws}; echo x > $D/{{f}}',
+                        "echo 'echo x > {f}' | sh", 'rm {f}; echo x > {f}'):
+                self.asked(name, self.bash(cmd.format(f=name)), cmd)
+
+    def test_a_form_that_passes_for_the_constitution_passes_for_them_too(self):
+        for cmd in (*self.READS, "gh pr comment 3 --body 'tee {f}'", "gh pr comment 3 --body 'tell {f}'", 'ssh host "cat {f}"', 'ssh host "echo x > {f}"',
+                    "python3 -c \"print(open('{f}').read())\"", "python3 - <<'EOF'\nopen('notes/a.md', 'w').write('see {f}')\nEOF",
+                    'docker run img sh -c "echo x > {f}"', 'git commit -F - <<EOF\nwrite > {f}\nEOF'):
+            if self.bash(cmd.format(f='constitution.md')) is None:
+                self.assertIsNone(self.bash(cmd.format(f='AGENTS.md')), cmd)
+
+    def test_the_other_checkouts_of_the_workspace_count_and_other_repositories_do_not(self):
+        testenv.sh(self.ws, 'git', 'add', 'workspace.yaml')
+        testenv.sh(self.ws, 'git', 'commit', '-q', '-m', 'w')
+        tree = Path(self.tmp.name) / 'tree'
+        testenv.sh(self.ws, 'git', 'worktree', 'add', '-q', str(tree), '-b', 'side')
+        testenv.sh(self.beside, 'git', 'init', '-q')
+        for here, there in ((self.ws, tree), (tree, self.ws)):
+            for cmd in (f'echo x > {there}/AGENTS.md', f'echo x > ../{there.name}/AGENTS.md', f'cd {there} && echo x > AGENTS.md'):
+                self.asked('AGENTS.md', self.bash(cmd, cwd=here), cmd)
+            self.assertIsNone(self.bash(f'echo x > {there}/sub/AGENTS.md', cwd=here))
+            self.assertIsNone(self.bash(f'echo x > {self.beside}/AGENTS.md', cwd=here))
+
+    def named(self, why):
+        return set(re.findall(r'([A-Z]+\.md) is a control file', why or ''))
+
+    def test_a_link_waits_for_the_name_its_commit_will_change(self):
         (self.ws / 'AGENTS.md').write_text('x')
         (self.ws / 'CLAUDE.md').symlink_to('AGENTS.md')
         (self.ws / 'code/AGENTS.md').symlink_to(self.ws / 'AGENTS.md')
-        self.asked('AGENTS.md', self.gate('Edit', {'file_path': str(self.ws / 'CLAUDE.md')}))
-        self.asked('AGENTS.md', self.gate('Edit', {'file_path': str(self.ws / 'code/AGENTS.md')}))
-        for cmd in ('echo x > code/AGENTS.md', 'echo x > CLAUDE.md'):
-            self.asked('AGENTS.md', self.bash(cmd), cmd)
+        python = "python3 -c \"open('CLAUDE.md', 'w').write('x')\""
+        for cmd, want in (('echo x > CLAUDE.md', 'AGENTS'), ('tee CLAUDE.md < x', 'AGENTS'), ('cp x.md CLAUDE.md', 'AGENTS'),
+                          ('curl -oCLAUDE.md https://x.invalid', 'AGENTS'), ('ln -sf docs/r.md CLAUDE.md', 'CLAUDE'), ('mv x.md CLAUDE.md', 'CLAUDE'),
+                          ("sed -i '' s/a/b/ CLAUDE.md", 'CLAUDE'), ('rm CLAUDE.md && echo x > CLAUDE.md', 'CLAUDE'), (python, 'AGENTS CLAUDE'),
+                          ('cp -a x.md CLAUDE.md', 'AGENTS CLAUDE'), ('echo x > code/AGENTS.md', 'AGENTS'), ('ln -sf x code/AGENTS.md', ''),
+                          ('cat CLAUDE.md', '')):
+            self.assertEqual(self.named(self.bash(cmd)), {f'{w}.md' for w in want.split()}, cmd)
+        self.assertEqual(self.named(self.bash(python, ('human', 'Approved AGENTS.md'))), {'CLAUDE.md'})
+        self.assertIsNone(self.bash(python, ('human', 'Yes, change AGENTS.md and CLAUDE.md')))
+        for path in ('CLAUDE.md', 'code/AGENTS.md'):
+            self.assertEqual(self.named(self.gate('Edit', {'file_path': str(self.ws / path)})), {'AGENTS.md'})
         (self.ws / 'CLAUDE.md').unlink()
         (self.ws / 'CLAUDE.md').symlink_to('code/rules.md')
         self.asked('CLAUDE.md', self.bash('echo x > CLAUDE.md'))
+
+
+class APathInAYes(Case):
+    """A yes names a control file of the workspace, and a path in it that leads elsewhere names another file."""
+
+    def test_a_path_that_leads_elsewhere_does_not_name_the_workspaces_file(self):
+        for rel in ('AGENTS.md', 'constitution.md', 'workspace.yaml', 'memory/shared/grants.md', '.claude/settings.json', 'slots/tracker',
+                    '.claude/skills/tidy-up/SKILL.md'):
+            call = ('Write', {'file_path': str(self.ws / rel), 'content': 'x'})
+            for other in (f'code/app/{rel}', f'/srv/{rel}', f'~/{rel}', f'../{rel}'):
+                for said in (f'Yes, change {other}', f'Approved {other}.', f'Yes, change `{other}`'):
+                    self.assertIn('needs a yes', self.gate(*call, ('human', said)) or 'opened', said)
+                self.assertIsNone(self.gate(*call, ('human', f'Yes, change {other} and {rel}')), other)
+            for own in (rel, f'./{rel}', f'{self.ws}/{rel}', f'**{rel}**', f'`{rel}`.'):
+                self.assertIsNone(self.gate(*call, ('human', f'Yes, change {own}')), own)
+        for said, rel in (('Yes, change slots/', 'slots/tracker'), ('Yes, change skills/tidy-up', '.claude/skills/tidy-up/SKILL.md'), ('Approved grants.md', 'memory/shared/grants.md')):
+            self.assertIsNone(self.gate('Write', {'file_path': str(self.ws / rel), 'content': 'x'}, ('human', said)), said)
+
+    def test_a_no_about_another_path_still_holds_and_other_gates_read_as_before(self):
+        call = ('Write', {'file_path': str(self.ws / 'constitution.md'), 'content': 'x'})
+        said = ('human', 'Yes, change constitution.md'), ('human', "No, don't change code/constitution.md")
+        self.assertIn('is a no', self.gate(*call, *said) or 'opened')
+        self.assertIsNone(self.bash(SEND, ('human', 'Yes, send sessions/refund-letter')))
 
 
 class Outside(Case):

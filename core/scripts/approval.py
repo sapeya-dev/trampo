@@ -13,6 +13,7 @@ the subject and the sentences beside it, and the latest message with a verdict d
   approval.py check SUBJECT TEXT   how the gate reads TEXT as a typed answer about SUBJECT: yes, no or none, and the
                                    shortest yes. Run it on any approval line before asking a person to type it.
 """
+import functools
 import hashlib
 import json
 import os
@@ -64,6 +65,20 @@ def control_label(rel):
             first = rel[len(skills_dir) + 1:].split('/')[0]
             return 'skills/' + (first[:-3] if first.endswith('.md') else first)
     return None
+
+
+@functools.lru_cache(maxsize=8)
+def checkouts(ws):
+    """The workspace and every other checkout of its repository."""
+    listed_by_git = git(ws, 'worktree', 'list', '--porcelain')[1].splitlines()
+    return [os.path.realpath(ws), *(os.path.realpath(line[9:]) for line in listed_by_git if line.startswith('worktree '))]
+
+
+def control_at(ws, path):
+    """The control label of the file at this path, by the folder it is in: a link counts as itself."""
+    folder, name = os.path.split(path)
+    here = os.path.join(os.path.realpath(folder), name).casefold()
+    return next((label for top in checkouts(str(ws)) if (label := control_label(os.path.relpath(here, top.casefold())))), None)
 
 
 def skill_problem(label):
@@ -238,6 +253,22 @@ def verdict(text, key, also=(), action=()):
     return None
 
 
+PATH_IN_TEXT = re.compile(r"""[^\s"'`()\[\]{}<>*,;:]*/[^\s"'`()\[\]{}<>*,;:]*""")
+CONTROL_KEYS = {control_label(p) for p in (*CONTROL_FILES, *(f'{d}/x' for d in CONTROL_DIRS))}
+
+
+def read_yes(ws, text, key, also=(), action=()):
+    """verdict(), but a path that leads to another file is no yes to the control file of its name."""
+    said = verdict(text, key, also, action)
+    if said != 'yes' or not (key in CONTROL_KEYS or key.startswith('skills/')):
+        return said
+
+    def own(m):
+        path = os.path.join(ws, os.path.expanduser(m[0].rstrip('.!?')))
+        return m[0] if m[0].casefold().startswith(key.casefold()) or control_at(ws, path + 'x' * path.endswith('/')) == key else '_'
+    return said if verdict(PATH_IN_TEXT.sub(own, text), key, also, action) == 'yes' else None
+
+
 def said_by_person(transcript):
     """Every message the runtime marks as a person's, once each; `turn` counts the ones sent between turns before it."""
     out, seen, turn = [], set(), 0
@@ -375,7 +406,7 @@ def decide(ws, key, transcript, text='', cfg=None, also=(), since=0, action=(), 
     approvers = listed(cfg if cfg is not None else approved_config(ws), 'approvers')
     me = common.identity(ws)
     mine = any(same(me, a) for a in approvers)
-    read = [(t, verdict(t['text'], key, (also if t['turn'] >= since else ()) or ((key,) if t['midturn'] else ()), action))
+    read = [(t, read_yes(ws, t['text'], key, (also if t['turn'] >= since else ()) or ((key,) if t['midturn'] else ()), action))
             for t in said_by_person(transcript)]
     unnamed = [t for t, v in read if t['midturn'] and v == 'yes' and verdict(t['text'], key, (), action) != 'yes']
     read = [(t, v) for t, v in read if t not in unnamed]
@@ -605,7 +636,7 @@ def proof_problem(ws, e, approvers, strict=True, transcripts=None):
                 f'{project_dirs(ws, transcripts)[0]})') if strict else None
     for t in (t for text in texts for t in said_by_person(text)):
         if t['sitting'] == sitting and sha(t['text']) == digest and e.get('msg_at', None if strict else t['stamp']) == t['stamp'] \
-                and verdict(t['text'], str(e.get('key') or '')) == 'yes':
+                and read_yes(ws, t['text'], str(e.get('key') or '')) == 'yes':
             return None
     return 'no message a person typed in that sitting matches the text and time in the approve line, so it is not a typed message'
 
@@ -642,7 +673,7 @@ def control_approval(ws, sid, rel, approval):
 
 
 # the last version whose journal took the instruction files with no proposal
-LAST_WITHOUT = [0, 11, 1]
+LAST_WITHOUT = [0, 12, 0]
 
 
 def unapproved_control_writes(ws, events):
@@ -669,7 +700,7 @@ def shortest_yes(key):
 
 def check(key, text):
     """(exit status, what to print) for `approval.py check`: 0 yes, 1 no or none."""
-    said = verdict(text, key)
+    said = read_yes(os.getcwd(), text, key)
     tail = f'. The shortest yes: "{shortest_yes(key)}", typed on its own line with nothing after it.'
     if said == 'yes':
         return 0, f'yes: the gate reads this as agreeing to {key}'

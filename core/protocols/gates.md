@@ -14,8 +14,13 @@ does not stop. The code is `scripts/hooks.py` (the gate hook), `scripts/approval
   or what it is told. `modes/` is not on the list: working instructions are edited directly. The list is
   `CONTROL_FILES` and the folders beside it in `scripts/approval.py`; every check reads it there.
 - **`AGENTS.md` and `CLAUDE.md` count at the workspace's top only.** One in a code repository, a worker's checkout or a
-  subfolder is an ordinary file. So the gate hook reads where a shell command's path leads, from the folder the command
-  runs in, and lets the command through when the text can't tell it. "Known ways past" below lists what that misses.
+  subfolder is an ordinary file; one at the top of another checkout of the workspace's repository, a git worktree, counts.
+  So the gate hook judges each command of a line in the folder it runs in, and lets it through when the text can't tell
+  where its path leads. "Known ways past" below lists what that misses.
+  For a link the hook asks for the file the commit will change: the one it leads to when the command writes through it
+  (`>`, `tee`, `cp`), the link's own name when the command puts another file in its place (`ln -sf`, `mv`, `sed -i`,
+  or `rm` first), and both when the text can't tell (a script's write call, `cp -a`). A link to a file no yes names is
+  asked about by its own name.
 - **Outside the workspace, when the team turns it on.** With `outside: ask-first`, a file tool's write outside the
   workspace, the temp folder and the working areas a person declared (`areas` in the machine's config folder) waits
   for a yes. Off by default; setup turns it on when the team's changes pass no review before they take effect.
@@ -134,7 +139,9 @@ name does not say its effect is made strong by listing its name under `strong_ga
 ## Changing a control file
 
 - **storage: git.** The edit waits for an approver's yes naming the file (`workspace.yaml`, `.claude/settings.json`). A folder is named with its slash (`slots/`, `agents/`,
-  `findings/`, `.claude/hooks/`, `.claude/agents/`) or by the path of the file in it: the folder's word alone does not count. Its
+  `findings/`, `.claude/hooks/`, `.claude/agents/`) or by the path of the file in it: the folder's word alone does not count. A path in
+  the yes that leads elsewhere (`code/app/AGENTS.md`, `~/.claude/settings.json`) names another file and opens nothing
+  here; the file's path from the top of the workspace, or in full, does. Its
   commit carries `Approved-by: <approver> <reference>`, where the reference is the id `event.py approvals` shows. A
   line that holds anything else, or no space between the two, covers nothing. The pre-push hook refuses a push to the
   team branch whose control-file changes lack that line, name someone the team's copy did not list before the push,
@@ -215,7 +222,7 @@ name does not say its effect is made strong by listing its name under `strong_ga
   <commit>` is run, and the session ledger that holds the yes is committed and pushed with it.
 - **storage: files.** The file changes only through `event.py journal --approval proposals/<file>.md`, after an
   approver said yes to that proposal by name; the proposal lists the file under `target:`. The health check fails a
-  control file written any other way. An `AGENTS.md` or `CLAUDE.md` journaled in a session that an earlier version (0.11.1
+  control file written any other way. An `AGENTS.md` or `CLAUDE.md` journaled in a session that an earlier version (0.12.0
   or older) opened stays valid.
 
 ## Which workspace a call answers to
@@ -314,7 +321,9 @@ stop one that is trying. Known ways past, all confirmed on the system these hook
 - A hook that reads a command is passed by rewording it: quoting, a variable, a wrapper script, a function, command
   substitution, a tool the wiring does not list.
 - A shell write to the workspace's own `AGENTS.md` or `CLAUDE.md` passes the gate hook when the text can't tell which
-  file it is: a folder in a variable (`"$PWD/CLAUDE.md"`, `cd "$DIR" && ...`), after `cd -`, or in another language that
+  file it is: a folder in a variable the line does not set to plain text (`"$DIR/CLAUDE.md"`), after any `cd` to a variable,
+  after `cd -` or a `cd` that may not have run (`cd x || ...`, `false && cd x; ...`), a name spelled by a pattern
+  (`[C]LAUDE.md`, `~+/CLAUDE.md`), a redirect after a `{ }` group that changed folder, or in another language that
   changes folder first. A write to another file one of them imports or links to is not asked about either, except
   `constitution.md`, nor is one to the other files the runtime loads (`CLAUDE.local.md`, `.claude/CLAUDE.md`,
   `.claude/rules/`). The pre-push check reads the commit, so it refuses every one of the first kind and none of the second.

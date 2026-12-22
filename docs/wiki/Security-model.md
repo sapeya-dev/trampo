@@ -70,7 +70,8 @@ unanswered ask is a no.
 - **Control files.** `AGENTS.md` and `CLAUDE.md` at the top of the workspace, `workspace.yaml`, `constitution.md`, `memory/shared/grants.md`,
   `memory/shared/approval-gates.md`, `.claude/settings.json`, and everything under `slots/`, `agents/`,
   `findings/`, `.claude/hooks/`, `.claude/agents/` and `.claude/skills/`. They decide what the assistant may do, or
-  what every session is told. `AGENTS.md` and `CLAUDE.md` anywhere else, such as in a code repository, are ordinary files. `modes/` is
+  what every session is told. `AGENTS.md` and `CLAUDE.md` anywhere else, such as in a code repository, are ordinary files, and a yes naming
+  one by its path (`code/app/AGENTS.md`) does not open the workspace's own; that holds for every control file. `modes/` is
   not on the list: working instructions are edited directly. The assistant writes a control file only on an
   approver's yes that names it. A file at the workspace root is named by its name (`workspace.yaml`). The settings
   file is named as `.claude/settings.json`. A control folder is named by its path with the slash (`slots/`,

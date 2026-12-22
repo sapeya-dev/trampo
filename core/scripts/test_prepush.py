@@ -1449,6 +1449,33 @@ class InstructionFiles(YesOfTheGateHook):
                 self.edit('', f'code/{name}')
                 self.passes()
 
+    def test_a_yes_about_another_repositorys_file_covers_no_push(self):
+        for name in ('AGENTS.md', 'constitution.md'):
+            self.edit(self.approve(name, text=f'Yes, change code/app/{name}'), name)
+            self.refused('typed message')
+            self.back()
+
+    def test_the_yes_the_gate_asks_for_at_a_link_covers_its_push(self):
+        import hooks
+        (self.ws / 'AGENTS.md').write_text('rules\n')
+        (self.ws / 'CLAUDE.md').symlink_to('AGENTS.md')
+        testenv.sh(self.ws, 'git', 'add', 'AGENTS.md', 'CLAUDE.md')
+        testenv.sh(self.ws, 'git', 'commit', '-q', '-m', 'link')
+        self.unchecked()
+        for n, (cmd, name) in enumerate((('echo x > CLAUDE.md', 'AGENTS.md'), ('ln -sf notes.md CLAUDE.md', 'CLAUDE.md'),
+                                         ('rm CLAUDE.md && echo x > CLAUDE.md', 'CLAUDE.md'))):
+            with self.subTest(cmd):
+                testenv.sh(self.ws, 'git', 'fetch', '-q', 'origin')
+                self.back()
+                said = [('human', 'hello')] * n + [('human', f'Approved {name}')]
+                self.assertIsNone(hooks.gate_why({'tool_name': 'Bash', 'tool_input': {'command': cmd}, 'cwd': str(self.ws), 'session_id': self.sitting,
+                                                  'transcript_path': testenv.sitting(self.ws, self.sitting, *said)}))
+                ref = [e for e in common.session_events(self.ws, self.sid) if e.get('ev') == 'approve'][-1]['event_id']
+                self.commit('ledger', f'telemetry/events/{self.sid}.jsonl', None)
+                testenv.sh(self.ws, 'sh', '-c', cmd)
+                testenv.sh(self.ws, 'git', 'commit', '-qam', f'change\n\nApproved-by: Robin Vale {ref}')
+                self.passes()
+
     def test_a_merge_brings_in_an_approved_change_and_no_other(self):
         for trailer, fine in ((None, False), (self.approve('CLAUDE.md'), True)):
             testenv.sh(self.ws, 'git', 'checkout', '-q', '-b', f'side-{fine}')
