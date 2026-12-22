@@ -4,6 +4,7 @@ approver's name on the commit, or adds a claim about live state with no date and
 cannot tell."""
 import contextlib
 import io
+import json
 import os
 import subprocess
 import sys
@@ -58,8 +59,10 @@ class Case(unittest.TestCase):
         self.sittings = getattr(self, 'sittings', 0) + 1
         sitting = f'{Path(self.tmp.name).name}-{self.sittings}'
         self.said = Path(testenv.sitting(self.ws, sitting, ('human', text)))
+        stamp = f'2026-01-05T09:{self.sittings:02d}:00.000Z'
+        self.said.write_text(self.said.read_text().replace('2026-01-05T09:00:00.000Z', stamp))
         line = {'ev': 'approve', 'gate': 'control file', 'by': by, 'via': 'typed', 'key': label, 'msg_sha': approval.sha(text),
-                'sitting': sitting, **change}
+                'msg_at': stamp, 'sitting': sitting, **change}
         e = common.append(self.ws, 's1', {k: v for k, v in line.items() if v is not None})
         self.commit('ledger', 'telemetry/events/s1.jsonl', None)
         return f"Approved-by: {by} {e['event_id']}"
@@ -240,6 +243,239 @@ class ControlFiles3(ControlFilesWorld):
         self.commit('main work', 'other.md', 'y\n')
         testenv.sh(self.ws, 'git', 'merge', '-q', '--no-ff', '-m', 'merge side', 'side')
         self.assertEqual(self.push().returncode, 0)
+
+
+class CopiedYesWorld(Case):
+    def edit(self, trailer, rel='workspace.yaml'):
+        self.edits = getattr(self, 'edits', 0) + 1
+        f = self.ws / rel
+        self.commit(f'change {self.edits}\n\n{trailer}', rel, (f.read_text() if f.exists() else '') + f'# change {self.edits}\n')
+
+    def line(self, trailer):
+        return next(e for e in common.load_events(self.ws)[0] if e['event_id'] == trailer.split()[-1])
+
+    def copy(self, trailer, sid='s1', **change):
+        """The line behind this trailer once more, under a new id. Returns the trailer that cites the copy."""
+        e = common.append(self.ws, sid, {**self.line(trailer), **change})
+        self.commit('ledger', f'telemetry/events/{sid}.jsonl', None)
+        return f"Approved-by: {e['by']} {e['event_id']}"
+
+    def used(self, **change):
+        trailer = self.approve('workspace.yaml', **change)
+        self.edit(trailer)
+        self.passes()
+        return trailer
+
+    def passes(self):
+        r = self.push()
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def refused(self, word='already stood for another commit'):
+        r = self.push()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(word, r.stderr)
+
+    def back(self):
+        testenv.sh(self.ws, 'git', 'reset', '-q', '--hard', 'origin/main')
+
+    def unchecked(self):
+        """What reached the team branch before this version, or past the hook."""
+        testenv.sh(self.ws, 'git', 'push', '-q', '--no-verify', 'origin', 'main')
+
+    def fresh_clone(self):
+        """From here on the work is done in a new clone, on a machine that holds no transcript."""
+        clone = Path(self.tmp.name) / 'clone'
+        testenv.sh(self.tmp.name, 'git', 'clone', '-q', str(self.origin), str(clone))
+        testenv.sh(clone, 'git', 'config', 'user.name', 'Robin Vale')
+        testenv.sh(clone, 'git', 'config', 'user.email', 'test@example.invalid')
+        prepush.install(clone, Path(self.tmp.name) / 'no-transcripts')
+        self.ws = clone
+
+
+class CopiedYes(CopiedYesWorld):
+    def test_a_copy_of_a_used_yes_under_a_new_id_is_refused_whatever_else_it_changes(self):
+        first = self.used()
+        for sid, change in (('s1', {}), ('s1', {'note': 'x', 'path': 'workspace.yaml'}), ('s2', {}), ('s2', {'subject': 'other'})):
+            with self.subTest(sid=sid, **change):
+                self.edit(self.copy(first, sid, **change))
+                self.refused()
+                self.back()
+
+    def test_a_copy_in_another_field_order_with_its_own_time_is_refused(self):
+        first = self.used()
+        line = {**self.line(first), 'event_id': 'f' * 32, 'ts': '2026-01-06T00:00:00.000Z', 'ns': 1, 'sid': 's9'}
+        with (self.ws / 'telemetry/events/s1.jsonl').open('a') as f:
+            f.write(json.dumps(dict(reversed(line.items()))) + '\n')
+        self.commit('ledger', 'telemetry/events/s1.jsonl', None)
+        self.edit(f"Approved-by: Robin Vale {'f' * 32}")
+        self.refused()
+
+    def test_a_copy_in_another_approvers_name_is_refused(self):
+        self.commit('two approvers', 'workspace.yaml', self.more_approvers())
+        self.unchecked()
+        self.edit(self.copy(self.used(), by='Sam Okoro'))
+        self.refused()
+
+    def test_a_copy_that_points_to_no_typed_message_is_refused_before_any_commit_cites_it(self):
+        first = self.used()
+        real = self.line(first)
+        for change in ({'msg_at': '2026-01-05T09:44:00.000Z'}, {'msg_at': None}, {'msg_at': real['msg_at'].lower()}, {'msg_at': [real['msg_at']]},
+                       {'msg_at': real['msg_at'].replace('Z', '+00:00')}, {'msg_sha': real['msg_sha'].upper()}, {'sitting': 'another'}):
+            with self.subTest(**change):
+                self.copy(first, **change)
+                self.refused('typed message')
+                self.back()
+
+    def test_a_copy_in_another_letter_case_is_no_yes_for_the_file(self):
+        first = self.used()
+        for change in ({'gate': 'Control File'}, {'key': 'WORKSPACE.yaml'}):
+            with self.subTest(**change):
+                self.edit(self.copy(first, **change))
+                self.refused('approve record')
+                self.back()
+
+
+class CopiedYes2(CopiedYesWorld):
+    def test_a_yes_and_its_copy_in_one_push_cover_the_first_commit_only(self):
+        first = self.approve('workspace.yaml')
+        self.edit(first)
+        self.edit(self.copy(first))
+        self.refused()
+
+    def test_two_copies_and_no_use_of_the_original_cover_one_commit(self):
+        first = self.approve('workspace.yaml')
+        one, two = self.copy(first), self.copy(first)
+        self.edit(one)
+        self.passes()
+        self.edit(two)
+        self.refused()
+        self.back()
+        self.edit(first)
+        self.refused()
+
+    def test_a_copy_the_teams_copy_already_holds_is_refused_from_a_fresh_clone_too(self):
+        second = self.copy(self.used())
+        self.passes()
+        self.edit(second)
+        self.refused()
+        self.fresh_clone()
+        self.edit(second)
+        self.refused()
+
+    def test_a_copy_in_a_sitting_that_holds_the_same_message_is_the_same_yes(self):
+        first = self.used()
+        fork = f"{self.line(first)['sitting']}-fork"
+        self.said.with_name(f'{fork}.jsonl').write_text(self.said.read_text().replace(self.line(first)['sitting'], fork))
+        self.edit(self.copy(first, sitting=fork))
+        self.refused()
+
+    def test_a_used_record_cannot_leave_the_ledger_or_change_in_it(self):
+        first = self.used()
+        ledger = self.ws / 'telemetry/events/s1.jsonl'
+        kept = ledger.read_text()
+        for text in ('', kept.replace('"control file"', '"other"'), kept + kept.replace('"control file"', '"other"')):
+            with self.subTest(text[:20]):
+                self.commit('ledger', 'telemetry/events/s1.jsonl', text)
+                self.refused(self.line(first)['event_id'][:10] if text else first.split()[-1][:10])
+                self.back()
+
+
+class SeparateYeses(CopiedYesWorld):
+    def test_two_messages_with_the_same_text_cover_two_commits(self):
+        self.used()
+        self.used()
+        self.edit(self.approve('workspace.yaml'))
+        self.edit(self.approve('workspace.yaml'))
+        self.passes()
+
+    def test_two_messages_with_the_same_text_in_one_sitting_cover_two_commits_from_a_fresh_clone_too(self):
+        first = self.approve('workspace.yaml')
+        again = self.said.read_text().replace(self.line(first)['msg_at'], '2026-01-05T11:30:00.000Z')
+        self.said.write_text(self.said.read_text() + again)
+        second = self.copy(first, msg_at='2026-01-05T11:30:00.000Z')
+        self.edit(first)
+        self.passes()
+        self.fresh_clone()
+        self.edit(second)
+        self.passes()
+
+    def test_one_message_that_approves_two_files_covers_each_of_them_once(self):
+        first = self.approve('workspace.yaml', text='yes, change workspace.yaml and constitution.md')
+        second = self.copy(first, key='constitution.md')
+        self.edit(first)
+        self.edit(second, 'constitution.md')
+        self.passes()
+        self.edit(self.copy(second), 'constitution.md')
+        self.refused()
+
+    def test_a_typed_yes_and_a_reply_are_two_and_one_reply_is_one(self):
+        first = self.used()
+        asks = self.ws / '.trampo/state/ask/desk.jsonl'
+        asks.parent.mkdir(parents=True, exist_ok=True)
+        asks.write_text(''.join(json.dumps(e) + '\n' for e in (
+            {'ev': 'ask', 'key': 'q1', 'subject': 'workspace.yaml', 'options': []},
+            {'ev': 'answer', 'id': '17', 'key': 'q1', 'by': 'Robin Vale', 'text': 'yes', 'at': '2026-01-05T10:00:00Z'})))
+        reply = self.copy(first, via='bridge', ref='17', msg_sha=None, msg_at=None)
+        self.edit(reply)
+        self.passes()
+        self.edit(self.copy(reply, msg_at='2026-01-05T10:00:00.000Z'))
+        self.refused()
+
+    def test_older_records_with_no_time_on_the_teams_copy_count_by_id(self):
+        first = self.approve('workspace.yaml', msg_at=None)
+        second = self.copy(first)
+        self.unchecked()
+        self.edit(first)
+        self.edit(second)
+        self.passes()
+        self.edit(second)
+        self.refused()
+
+    def test_commits_already_on_the_team_branch_stay_valid(self):
+        import agent
+        first = self.approve('workspace.yaml')
+        self.edit(first)
+        self.edit(self.copy(first))
+        self.unchecked()
+        self.commit('notes', 'notes.md', 'x\n')
+        self.passes()
+        self.assertTrue(agent.approved(self.ws, 'HEAD~1', ['workspace.yaml']))
+        self.edit(self.approve('workspace.yaml'))
+        self.passes()
+
+
+class YesOfTheGateHook(CopiedYesWorld):
+    """The approve lines the gate hook itself writes, one for each edit it let through."""
+
+    def setUp(self):
+        super().setUp()
+        import event
+        self.sitting = f'{Path(self.tmp.name).name}-edits'
+        with contextlib.redirect_stdout(io.StringIO()):
+            event.main(['open', '--ws', str(self.ws), '--kind', 'adhoc', '--subject', 'tidy-up', '--session', self.sitting])
+        self.sid = common.active(self.ws, self.sitting)[0]
+
+    def allowed(self, *said):
+        """The trailer of the line the hook writes when it lets one edit of workspace.yaml through."""
+        import hooks
+        self.assertIsNone(hooks.gate_why({'tool_name': 'Write', 'tool_input': {'file_path': str(self.ws / 'workspace.yaml'), 'content': 'x'},
+                                          'cwd': str(self.ws), 'session_id': self.sitting,
+                                          'transcript_path': testenv.sitting(self.ws, self.sitting, *said)}))
+        last = [e for e in common.session_events(self.ws, self.sid) if e.get('ev') == 'approve'][-1]
+        self.commit('ledger', f'telemetry/events/{self.sid}.jsonl', None)
+        return f"Approved-by: Robin Vale {last['event_id']}"
+
+    def test_one_message_behind_two_edits_covers_one_commit_and_the_same_words_typed_again_cover_another(self):
+        yes = ('human', 'yes, change workspace.yaml')
+        one, two = self.allowed(yes), self.allowed(yes)
+        self.assertNotEqual(one, two)
+        self.edit(one)
+        self.passes()
+        self.edit(two)
+        self.refused()
+        self.back()
+        self.edit(self.allowed(yes, yes))
+        self.passes()
 
 
 class Memory(Case):

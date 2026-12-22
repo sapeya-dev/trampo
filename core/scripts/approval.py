@@ -511,10 +511,19 @@ def sitting_transcripts(ws, sitting, top=None):
     return out
 
 
+POINTS_TO = {'typed': ('msg_sha', 'msg_at'), 'bridge': ('ref',)}
+
+
+def yes_of(e):
+    """The yes this line records, the same under any id: what it points to, its gate and subject, else the line's own id."""
+    told = [e.get(k) for k in POINTS_TO.get(str(e.get('via')), ())]
+    return tuple(map(str, (e.get('via'), *told, e.get('gate'), e.get('key')))) if told and all(told) else str(e.get('event_id'))
+
+
 def proof_problem(ws, e, approvers, strict=True, transcripts=None):
     """Why this approve line cannot be tied to a person's yes, or None. A line stands only on what the hook read: the
-    message a person typed, found by its hash in the runtime's transcript of the line's sitting, or the bridge reply it
-    cites. `strict` refuses a transcript that can no longer be read; the health check, reading old sittings, does not.
+    message a person typed, found by its hash and time in the runtime's transcript of the line's sitting, or the bridge
+    reply it cites. `strict` refuses a transcript no longer there and a line with no time; the health check does not.
     `transcripts` names the runtime's transcript folder for a caller that must not take it from its environment."""
     if e.get('ev') != 'approve':
         return 'it is not an approve line'
@@ -537,9 +546,10 @@ def proof_problem(ws, e, approvers, strict=True, transcripts=None):
         return ('the approve line cannot be tied to a typed message: the transcript of its sitting cannot be read on this '
                 f'machine (looked in {project_dirs(ws, transcripts)[0]})') if strict else None
     for t in (t for text in texts for t in typed(text)):
-        if t['sitting'] == sitting and sha(t['text']) == digest and verdict(t['text'], str(e.get('key') or '')) == 'yes':
+        if t['sitting'] == sitting and sha(t['text']) == digest and e.get('msg_at', None if strict else t['stamp']) == t['stamp'] \
+                and verdict(t['text'], str(e.get('key') or '')) == 'yes':
             return None
-    return 'no message a person typed in that sitting matches the approve line, so it is not a typed message'
+    return 'no message a person typed in that sitting matches the text and time in the approve line, so it is not a typed message'
 
 
 def by_approver(e, approvers):

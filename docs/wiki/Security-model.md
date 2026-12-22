@@ -84,8 +84,13 @@ unanswered ask is a no.
   branch that takes changes only through review, which setup tells a team to turn on.
 
 On git a control-file change also needs an `Approved-by:` line on its commit, tied to a recorded yes. The pre-push
-hook refuses a control-file change headed for the team branch without it. One record covers one commit. The text
-of the change is not bound to the yes. The branch rule on the code host is what stands behind that.
+hook refuses a control-file change headed for the team branch without it. One yes covers one commit. A yes is the
+typed message or the reply its record points to, with its gate and its subject, so a copy of a used record under a new
+id is refused, from any clone. The same words typed again later are a new yes. A record that is new to the team's copy
+must carry the text and the time of a message in the transcript, and a record a commit cites may not leave the ledger
+or change in it. Known limit: a copy that reached the team branch before this rule, or past the hook, with another
+time or none cannot be told from a second message. The text of the change is not bound to the yes. The branch rule on
+the code host is what stands behind that.
 
 ## The never list
 
@@ -97,7 +102,8 @@ The push hook refuses a commit that makes such a change without that yes. Behind
 commit on the team branch, whatever author it names, and tells a person once of any that changed a control file without
 the yes the hook accepts, and of any whose changed paths git cannot list. So a change pushed from a machine without the
 hook, or with it off, is seen within a tick. A person reverts it or approves it by name. `agent.py monitor <name>
---dry-run` prints it as `would tell:`.
+--dry-run` prints it as `would tell:`. The monitor counts a used yes by its record's id alone, so that commits already
+on the branch stay valid: it does not tell of a commit that cites a copied record.
 
 The gate hook also refuses a session's write to: the declared name and working areas in the machine's config
 folder, the git user name, the ask slot's records, the session ledger, the runtime's own transcripts (the one the

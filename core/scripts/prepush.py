@@ -97,11 +97,17 @@ def cited(text):
     return {word for line in TRAILER.findall(text) for word in line.split()}
 
 
+def used(text, ledger):
+    """The references these commit messages cite and the yes behind each, so a copy under another id is spent with it."""
+    refs = cited(text)
+    return refs | {approval.yes_of(ledger[ref]) for ref in refs if ref in ledger}
+
+
 def not_covered(ws, message, path, approvers, ledger, standing, spent):
     """Why this commit message does not carry a recorded yes for a change to this control path, or None. Each
     "Approved-by: <approver> <reference>" line names an approver of the team's copy and the id of the approve line the
     gate hook wrote when that approver typed their yes: a name and a reference a session typed itself are not enough.
-    A record stands for one commit: one another commit already cites is spent."""
+    A yes stands for one commit: one another commit already cites is spent, and so is a copy of its record."""
     label = approval.control_label(path)
     lines = TRAILER.findall(message)
     if not lines:
@@ -117,9 +123,9 @@ def not_covered(ws, message, path, approvers, ledger, standing, spent):
         elif ref[0] not in ledger:
             why = (f'there is no approve record {shown(ref[0], 40)} in the pushed ledger (commit the session ledger '
                    'telemetry/events/<sid>.jsonl that holds it)')
-        elif ref[0] in spent:
-            why = (f'approve record {ref[0][:10]} already stood for another commit: one yes covers one commit, so the '
-                   'approver is asked again for this change')
+        elif ref[0] in spent or approval.yes_of(ledger[ref[0]]) in spent:
+            why = (f'the yes in approve record {ref[0][:10]} already stood for another commit: one yes covers one commit, so '
+                   'the approver is asked again for this change')
         else:
             e = ledger[ref[0]]
             if not same_name(e.get('by'), named):
@@ -181,7 +187,9 @@ def problems(ws, old, new):
             if why:
                 out.append(f'approve record {ref[:10]} is new to the team\'s copy and {why}. It is pushed from the machine where '
                            'the yes was typed')
-    spent = cited(git(ws, 'log', '-i', '--grep=^Approved-by:', '--format=%B', old))
+    spent = used(git(ws, 'log', '-i', '--grep=^Approved-by:', '--format=%B', old), before)
+    out += [f'this push removes or changes approve record {ref[:10]}, which a commit on the team branch cites: a used yes stays '
+            'in the ledger as it was' for ref, e in before.items() if ref in spent and ledger.get(ref) != e]
     for commit in git(ws, 'rev-list', '--reverse', f'{old}..{new}').split():
         merge = len(git(ws, 'rev-list', '--parents', '-n', '1', commit).split()) > 2
         message = git(ws, 'log', '-1', '--format=%B', commit)
@@ -193,7 +201,7 @@ def problems(ws, old, new):
                 out.append(f'{"merge commit" if merge else "commit"} {commit[:10]} changes {shown(path, 80)}, a control file, and {why}')
             else:
                 covered.add(path)
-        spent |= cited(message)
+        spent |= used(message, ledger)
     for path in git(ws, 'diff', '--name-only', old, new).splitlines():
         if approval.is_control(path) and path not in covered and not any(path in o for o in out):
             out.append(f'this push changes {shown(path, 80)}, a control file, and no commit in it carries a recorded yes for it')
