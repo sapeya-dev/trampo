@@ -65,7 +65,8 @@ def parse_yaml(text):
             item = scalar(line.strip()[2:].strip())
             nested = out.get(key) if isinstance(out.get(key), dict) else {}
             if sub in nested and (nested[sub] == '' or isinstance(nested[sub], list)):
-                nested[sub] = [*(nested[sub] or []), item]
+                nested[sub] = nested[sub] or []
+                nested[sub].append(item)
                 continue
             if not isinstance(out.get(key), list):
                 out[key] = []
@@ -112,17 +113,25 @@ def workspaces_above(*starts):
     return list(found.values())
 
 
-# many times a real one, and small enough to read several within a hook's time
-SETTINGS_CAP = 262144
+# many times a real one, and small enough to read several times within a hook's time
+SETTINGS_CAP = 65536
 
 
-def readable_settings(ws):
-    """A workspace.yaml as settings, or None when it is no plain file, over SETTINGS_CAP bytes or not readable."""
+def small_settings(ws):
+    """Whether its workspace.yaml is a plain file of at most SETTINGS_CAP bytes, told without opening it."""
     try:
         f = os.stat(Path(ws) / 'workspace.yaml')
-        return config(ws) if stat.S_ISREG(f.st_mode) and f.st_size <= SETTINGS_CAP else None
+        return stat.S_ISREG(f.st_mode) and f.st_size <= SETTINGS_CAP
     except (OSError, ValueError):
-        return None
+        return False
+
+
+def names_a_workspace(ws):
+    """Whether its workspace.yaml reads as Trampo's: with neither key it is another tool's file of that name."""
+    try:
+        return bool({'storage', 'approvers'} & set(config(ws)))
+    except (OSError, ValueError):
+        return False
 
 
 # dispatch names each binding by a hash of its worktree's path, so a file of another name was never a binding

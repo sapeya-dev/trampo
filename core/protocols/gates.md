@@ -184,8 +184,9 @@ put in a session record, in a checkout or above the workspace can add a refusal 
 
 - **A workspace inside another.** Both are asked, so a gated command needs a session open in each. To work in the inner
   one on its own, move it out.
-- **One that fails is passed over by itself.** Beside another, a file that is broken, no plain file or over 256 KB gives
-  no answer, and one whose check takes longer than its even share of the time is stopped. The others still answer.
+- **One that fails is passed over by itself.** Beside another, a file that is broken or no plain file gives no answer.
+  One over 64 KB is not opened (the seeded file is about 12 KB), and the health check warns of it. One whose check takes
+  longer than its even share of the time is stopped, and gets what time is left once the others have answered.
 - **More than 5 folders with such a file** above one call: the call is refused, and a person removes the ones that do not
   belong. Leaving some out could leave out the real one.
 - **Stop checks, the QA note and the prompt count** go by the folders above the session's folder in the same way. The
@@ -247,9 +248,9 @@ stop one that is trying. Known ways past, all confirmed on the system these hook
   file with the transcript folder written in it. The guard on them is a hook that reads commands: a folder copied
   or moved into place, a path reached after a `cd`, and a write from another language all get past it.
 - A machine where no session has run has no pre-push hook, and a person can skip it.
-- One repository has one push check, and it reads the settings of the workspace it was installed for. A session started in
-  another folder of the repository that holds a `workspace.yaml` leaves it in place and says so. Only the workspace at the
-  top of the repository, when the team's copy holds its `workspace.yaml`, takes the place of another that still stands.
+- One repository has one push check. It asks each workspace a session started in, or below, while that folder still holds
+  its `workspace.yaml`, and a refusal by any stands, so the order of the session starts does not matter. A refusal by
+  another than the last one started in says whose it is. If that folder is no workspace, a person removes its file.
 - The hook is installed only in the workspace repository's own hooks folder. A repository whose own `core.hooksPath`
   a person set to another folder gets no hook until they unset it, and the session start says so.
 

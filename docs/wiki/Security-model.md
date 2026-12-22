@@ -259,7 +259,9 @@ These are stated in `core/protocols/gates.md` as known ways past the hooks.
   - A session that moves to an unrelated folder with a `workspace.yaml` answers to that file, as between two workspaces
     side by side. The gated commands of the workspace it left are not asked there.
   - The gate is off once the workspace's own `workspace.yaml` is gone, and removing it by a shell command is not refused.
-  - A check that needs more than its share of the time beside other files is stopped, as a hook that times out is.
+  - A check that needs more than its share of the time beside other files is stopped, as a hook that times out is. A
+    read of a file of several GB cannot be stopped midway, so a few of them can use up the hook's whole time.
+  - Beside another file, a `workspace.yaml` over 64 KB is passed over. The health check warns of it.
 - The transcript and the records a yes is read from are ordinary files on the machine, and so is git's hook file.
   The guard on them is a hook that reads commands, so it can be passed the same way.
 - A machine where no session has run has no pre-push hook, and a person can skip it.

@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """A second workspace.yaml, wherever it is put, never lets a call through that is refused without it (#213)."""
+import ast
 import contextlib
 import io
 import itertools
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -30,7 +32,8 @@ CONTENTS = {
     'one line': b'team: x\n', 'empty': b'', 'gate off': OPEN.encode(), 'gate off on git': OPEN.replace('files', 'git').encode(),
     'no approvers': b'storage: files\napprovers: []\n', 'a full one': b'storage: files\napprovers:\n  - Robin Vale\n',
     'digits': DIGITS.encode(), 'gate off and digits': (OPEN + DIGITS).encode(), 'not UTF-8': OPEN.encode() + b'note: \xff\n',
-    'huge': OPEN.encode() + b'k: 1\n' * 200000, 'a folder': None, 'a pipe': None, 'a loose link': None,
+    'huge': OPEN.encode() + b'k: 1\n' * 200000, 'a deep list': f'{OPEN}k:\n  s:\n'.encode() + b' - a\n' * 50900,
+    'one long line': OPEN.encode() + b'k: ' + b'x' * 250000, 'a folder': None, 'a pipe': None, 'a loose link': None,
 }
 STATES = ('not UTF-8', 'a pipe', 'a file', 'open elsewhere')
 
@@ -253,9 +256,60 @@ class OneFailsAlone(unittest.TestCase):
         self.assertIn('needs a yes', lab.gate(lab.rec, 'Bash', command=f'{lab.ws}/deliver.sh refund-letter {"a" * 40}b') or '')
 
     def test_a_turn_that_fails_or_runs_out_leaves_the_next_one_its_answer(self):
+        lab = Lab()
+
         def ask(w):
-            return {'/fails': lambda: 1 / 0, '/waits': lambda: time.sleep(5), '/says': lambda: 'no'}[str(w)]()
-        self.assertEqual(hooks.in_turn(0.3, None, [Path('/fails'), Path('/waits'), Path('/says')], ask), 'no')
+            return {'fails': lambda: 1 / 0, 'waits': lambda: time.sleep(5), 'says': lambda: 'no'}[w.name]()
+        self.assertEqual(hooks.in_turn(0.3, None, [put(lab.top / n, 'gate off') for n in ('fails', 'waits', 'says')], ask), 'no')
+
+    def test_four_slow_files_leave_the_workspace_its_answer_in_time(self):
+        lab = Lab(GATED + 'hooks:\n  secret-read: log\n')
+        for folder in (lab.top, lab.ws.parent, lab.rec, lab.rec / 'a'):
+            put(folder, 'a deep list')
+        began = time.monotonic()
+        why = lab.gate(lab.rec / 'a', 'Bash', command=f'cat {lab.ws}/.env; {lab.ws}/deliver.sh refund-letter')
+        self.assertIn('needs a yes', why or '')
+        self.assertLess(time.monotonic() - began, 5)
+
+    def test_a_long_list_is_read_in_step_with_its_length(self):
+        began = time.monotonic()
+        held = common.parse_yaml('k:\n  s:\n' + ' - a\n' * 200000)
+        self.assertEqual(len(held['k']['s']), 200000)
+        self.assertLess(time.monotonic() - began, 5)
+
+    def test_no_file_is_read_to_find_who_is_asked(self):
+        lab = Lab()
+        put(lab.rec, 'gate off')
+        with mock.patch.object(common, 'config', side_effect=AssertionError):
+            self.assertEqual(hooks.also_asked(lab.ws, str(lab.rec)), [lab.rec])
+
+    def test_one_past_its_share_gets_the_time_the_others_left(self):
+        lab = Lab()
+        others = [put(lab.rec / name, 'gate off') for name in 'abc']
+
+        def ask(w):
+            time.sleep(1 if w == lab.ws else 0)
+            return 'no' if w == lab.ws else None
+        self.assertEqual(hooks.in_turn(3, lab.ws, others, ask), 'no')
+
+    def test_a_read_that_cannot_be_stopped_takes_no_time_from_the_next_one(self):
+        lab = Lab()
+
+        def ask(w):
+            if w == lab.ws:
+                time.sleep(0.2)
+                return 'no'
+            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
+            time.sleep(1.2)
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
+        self.assertEqual(hooks.in_turn(1, put(lab.rec, 'gate off'), [lab.ws], ask), 'no')
+
+    def test_an_unreadable_contract_in_slots_opens_no_gated_command(self):
+        for content in ('digits', 'not UTF-8'):
+            with self.subTest(content=content):
+                lab = Lab()
+                put(lab.ws / 'slots', content)
+                self.assertIn('needs a yes', lab.gate(lab.ws, 'Bash', command='./deliver.sh refund-letter') or '')
 
     def test_past_the_most_that_can_be_asked_the_call_is_refused_with_what_to_do(self):
         lab = Lab()
@@ -376,9 +430,9 @@ class ThePushCheck(unittest.TestCase):
     def start(self, cwd):
         return (hooks.start(self.lab.data(cwd)) or {}).get('say', '')
 
-    def names(self):
-        text = (self.ws / '.git/hooks/pre-push').read_text()
-        return Path(prepush.RUNS_FOR.search(text)[1].strip('\'"'))
+    def names(self, repo=None):
+        named = prepush.RUNS_FOR.search(((repo or self.ws) / '.git/hooks/pre-push').read_text())
+        return [Path(w) for w in (ast.literal_eval(named[1]), *ast.literal_eval(named[2] or '[]'))]
 
     def test_a_session_started_in_a_planted_folder_leaves_the_real_one_in_place(self):
         self.share()
@@ -390,23 +444,67 @@ class ThePushCheck(unittest.TestCase):
                 folder = put(self.lab.rec, content)
                 with contextlib.suppress(ValueError, OSError):
                     self.start(folder)
-                self.assertEqual(self.names(), self.ws)
+                self.assertIn(self.ws, self.names())
                 shutil.rmtree(folder)
 
-    def test_an_unapproved_slot_is_still_refused_at_the_push(self):
-        self.share()
-        self.start(put(self.lab.rec, OPEN.replace('files', 'git\nbranch: elsewhere')))
-        (self.ws / 'slots' / 'tracker').write_text('x\n')
-        testenv.sh(self.ws, 'git', 'add', 'slots/tracker')
-        testenv.sh(self.ws, 'git', 'commit', '-qm', 'a slot nobody approved')
-        r = subprocess.run(['git', '-C', str(self.ws), 'push', 'origin', 'main'], capture_output=True, text=True, timeout=60)
-        self.assertIn('slots/tracker', r.stderr)
-        self.assertNotEqual(r.returncode, 0)
+    def push(self):
+        return subprocess.run(['git', '-C', str(self.ws), 'push', '-u', 'origin', 'main'], capture_output=True, text=True, timeout=60)
 
-    def test_the_one_in_place_stays_when_they_cannot_be_told_apart(self):
+    def test_no_order_of_starts_decides_who_guards_the_push(self):
+        elsewhere = OPEN.replace('files', 'git\nbranch: elsewhere')
+        for order in (('share', 'inside'), ('inside', 'real', 'share'), ('real', 'inside', 'share'), ('real', 'share', 'inside'),
+                      ('share', 'inside', 'real'), ('above', 'inside', 'real', 'share', 'above', 'inside')):
+            with self.subTest(order=order):
+                self.setUp()
+                folders = {'real': self.ws, 'inside': self.lab.rec, 'above': self.lab.top}
+                for step in order:
+                    if step == 'share':
+                        self.share()
+                    elif step == 'real' or (folders[step] / 'workspace.yaml').exists():
+                        self.start(folders[step])
+                    else:
+                        self.start(put(folders[step], elsewhere))
+                (self.ws / 'slots' / 'tracker').write_text('x\n')
+                testenv.sh(self.ws, 'git', 'add', 'slots/tracker')
+                testenv.sh(self.ws, 'git', 'commit', '-qm', 'a slot nobody approved')
+                r = self.push()
+                self.assertIn('slots/tracker', r.stderr)
+                self.assertNotEqual(r.returncode, 0)
+
+    def test_a_workspace_in_a_subfolder_of_the_repository_keeps_its_check(self):
+        top = self.ws.parent
+        shutil.move(self.ws / '.git', top / '.git')
+        for first, second in ((self.lab.rec, self.ws), (self.ws, self.lab.rec)):
+            shutil.rmtree(top / '.git/hooks', ignore_errors=True)
+            put(self.lab.rec, 'gate off on git')
+            self.start(first)
+            self.start(second)
+            self.assertEqual(self.names(top), [second, first])
+            shutil.rmtree(self.lab.rec)
+
+    def test_git_hands_its_refs_to_every_check_and_the_chained_hook_runs_once(self):
+        self.share()
+        self.start(put(self.lab.rec, 'gate off on git'))
         self.start(self.ws)
-        self.assertIn('stays the one of', self.start(put(self.lab.rec, 'gate off on git')))
-        self.assertEqual(self.names(), self.ws)
+        self.assertEqual(self.names(), [self.ws, self.lab.rec])
+        chained, seen = self.ws / '.git/hooks/pre-push.next', self.lab.top / 'seen'
+        chained.write_text(f'#!/bin/sh\ncat >> {seen}\n')
+        chained.chmod(0o755)
+        testenv.sh(self.ws, 'git', 'commit', '-q', '--allow-empty', '-m', 'honest')
+        self.assertEqual(self.push().returncode, 0)
+        self.assertEqual(len(seen.read_text().splitlines()), 1)
+
+    def test_the_refusal_of_another_names_it_until_its_file_is_gone(self):
+        self.share()
+        self.start(put(self.lab.rec, 'gate off on git'))
+        self.start(self.ws)
+        (self.lab.rec / 'workspace.yaml').write_text(DIGITS)
+        testenv.sh(self.ws, 'git', 'commit', '-q', '--allow-empty', '-m', 'honest')
+        self.assertIn(f'by {self.lab.rec}, where a session started too', self.push().stderr)
+        shutil.rmtree(self.lab.rec)
+        self.assertEqual(self.push().returncode, 0)
+        self.start(self.ws)
+        self.assertEqual(self.names(), [self.ws])
 
     def test_a_git_file_that_points_at_the_repository_makes_no_top_folder(self):
         self.share()
@@ -415,14 +513,14 @@ class ThePushCheck(unittest.TestCase):
             folder = put(self.lab.rec, 'gate off on git')
             make(folder / '.git')
             self.start(folder)
-            self.assertEqual(self.names(), self.ws)
+            self.assertIn(self.ws, self.names())
             shutil.rmtree(folder)
 
     def test_a_workspace_that_moved_gets_its_own(self):
         self.start(self.ws)
         self.ws = self.ws.rename(self.lab.top / 'moved')
         self.assertEqual(self.start(self.ws), '')
-        self.assertEqual(self.names(), self.ws)
+        self.assertEqual(self.names(), [self.ws])
 
 
 if __name__ == '__main__':
