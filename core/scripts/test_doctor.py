@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """The health check: what fails, what only warns, and what it can rebuild from the journal."""
+import json
 import os
 import sys
 import tempfile
@@ -414,6 +415,77 @@ class StalePaths(Case):
 
     def test_a_workspace_with_no_full_paths_is_clean(self):
         self.assertEqual(doctor.check_stale_paths(self.ws, doctor.walk(self.ws)[0], home=self.tmp.name), [])
+
+
+class TeamRules(Case):
+    """The team's own rules are in force only when the runtime loads constitution.md at the start of a session."""
+
+    def setUp(self):
+        super().setUp()
+        self.put('constitution.md', '# Harbour Books: team constitution\n\n- **Tides:** name the tide table read.\n')
+
+    def said(self, files):
+        for rel, text in files.items():
+            self.put(rel, text)
+        fails, warns = self.check()
+        self.assertEqual(fails, [])
+        return [w for w in warns if 'constitution.md' in w]
+
+    def assertWarns(self, files):
+        self.assertEqual(len(self.said(files)), 1, files)
+
+    def test_a_workspace_whose_instructions_never_import_the_rules_warns_with_the_line_to_add(self):
+        said = self.said({'CLAUDE.md': '@AGENTS.md\n', 'AGENTS.md': 'The team rules are in `constitution.md`.\n'})
+        self.assertEqual(len(said), 1, said)
+        self.assertIn('Add the line `@constitution.md` at the end of CLAUDE.md', said[0])
+
+    def test_with_no_claude_md_the_warning_names_both_lines(self):
+        said = self.said({'AGENTS.md': 'Rules.\n'})
+        self.assertEqual(len(said), 1, said)
+        self.assertIn('Create CLAUDE.md with the lines `@AGENTS.md` and `@constitution.md`', said[0])
+
+    def test_an_import_in_any_place_the_runtime_reads_at_a_start_is_enough(self):
+        for files in ({'CLAUDE.md': '@AGENTS.md\n@constitution.md\n'}, {'CLAUDE.md': 'Our rules: @./constitution.md first\n'},
+                      {'CLAUDE.md': '@AGENTS.md\n', 'AGENTS.md': '@constitution.md\n'},
+                      {'CLAUDE.md': '@docs/a.md\n', 'docs/a.md': '@../constitution.md\n'},
+                      {'.claude/CLAUDE.md': '@../constitution.md\n'}, {'AGENTS.md': '@constitution.md\n'},
+                      {'CLAUDE.md': 'x\n', '.claude/rules/team.md': '@../../constitution.md\n'}):
+            with self.subTest(files=files):
+                self.tearDown()
+                self.setUp()
+                self.assertEqual(self.said(files), [])
+
+    def test_a_start_hook_of_the_teams_own_that_names_the_file_is_enough(self):
+        hook = {'hooks': {'SessionStart': [{'hooks': [{'type': 'command', 'command': 'cat constitution.md'}]}]}}
+        self.assertEqual(self.said({'CLAUDE.md': '@AGENTS.md\n', '.claude/settings.json': json.dumps(hook)}), [])
+
+    def test_settings_that_name_the_file_elsewhere_or_cannot_be_read_are_not_enough(self):
+        for text in ('{"permissions": {"deny": ["Edit(constitution.md)"]}}', '{"hooks": ["constitution.md"]}', '["constitution.md"]', '{'):
+            with self.subTest(text=text):
+                self.assertWarns({'CLAUDE.md': '@AGENTS.md\n', '.claude/settings.json': text})
+
+    def test_text_the_runtime_does_not_import_is_not_enough(self):
+        for text in ('`@constitution.md`\n', '```\n@constitution.md\n```\n', '<!-- @constitution.md -->\n', 'mail@constitution.md\n',
+                     '@constitution.md.\n', '@docs/constitution.md\n'):
+            with self.subTest(text=text):
+                self.assertWarns({'CLAUDE.md': text})
+
+    def test_a_rule_file_scoped_to_some_paths_is_not_enough(self):
+        self.assertWarns({'CLAUDE.md': 'x\n', '.claude/rules/team.md': '---\npaths:\n  - "docs/**"\n---\n@../../constitution.md\n'})
+
+    def test_an_import_past_the_runtimes_four_hops_is_not_enough(self):
+        self.assertEqual(self.said({'CLAUDE.md': '@a.md\n', 'a.md': '@b.md\n', 'b.md': '@c.md\n', 'c.md': '@constitution.md\n'}), [])
+        self.assertWarns({'c.md': '@d.md\n', 'd.md': '@constitution.md\n'})
+
+    def test_an_agents_md_beside_a_claude_md_that_does_not_import_it_is_not_enough(self):
+        self.assertWarns({'CLAUDE.md': 'x\n', 'AGENTS.md': '@constitution.md\n'})
+
+    def test_files_that_import_each_other_end(self):
+        self.assertWarns({'CLAUDE.md': '@AGENTS.md\n', 'AGENTS.md': '@CLAUDE.md\n'})
+
+    def test_a_workspace_with_no_team_rules_file_is_clean(self):
+        (self.ws / 'constitution.md').unlink()
+        self.assertEqual(self.said({'CLAUDE.md': '@AGENTS.md\n'}), [])
 
 
 class ReviewerSettings(Case):

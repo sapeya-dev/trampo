@@ -27,6 +27,14 @@ on any of these. Fill each row with what was observed, not what the docs say.
   top-level `bin/` is not installed by claude.ai or Cowork:
   https://code.claude.com/docs/en/plugins/manifest-reference (read 2026-10-25).
 
+## Checked here
+
+- A `CLAUDE.md` holding `@AGENTS.md` and `@constitution.md` loads both files whole in a session started in the
+  workspace folder. Started in `sessions/<name>/`, the session gets the two import lines and neither file, because the
+  runtime counts an import from outside the start folder as external. Its docs say a person at a terminal is asked
+  once whether to load them; a session with nobody there went without. The runtime loads no `CLAUDE.md` from a
+  session's scratchpad folder (Claude Code 2.1.354 on macOS, print mode, 2026-12-22).
+
 ## From the plan review, not yet re-checked here
 
 - A `CLAUDE.md` above the working directory stops `AGENTS.md` loading on its own, which is
