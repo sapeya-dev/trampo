@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """An epic run: the plan from the tracker's own links, one writer for the run's three files, a dispatch that
 refuses a worker the run is not ready for, and the checks that follow a worker into its worktree."""
-import collections
 import contextlib
 import errno
 import fcntl
@@ -2374,13 +2373,12 @@ class FinishedWorktrees(WorkerWorld):
         self.assertEqual(run.size_of(self.tree, 0), 'size not measured')
 
     def test_low_free_space_is_said_by_state_and_by_dispatch_which_goes_on(self):
-        usage = collections.namedtuple('usage', 'total used free')
-        with mock.patch.object(shutil, 'disk_usage', return_value=usage(0, 0, 9_400_000_000)):
+        with mock.patch.object(shutil, 'disk_usage', return_value=testenv.DISK(0, 0, 9_400_000_000)):
             self.assertIn('only 9.4 GB is free', self.cmd('state'))
             said = self.go()
             self.assertIn('only 9.4 GB is free', said)
             self.assertIn('claude --bg', said)
-        with mock.patch.object(shutil, 'disk_usage', return_value=usage(0, 0, 50_000_000_000)):
+        with mock.patch.object(shutil, 'disk_usage', return_value=testenv.DISK(0, 0, 50_000_000_000)):
             self.assertNotIn('is free', self.cmd('state'))
 
 
