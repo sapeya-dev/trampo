@@ -1730,9 +1730,11 @@ def resumed(ws, name, cfg, unit, old, pool, now):
     if ok:
         spawned(ws, cfg, unit, out, now)
     else:
-        if any(runtime.named(r, old) and (r['who'] == 'person' or r['state'] in runtime.RUNNING) for r in listed(ws)[0] or []):
+        rows = listed(ws)[0]
+        if rows is None or any(runtime.named(r, old) and (r['who'] == 'person' or r['state'] in runtime.RUNNING) for r in rows):
             record(ws, name, unit, old)
-            return not_resumed(ws, name, unit, old, now)
+            return not_resumed(ws, name, unit, old, now) or Held(
+                f'{unit}: its resume failed ({shown(out, 120)}) and its old session has ended since; the next tick resumes it again')
         how = f'its resume failed ({shown(out, 120)}), a new worker started from its records'
         ok, out = start(ws, cfg, pool, unit, now, lane='item')
         if isinstance(out, Held):
