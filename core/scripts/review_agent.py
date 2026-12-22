@@ -895,13 +895,7 @@ def drop_allowed(f, lens, areas, marks):
 
 
 def merged_duplicates(findings, table):
-    """(the findings with same-run duplicates merged, how many copies went): copies of one finding post once, naming every
-    lens that found it and, in also_titles, the title of any copy whose title differs from the kept copy's. Two findings are
-    copies only when they name the same path and category and either the same first line, or overlapping lines under the same
-    title once case and punctuation are set aside, so distinct findings of one category whose lines overlap still post apart.
-    A security finding merges with nothing. The kept copy is the worst severity `table`, the mapping the evidence check
-    ranked with, can read: a severity no table reads (none, a number, an unmapped word) never beats a read one, and the kept
-    copy's cited lines and quote stay as written. A finding whose lines do not read as a range merges with nothing."""
+    """(findings with same-run duplicate copies merged, how many copies went); security findings never merge."""
     slug = lambda w: re.sub(r'[\s_]+', '-', str(w or '').strip().lower())
     title = lambda f: re.sub(r'[\W_]+', ' ', str(f.get('title') or '').casefold()).strip()
     span = lambda f: (f.get('line'), f.get('line') if f.get('end_line') is None else f.get('end_line'))
@@ -958,8 +952,7 @@ def verified(findings, hosted, sections, marks):
     of them, or in one acceptance criteria section. As pre-existing: no line from the first cited to the last is added or beside
     a removal in the code host's diff, which must be there. Either kind also needs drop_allowed. Any other drop leaves the
     finding in. A finding in no known lens is kept as general and counted, a security one in the security lens. Only an
-    entry that is not a dict is set aside. Copies are not merged here: each one is judged on its own evidence first, and
-    merged_duplicates runs after that check."""
+    entry that is not a dict is set aside."""
     slug = lambda w: re.sub(r'[\s_]+', '-', str(w or '').strip().lower())
     added, touched, spans = scanned(hosted) if hosted is not None else ({}, {}, {})
     touched_files = {pnorm(e[1]) for e in review_check.walk(hosted or '') if e[0] == 'file'}
@@ -1054,11 +1047,10 @@ def checked(ws, rec, findings, diff, labels, now, hold=False):
     if gap:
         data = {**data, 'findings': [*data.get('findings', []), gap]}
     table = severity.table(ws, review_check.CODE)
-    # a lens review merges copies only after check has judged each one, so check runs with no cap and the cap is applied
-    # to the merged findings below; a refused copy then cannot take a valid one down with it
+    # lens copies merge only after check judges each one, so check runs uncapped and the cap applies below
     cap = len(data.get('findings', [])) if rec.get('reviewer') == 'lens' else POST_CAP
     rows, keep = review_check.check(data, rec['tree'], diff, before, cap, rules, table, labels,
-                                    trusted=(gap,) if gap else ()))
+                                    trusted=(gap,) if gap else ())
     # the worker read the change's own text, which can lead it to leave a file or a secret out of the diff it hands over
     secrets = review_check.secrets(hosted or '')
     values = [s[3] for s in secrets + review_check.secrets(diff)]
@@ -1066,8 +1058,7 @@ def checked(ws, rec, findings, diff, labels, now, hold=False):
     kept, duplicates = [f for i, f, _ in rows if i in keep], 0
     if rec.get('reviewer') == 'lens':
         kept, duplicates = merged_duplicates(kept, table)
-        # the cap as check applies it: worst first on the same key, a security finding posted past it and the gap
-        # taking no place in the ranking
+        # the cap as check applies it: worst first, security past it, the gap taking no place
         order = sorted((i for i, f in enumerate(kept) if f.get('category') != GAP),
                        key=lambda i: (*severity.key(kept[i].get('severity'), review_check.goal(kept[i]), table, labels), i))
         post = set(order[:POST_CAP]) | {i for i, f in enumerate(kept) if f.get('category') in ('security', GAP)}
