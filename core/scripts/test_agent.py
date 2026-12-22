@@ -6472,6 +6472,13 @@ class LensSettings(ReviewAgentWorld):
                 self.now += 86400
                 self.assertEqual(self.reviewer(), ('lens', None))
 
+    def test_a_day_that_went_on_in_a_second_file_stays_at_the_cap_once_the_first_is_mended(self):
+        self.priced_day()
+        mend = testenv.spoil(self.ledger(), 'folder')
+        self.assertEqual(agent.day_ledger(self.bot, 'review-agent', 'review', self.now), f'{self.ledger().stem}x')
+        mend()
+        self.assertEqual(self.reviewer()[0], 'single')
+
     def test_a_ledger_that_is_a_folder_a_link_or_unreadable_counts_as_the_cap_spent(self):
         import shutil
         for name in ('folder', 'link', 'unreadable'):
