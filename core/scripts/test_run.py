@@ -2444,6 +2444,12 @@ class Rails(Case):
                 self.assertIn(words, text, name)
 
 
+    def test_the_card_agents_settings_file_as_documented_holds_the_git_setting_dispatch_writes(self):
+        doc = (HERE.parent.parent / 'docs/agents.md').read_text()
+        self.assertEqual(json.loads(doc.split('```json\n')[1].split('```')[0]), {'env': run.rebase_env({})})
+        self.assertIn('Rebase only with "git rebase --apply"', ' '.join(doc.split('The worker prompt')[1].split('```')[1].split()))
+
+
 class Guard(Case):
     def setUp(self):
         super().setUp()
