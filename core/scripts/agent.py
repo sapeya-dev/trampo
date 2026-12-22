@@ -193,7 +193,7 @@ def moved_once(ws):
 # every state file an agent keeps as JSON: one that cannot be read stops the agent rather than read as empty
 STATE = ('pool', 'waits', 'told', 'watching', 'seen', 'reviews', 'intake', 'launched', 'proofs', 'dispositions', 'ready',
          'declined', 'reported', 'scanned', 'questions', 'research', 'coverage', 'noted', 'blockers', 'notices', 'sessions')
-STATE += ('held', 'alarms', 'closed')
+STATE += ('held', 'alarms', 'closed', 'opened')
 
 
 class Damaged(SystemExit):
@@ -481,6 +481,11 @@ def start(ws, cfg, pool, unit, now, lane=None, brief=None):
     ports = claims.ports(ws, unit, f"agent {cfg['name']}") if brief is None and claims.port_range(worker_config(ws)) else ()
     if ports is None:
         return False, 'no block of ports under run: ports is free and shared for its worker yet'
+    # a runtime with no list at all could otherwise never start an item's next worker
+    if runtime.of(worker_config(ws)) == 'claude' and recorded(ws, cfg['name'], unit):
+        why = held_back(ws, cfg['name'], unit, 'replaced', now)
+        if why:
+            return False, why
     ok, said = launch(ws, cfg, unit, ports, brief)
     if ok:
         pool[unit] = stamp(now)
@@ -509,6 +514,26 @@ def listed(ws):
     return runtime.sessions(runtime.of(worker_config(ws)))
 
 
+def recorded(ws, name, unit):
+    """The session of the unit's last recorded start, kept after its place and its claim are gone; '' when none was."""
+    opened = load(ws, name, 'opened')
+    return opened[unit] if unit in opened else claimed_session(ws, name, unit)
+
+
+def left(ws, name, unit, act, why, now, research=''):
+    """Tell a person, once a day, that the unit's worker was left alone and why."""
+    text = f'{unit}: {why}, so its worker was not {act}.'
+    tell(ws, name, [f'left:{act}:{unit}'], text, now, research=str(research or ''))
+    return text
+
+
+def held_back(ws, name, unit, act, now):
+    """Why the agent must not act on the unit's session, from a list read for this act and told to a person, or None."""
+    (rows, unread), session = listed(ws), recorded(ws, name, unit)
+    answer, why = runtime.may_act(rows, session)
+    return None if answer == 'yes' else left(ws, name, unit, act, why, now, unread or session)
+
+
 def spawned(ws, cfg, unit, said, now):
     """Keep the runtime's session id the launch program printed, as the runtime's list names it in full when the list can,
     beside the worker's place and in its worker claim, and say it in the agent's day ledger. A program that printed no id
@@ -520,6 +545,8 @@ def spawned(ws, cfg, unit, said, now):
     if session:
         claims.update(ws, 'worker', f'item:{unit}', unit, session=session)
     mark(ws, name, 'sessions', json.dumps({**load(ws, name, 'sessions'), unit: {'session': session, 'at': stamp(now)}}))
+    if cfg['kind'] == 'card':
+        mark(ws, name, 'opened', json.dumps({**load(ws, name, 'opened'), unit: session or ''}))
     diary(ws, name, cfg['kind'], now, 'spawn', refs=[unit], **({'worker': session} if session else {'note': 'session unknown'}))
 
 
@@ -648,6 +675,10 @@ def let_go(ws, name, cfg, units, now, skip=(), released=()):
             continue
         records.clear(held, key, day, log)
         if not cfg.get('stop'):
+            continue
+        why = held_back(ws, name, unit, 'stopped', now)
+        if why:
+            notes.append(why)
             continue
         ok, said = program(ws, cfg, 'stop', unit)
         if ok:
@@ -1434,6 +1465,10 @@ def tick(ws, name, now=None):
     by_id, ran = {r['id']: r for r in mine}, load(ws, name, 'launched')
     reassigned = [i for i in ran if i not in by_id]
     for item in reassigned:
+        why = held_back(ws, name, item, 'stopped after its item was reassigned', now) if cfg.get('stop') else None
+        if why:
+            notes.append(why)
+            continue
         ok, said = program(ws, cfg, 'stop', item)
         if ok:
             notes.append(f'{item}: reassigned, its worker was stopped')
@@ -1544,6 +1579,10 @@ def prompts(ws, name, cfg, pool, waits, now):
     blockers, day = load(ws, name, 'blockers'), stamp(now)[:10]
     log = lambda ev, **fields: wrote.append(diary(ws, name, cfg['kind'], now, ev, **fields))
     for unit, ident in watched.items():
+        answer, why = runtime.may_act(rows, ident)
+        if answer != 'yes':
+            notes.append(left(ws, name, unit, 'checked for a prompt', why, now, ident))
+            continue
         row = runtime.find(rows, ident)
         if not row or row['state'] not in ('waiting', 'blocked'):
             continue
@@ -1552,6 +1591,10 @@ def prompts(ws, name, cfg, pool, waits, now):
             notes.append(f'{unit}: its worker is blocked, not waiting, and was left running. Its last turn: {turn or "not readable"}')
             tell(ws, name, [f'blocked:{unit}'], f'{unit}: its worker is blocked and was left running. Its last turn is in the research '
                  'line.', now, every=DAY, research=turn)
+            continue
+        why = held_back(ws, name, unit, 'stopped', now)
+        if why:
+            notes.append(why)
             continue
         key = f'prompt:{unit}'
         records.block(blockers, key, run_cell(turn or 'the prompt could not be read from its log'), day, log, cause='prompt',
@@ -1583,8 +1626,9 @@ def claimed_session(ws, name, unit):
 
 def recovery_plan(ws, name):
     """{unit: (outcome, detail)} for each unit that holds a worker: `live` (its session runs), `finished` (the runtime says it
-    is done), `resume` (stopped, or the list no longer names it) or `unknown` (no id recorded, judged from the unit's records:
-    detail `finished` when its report names a commit, else `new`). None when the session list cannot be read."""
+    is done), `resume` (stopped, or the list no longer names it), `held` (not an agent's to act on, detail why) or `unknown`
+    (no id recorded, judged from the unit's records: detail `finished` when its report names a commit, else `new`). None
+    when the session list cannot be read."""
     rows = listed(ws)[0]
     if rows is None:
         return None
@@ -1596,9 +1640,13 @@ def recovery_plan(ws, name):
             plan[unit] = ('unknown', 'finished' if report.is_file() and re.search(r'(?m)^Commit:', report.read_text(
                 encoding='utf-8', errors='replace')) else 'new')
             continue
+        answer, why = runtime.may_act(rows, session)
+        if answer != 'yes':
+            plan[unit] = ('held', why)
+            continue
         row = runtime.find(rows, session)
         state = row['state'] if row else None
-        plan[unit] = ('live' if state in runtime.LIVE else 'finished' if state == 'done' else 'resume', session)
+        plan[unit] = ('live' if state in runtime.RUNNING else 'finished' if state == 'done' else 'resume', session)
     return plan
 
 
@@ -1609,11 +1657,17 @@ def resumed(ws, name, cfg, unit, old, pool, now):
     turn = last_turn(ws, old)
     said = f'interrupted: {turn or "its worker was running when the controller stopped"}'
     ports = claims.ports(ws, unit, f'agent {name}') if claims.port_range(worker_config(ws)) else ()
+    outcome, detail = (recovery_plan(ws, name) or {}).get(unit, ('held', NO_LIST))
+    if outcome != 'resume':
+        return left(ws, name, unit, 'resumed', detail, now, old) if outcome == 'held' else f'{unit}: worker {outcome}'
     ok, out = launch(ws, cfg, unit, ports, extra={'TRAMPO_RESUME': old, 'TRAMPO_INTERRUPTED': said})
     how = 'resumed'
     if ok:
         spawned(ws, cfg, unit, out, now)
     else:
+        why = held_back(ws, name, unit, 'replaced', now)
+        if why:
+            return why
         how = f'its resume failed ({shown(out, 120)}), a new worker started from its records'
         ok, out = start(ws, cfg, pool, unit, now, lane='item')
         if not ok:
@@ -1623,7 +1677,13 @@ def resumed(ws, name, cfg, unit, old, pool, now):
     new = (load(ws, name, 'sessions').get(unit) or {}).get('session')
     rows = listed(ws)[0]
     before, after = runtime.find(rows, old), runtime.find(rows, new)
-    if before and after and before['state'] in runtime.LIVE and before['session'] != after['session']:
+    answer, why = runtime.may_act(rows, old)
+    replaced = before and after and before['session'] != after['session']
+    if answer == 'yes' and replaced and before['state'] == 'working':
+        answer, why = 'unsure', 'its old session works again beside the new one, and a person may have started it'
+    if answer != 'yes':
+        how += f". {left(ws, name, unit, 'stopped after its resume', why, now, old)}"
+    elif replaced and before['state'] in runtime.LIVE:
         runtime.stop(before['session'], runtime.of(worker_config(ws)))
         how += ', and the replaced session was stopped'
     return f'{unit}: {how}'
@@ -1644,7 +1704,9 @@ def recover(ws, name, controller, now=None):
         return 'refused', [f'{NO_LIST} ({shown(listed(ws)[1], 120)}): recovery changed nothing']
     cfg, pool, notes = spec(ws, name), load(ws, name, 'pool'), []
     for unit, (outcome, detail) in plan.items():
-        if outcome == 'resume':
+        if outcome == 'held':
+            notes.append(left(ws, name, unit, 'resumed', detail, now, claimed_session(ws, name, unit)))
+        elif outcome == 'resume':
             notes.append(resumed(ws, name, cfg, unit, detail, pool, now))
         elif outcome == 'unknown' and detail == 'new':
             del pool[unit]
@@ -1832,12 +1894,11 @@ def findings(ws, name, now, fetch=True, dry=False):
         level(ws)
     found = never_changed(ws, name, now, dry)
     stuck, dirty = float(cfg.get('stuck_hours', 8)), float(cfg.get('dirty_hours', 1))
-    running = {r['name'] for r in listed(ws)[0] or [] if r['state'] in runtime.LIVE}
     for watched in common.listed(cfg, 'watches'):
         w = spec(ws, watched)
         seen, here, far = ticked(ws, watched)
         grace = 0 if here else BEAT_SHARED
-        if watched not in running and now - seen > 2 * 60 * interval(ws, w) + grace:
+        if now - seen > 2 * 60 * interval(ws, w) + grace:
             found.append((1, f'{watched}: no tick within twice its interval', f'alive:{watched}'))
         try:
             pool = load(ws, watched, 'pool') if here else far.get('pool') or {}

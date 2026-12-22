@@ -202,7 +202,7 @@ def sid(n):
 
 
 def row(n, state, name='worker'):
-    return {'id': sid(n)[:8], 'session': sid(n), 'name': name, 'state': state}
+    return {'id': sid(n)[:8], 'session': sid(n), 'name': name, 'state': state, 'who': 'agent', 'process': False}
 
 
 class Liveness(Base):

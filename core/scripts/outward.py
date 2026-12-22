@@ -304,8 +304,8 @@ def free_gone(ws, rows, dry=False):
             lines.append(f"the claim on {what} for {item} was held by a session that is gone or ended: "
                          f"{'it would be released' if dry else 'released'}.")
         elif state == 'unclear':
-            unclear.append((f'holder:{name}', f"the claim on {what} for {item} has a holder whose session state is unclear. "
-                                              'Nothing breaks it: a person checks the holder and releases it.'))
+            unclear.append((f'holder:{name}', f"the claim on {what} for {item} has a holder whose session a person has open or whose "
+                                              'state is unclear. Nothing breaks it: a person checks the holder and releases it.'))
     if gone and not dry:
         claims.drop(ws, [n for n, _ in gone], 'claims released: their holders are gone')
         unlock(ws, lambda lock: any(r.get('kind') == 'env' and r.get('key') == lock['env'] and r.get('item') == lock.get('item')

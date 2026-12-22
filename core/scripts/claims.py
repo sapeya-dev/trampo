@@ -152,21 +152,18 @@ def holder_state(ws, rec, rows, order=None):
     """Whether the session that holds a claim is `live`, `gone` or `unclear`, from the runtime's session list `rows`. The
     session is the claim's own, else the one its item's worker claim recorded. A session the list does not name is gone only
     for a claim of this copy: the list is this machine's, so another copy's holder may run elsewhere. A list that could not
-    be read, no session recorded, an id that names several sessions and a state word not known as live or ended are all
-    unclear."""
+    be read, no session recorded, a session a person has open and any other an agent may not act on (`runtime.may_act`) are
+    all unclear."""
     import runtime
     order = shared(ws) if order is None else order
     ident = rec.get('session') or next((r.get('session') for _, r in order if r.get('kind') == 'worker'
                                         and r.get('item') == rec.get('item') and r.get('session')), None)
-    if rows is None or not ident:
+    if runtime.may_act(rows, ident)[0] != 'yes':
         return 'unclear'
-    found = runtime.hits(rows, ident)
-    if len(found) > 1:
-        return 'unclear'
-    if not found:
+    row = runtime.find(rows, ident)
+    if not row:
         return 'gone' if rec.get('copy') == copy_of(ws) else 'unclear'
-    state = found[0]['state']
-    return 'live' if state in runtime.LIVE else 'gone' if state in runtime.ENDED else 'unclear'
+    return 'live' if row['state'] in runtime.RUNNING else 'gone'
 
 
 def own(ws, kind, item, key=None, paths=None):
