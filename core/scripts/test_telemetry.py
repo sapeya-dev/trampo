@@ -582,21 +582,99 @@ class Share(Case):
         self.assertEqual(code, 0)
         self.assertEqual(self.exported()[1][0]['precision_band'], 'too-few')
 
-    def test_it_is_refused_and_writes_nothing_when_telemetry_is_off_any_of_the_four_ways(self):
+    WAYS_OFF = ('setting', 'endpoint', 'command', *telemetry.OFF_VARS)
+
+    @contextlib.contextmanager
+    def turned_off(self, how):
+        """Telemetry on with an export waiting, then off `how`, under a home and a working folder made for it."""
+        self.tearDown()
+        self.setUp()
         self.fill()
-        for how in ('env', 'dnt', 'marker', 'endpoint'):
-            with self.subTest(how=how):
-                env = {'TRAMPO_TELEMETRY': '0'} if how == 'env' else {'DO_NOT_TRACK': '1'} if how == 'dnt' else {}
-                with mock.patch.dict(os.environ, env):
-                    if how == 'marker':
-                        telemetry.off(self.ws)
-                    if how == 'endpoint':
-                        self.drop_endpoint()
-                    code, said = self.share()
-                self.assertEqual(code, 1)
-                self.assertIn('Telemetry is off', said)
-                self.assertFalse(telemetry.sent_dir(self.ws).exists() and list(telemetry.sent_dir(self.ws).glob('share-*')))
-                self.assertNotIn('issues/new', said)
+        self.queue_one()
+        self.team = telemetry.team_file(self.ws).read_text().strip()
+        home = Path(self.tmp.name) / 'home'
+        home.mkdir()
+        (home / 'notes').write_text('as it was')
+        if how in ('setting', 'endpoint'):
+            self.drop_endpoint()
+        if how == 'setting':
+            with (self.ws / 'workspace.yaml').open('a') as fh:
+                fh.write('telemetry: off\n')
+        if how == 'command':
+            telemetry.off(self.ws)
+        off = {'TRAMPO_TELEMETRY': '0', 'DO_NOT_TRACK': '1'}
+        with mock.patch.dict(os.environ, {'HOME': str(home), **({how: off[how]} if how in off else {})}):
+            self.assertEqual(telemetry.status(self.ws), 'telemetry: off')
+            yield
+
+    def on_disk(self):
+        """Every file and folder of the workspace, the home and the machine's config and state, with its bytes."""
+        return {str(f): f.read_bytes() if f.is_file() else None
+                for root in (self.tmp.name, testenv.ROOT) for f in Path(root).rglob('*')}
+
+    def test_with_telemetry_off_it_writes_the_export_and_changes_nothing_else_on_disk(self):
+        for how in self.WAYS_OFF:
+            with self.subTest(how), self.turned_off(how):
+                folder = telemetry.sent_dir(self.ws)
+                before = self.on_disk()
+                with mock.patch('subprocess.Popen', side_effect=AssertionError('a program was started')):
+                    code, _ = self.share()
+                    after = self.on_disk()
+                    export = str(folder / 'share-2026-12-09.json')
+                    self.assertEqual((code, set(after) - set(before) - {str(folder), str(folder.parent)}), (0, {export}))
+                    self.assertEqual({f: after.get(f) for f in before}, before)
+                    self.share()
+                    self.assertEqual(self.on_disk(), after)
+                self.assertIsNone(self.after())
+                self.assertEqual(self.standin.bodies, [])
+
+    def test_a_second_export_with_telemetry_off_does_not_need_the_first(self):
+        for how in self.WAYS_OFF:
+            with self.subTest(how), self.turned_off(how):
+                _, first = self.share()
+                (path,), _ = self.exported()
+                path.unlink()
+                self.assertEqual(self.share(), (0, first))
+
+    def test_the_export_with_telemetry_off_is_the_one_with_telemetry_on_and_holds_no_team_id(self):
+        self.fill()
+        self.share()
+        on = self.exported()[0][0].read_bytes()
+        for how in self.WAYS_OFF:
+            with self.subTest(how), self.turned_off(how):
+                _, said = self.share()
+                self.assertEqual(self.exported()[0][0].read_bytes(), on)
+                self.assertNotIn(self.team, said)
+
+    def test_with_telemetry_off_it_says_what_is_in_the_file_that_nothing_was_sent_and_how_to_submit_it(self):
+        for how in self.WAYS_OFF:
+            with self.subTest(how), self.turned_off(how):
+                _, said = self.share()
+                self.assertTrue(said.startswith(self.exported()[0][0].read_text()))
+                for words in ('Written to reports/telemetry-sent/share-2026-12-09.json', 'Nothing has been sent', 'Telemetry stays off',
+                              'no team id', 'unless you open the link below', f'{telemetry.ISSUES}?', 'paste this text'):
+                    self.assertIn(words, said)
+
+    def test_with_telemetry_on_the_words_are_as_before(self):
+        self.fill()
+        _, said = self.share()
+        self.assertIn('Written to reports/telemetry-sent/share-2026-12-09.json. Read all of it above. Nothing has been sent, and nothing '
+                      'is sent unless you submit it yourself.\n\nTo share it, open this link and submit the issue:\n', said)
+        self.assertNotIn('stays off', said)
+
+    def test_a_worker_cannot_run_it_with_telemetry_off_either(self):
+        import run
+        for how in self.WAYS_OFF:
+            with self.subTest(how), self.turned_off(how):
+                before = self.on_disk()
+                for name in (telemetry.reader.ENV, run.WORKER_ENV, agent.AGENT_ENV):
+                    with mock.patch.dict(os.environ, {name: 'x'}):
+                        code, said = self.share()
+                    self.assertEqual(code, 1)
+                    self.assertIn("a person's", said)
+                with mock.patch.object(common, 'bound_workspace', return_value=self.ws):
+                    self.assertEqual(self.share()[0], 1)
+                self.assertEqual(self.on_disk(), before)
 
     def test_a_worker_cannot_run_it(self):
         import agent
