@@ -17,6 +17,7 @@ import testenv  # noqa: E402
 import common  # noqa: E402
 import approval  # noqa: E402
 import doctor  # noqa: E402
+import event  # noqa: E402
 import slot  # noqa: E402
 from untrusted import DATA  # noqa: E402
 
@@ -97,6 +98,30 @@ class TaskList(unittest.TestCase):
                           'modules/runbooks/templates/first-load/writer-brief.md', 'modules/runbooks/templates/replay-brief.md'])
         for rel, block in told:
             self.assertRegex(block, r'tasks-<helper>\.md`|`## Tasks` in your (?:notes|record)', rel)
+            if 'tasks-<helper>.md' in block:
+                self.assertRegex(block, r'full path.*\beach helper\b', rel)
+
+    def test_every_kind_of_session_a_person_or_an_assistant_opens_has_a_named_place_for_its_list(self):
+        step = self.step('### 4. Seed the task list', 'core/skills/session/SKILL.md')
+        rule = self.step('## Task list: the goal, kept visible', 'core/seeds/AGENTS.md')
+        # a monitor's tick is code and keeps no list
+        for kind in set(event.KINDS) - {'monitor'}:
+            templates = ROOT / 'modules' / f'mode-{kind}' / 'templates'
+            if (templates / 'session.md').is_file():
+                self.assertIn('\n## Tasks\n', (templates / 'session.md').read_text(), kind)
+            elif (templates / 'incident/README.md').is_file():
+                self.assertIn('add the section when the record has none', step, kind)
+            else:
+                for text in (step, rule):
+                    self.assertRegex(text, rf'\ba {kind}\b[^.;]*`sessions/<subject>/tasks\.md`', kind)
+
+    def step(self, head, rel):
+        text = (ROOT / rel).read_text()
+        return ' '.join(re.split(r'\n#+ ', text.split(f'\n{head}\n', 1)[1])[0].split())
+
+    def test_the_close_says_the_stop_hook_does_not_see_what_a_helper_wrote(self):
+        self.assertIn('It does not see files a helper wrote: add those yourself.',
+                      self.step("### 3. Share only this session's paths", 'core/skills/session/SKILL.md'))
 
 
 class Readiness(unittest.TestCase):

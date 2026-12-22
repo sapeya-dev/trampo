@@ -22,7 +22,7 @@ is offered a backfill once, at close.
 ## Task list: the goal, kept visible
 
 Any work of three or more steps, and every mode above, keeps its plan in the task tool, or without one in a
-`## Tasks` checklist in the session record.
+`## Tasks` checklist in the session record (a run or a review: `sessions/<subject>/tasks.md`).
 
 - **Seed it first, from the exit condition.** Before the first edit or query, write the tasks that, all completed,
   mean the goal is met. Each subject is an outcome with its check. A wait is a task too.
@@ -35,7 +35,8 @@ Any work of three or more steps, and every mode above, keeps its plan in the tas
   or in progress, carry on. Stop only when the person's scope ends or a task waits on a person, and name the open
   tasks in the reply.
 - **Briefs carry the rule.** Every helper's brief tells it to seed its own list the same way and, without a task tool,
-  in its own file, `tasks-<helper>.md` beside the record. One that cannot write files gives the list in its answer.
+  in the file the brief names by its full path: `tasks-<helper>.md` beside the record, a different name for each helper.
+  One that cannot write files gives the list in its answer.
 
 ## Scope: the person's latest word binds
 
