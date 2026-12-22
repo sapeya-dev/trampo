@@ -13,6 +13,7 @@ and the approver is one the team's copy named before this push. A memory entry t
 date and re-check line. A person who must push past it uses git's own switch; the assistant's sessions are stopped
 from that by the gate hook, and docs/decisions.md says what stands behind both.
 """
+import ast
 import functools
 import itertools
 import operator
@@ -688,7 +689,7 @@ STUBS = {'pre-push': ('run', 'sys.exit(f"push refused: the pre-push check could 
          'prepare-commit-msg': ('message', 'sys.exit(0)')}
 
 
-def install(ws, transcripts=None, kept=None):
+def install(ws, transcripts=None, kept=None, beside=()):
     """Put git's hooks in place. The interpreter, this file's folder and the runtime's transcript folder are written
     in, so no shell, no PATH and no variable of the pushing process sit between git and the check; after the plugin
     or the runtime's config folder moves, the session start step installs them again. The session start step names
@@ -714,6 +715,7 @@ def install(ws, transcripts=None, kept=None):
     else:
         (home / OUTSIDE).unlink(missing_ok=True)
     pass_through(home, outside, kept if kept is not None else [])
+    others = standing(ws, beside)
     for name, (command, on_error) in STUBS.items():
         hook = home / name
         if hook.exists() and MARK not in hook.read_text(encoding='utf-8', errors='replace'):
@@ -723,11 +725,41 @@ def install(ws, transcripts=None, kept=None):
                 f'sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n'
                 f'try:\n    import prepush\nexcept Exception as e:\n    {on_error}\n'
                 f'prepush.TRANSCRIPTS = {str(transcripts or approval.transcripts_dir())!r}\n'
-                f'sys.exit(prepush.main([{command!r}, {str(Path(ws).resolve())!r}, *sys.argv[1:]]))\n')
+                f'sys.exit(prepush.main([{command!r}, {str(Path(ws).resolve())!r}, *sys.argv[1:]]'
+                f'{f", {others!r}" if others and command == "run" else ""}))\n')
         if not hook.exists() or hook.read_text(encoding='utf-8') != body:
             hook.write_text(body, encoding='utf-8')
         hook.chmod(hook.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     return hooks_dir(ws) / 'pre-push'
+
+
+RUNS_FOR = re.compile(r"""^sys\.exit\(prepush\.main\(\['run', ('[^\n]*?'|"[^\n]*?"), \*sys\.argv\[1:\]\](?:, (\[[^\n]*\]))?\)\)$""", re.M)
+
+
+def standing(ws, also):
+    """The folders besides `ws` the push check may ask too: these, and those the hook in place names that are still there."""
+    try:
+        named = RUNS_FOR.search((hooks_dir(ws) / 'pre-push').read_text(encoding='utf-8', errors='replace'))
+        held = [ast.literal_eval(named[1]), *ast.literal_eval(named[2] or '[]')] if named else []
+    except (OSError, ValueError, SyntaxError):
+        held = []
+    found = {common.folder_id(w): str(Path(w).resolve()) for w in [*also, *held] if os.path.isdir(w)}
+    return [w for key, w in found.items() if key != common.folder_id(ws)]
+
+
+def is_asked(folder, lines):
+    """Whether a folder a session started in still counts: a workspace.yaml is there, or only gone from disk and not from the team branch."""
+    try:
+        os.lstat(Path(folder) / 'workspace.yaml')
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        if call(folder, 'rev-parse', '--git-dir').returncode:
+            return False
+    except OSError:
+        return True
+    pushed = [p for p in map(str.split, lines) if p[2:3] == [f'refs/heads/{common.branch_of(folder)}'] and not ZERO.fullmatch(p[-1])]
+    held = [call(folder, 'ls-tree', p[-1], '--', 'workspace.yaml') for p in pushed]
+    return any(r.returncode or r.stdout for r in held)
 
 
 def ours(ws):
@@ -786,7 +818,7 @@ def message(ws, args):
         return 0
 
 
-def main(argv=None):
+def main(argv=None, beside=()):
     argv = sys.argv[1:] if argv is None else argv
     if len(argv) >= 2 and argv[0] == 'install':
         try:
@@ -820,16 +852,20 @@ def main(argv=None):
     if os.environ.get(chain_mark('pre-push')):
         return 0
     ws, remote = argv[1], (argv[2] if len(argv) > 2 else 'origin')
-    try:
-        text = sys.stdin.read()
-        found = run(ws, remote, text.splitlines()) if ours(ws) else []
-    except Exception as e:  # the boundary: unsure is a refusal, with the reason
-        print(f'push refused: the pre-push check could not tell whether this push is in order ({e}). Fix what it names and '
-              'push again', file=sys.stderr)
-        return 1
-    if found:
-        print('push refused, nothing was sent:\n- ' + '\n- '.join(found), file=sys.stderr)
-        return 1
+    text = None
+    for w in (ws, *beside):
+        by = '' if w == ws else (f' (by {w}, where a session started too: if it is no workspace, a person removes its workspace.yaml, '
+                                 'from the team branch too if it is there)')
+        try:
+            text = sys.stdin.read() if text is None else text
+            found = run(w, remote, text.splitlines()) if (w == ws or is_asked(w, text.splitlines())) and ours(w) else []
+        except Exception as e:  # the boundary: unsure is a refusal, with the reason
+            print(f'push refused{by}: the pre-push check could not tell whether this push is in order ({e}). Fix what it names '
+                  'and push again', file=sys.stderr)
+            return 1
+        if found:
+            print(f'push refused, nothing was sent{by}:\n- ' + '\n- '.join(found), file=sys.stderr)
+            return 1
     return then(ws, 'pre-push', argv[2:], text)
 
 

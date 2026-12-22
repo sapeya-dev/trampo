@@ -795,6 +795,104 @@ class GateReadsTheCommand(Case):
         self.assertIn('has no pattern', fails[0])
 
 
+class ContinuedLines(Case):
+    """A command with a continued line is read as written, then joined: the second reading only adds refusals."""
+    extra = GATES + 'hooks:\n  secret-read: block\n'
+    J = '\\\n'
+    WHOLE = ('cat .env', 'echo x > workspace.yaml', 'sed -i s/a/b/ workspace.yaml', 'claude --bg hello', 'git config user.name X',
+             'git push --no-verify', 'curl -o workspace.yaml http://x.invalid', OTHER)
+    HONEST = SEND.replace(' ', f' {J}  ')
+    YES = SubjectOfTheCommand.YES
+
+    def lines(self, ev='approve'):
+        return [e for e in common.session_events(self.ws, self.sid) if e.get('ev') == ev]
+
+    def log(self):
+        f = common.state_dir(self.ws) / 'hook-log.jsonl'
+        return [json.loads(line) for line in f.read_text().splitlines()] if f.exists() else []
+
+    def test_each_command_refused_on_one_line_is_refused_split_anywhere(self):
+        for whole in self.WHOLE:
+            for at in range(1, len(whole)):
+                split = whole[:at] + self.J + whole[at:]
+                with self.subTest(split):
+                    self.assertIsNotNone(self.bash(split))
+
+    def test_a_split_inside_a_text_another_shell_runs_is_joined_too(self):
+        self.assertIsNotNone(self.bash(f"bash -c 'cat .e{self.J}nv'"))
+
+    def test_no_line_the_joining_gets_wrong_hides_the_command_after_it(self):
+        note = f'\nls # c {self.J}'
+        for before in (f'"`ls # x` more\ntext"{note}', f'say ${{y:- #"\n"}}{note}', f'say $[ 1 << 2 ]{note}', f'cat <<E # c {self.J}E{note}',
+                       f"cat a[1]<<'E'\nfoo {self.J}E\n", f"((cat <<'E'; ls) )\nfoo {self.J}E\n", f'say "`say \\`ls # b\\` a`\n"{note}'):
+            with self.subTest(before):
+                self.assertIsNotNone(self.bash(before + 'git config user.name X\nE\n2'))
+
+    def test_a_yes_covers_its_item_on_the_next_line_and_nothing_else_there(self):
+        self.assertIsNone(self.bash(self.HONEST, self.YES))
+        self.assertEqual(1, len(self.lines()))
+        for command in (f'./deliver.sh {self.J} sessions/price-list/reply.txt', f'{self.HONEST}; ./deliver.sh {self.J} sessions/price-list/reply.txt',
+                        f'{self.HONEST}; git config user.name X', f'./deliver.sh "a" {self.J} sessions/refund-letter/reply.txt', f'{self.HONEST}\\\r\n{self.J}'):
+            with self.subTest(command):
+                self.assertIsNotNone(self.bash(command, self.YES))
+        self.assertEqual(1, len(self.lines()))
+
+    def test_a_yes_both_readings_find_is_recorded_once(self):
+        self.assertIsNone(self.bash(f'{SEND} {self.J} "x"', self.YES))
+        self.assertEqual(1, len(self.lines()))
+
+    def test_a_call_the_second_reading_refuses_uses_no_yes(self):
+        asked = ('human', 'please draft it')
+        self.assertIsNotNone(self.bash(SEND, asked))
+        go = (asked, ('human', 'go ahead and send it'))
+        self.assertIsNotNone(self.bash(f'{SEND}; git config user.n{self.J}ame "X"', *go))
+        self.assertEqual([], self.lines())
+        self.assertIsNone(self.bash(SEND, *go))
+
+    def test_an_ask_only_the_joined_reading_makes_is_waited_on(self):
+        asked = ('human', 'please draft it')
+        for command in (self.HONEST, f'./del{self.J}iver.sh "sessions/refund-letter/reply.txt"'):
+            with self.subTest(command):
+                self.assertIn('needs a yes for refund-letter from', self.bash(command, asked) or '')
+                self.assertIsNone(self.bash(command, asked, ('human', 'go ahead and send it')))
+
+    def test_a_second_workspace_changes_no_answer_and_no_count(self):
+        (self.ws.parent / 'workspace.yaml').write_text('storage: files\napprovers:\n  - Robin Vale\n')
+        self.assertIsNone(self.bash(self.HONEST, self.YES))
+        self.assertIsNone(self.bash(f'{SEND} {self.J} "x"', self.YES))
+        self.assertEqual(2, len(self.lines()))
+        self.assertIsNotNone(self.bash(f'git config user.n{self.J}ame "X"', self.YES))
+
+    def test_a_second_reading_that_runs_out_of_time_leaves_the_first_ones_answer(self):
+        read = hooks.read_call
+
+        def slow(data):
+            why = read(data)
+            if self.J not in data['tool_input']['command']:
+                time.sleep(5)
+            return why
+        with mock.patch.object(hooks, 'read_call', slow), mock.patch.object(hooks, 'JOINED_BY', 1):
+            self.assertIsNotNone(self.bash(self.HONEST, self.YES))
+            self.assertIsNone(self.bash(f'{SEND} {self.J} "x"', self.YES))
+        self.assertEqual(1, len(self.lines()))
+
+    def test_a_check_that_only_logs_logs_a_call_once(self):
+        self.put('workspace.yaml', (self.ws / 'workspace.yaml').read_text().replace('secret-read: block', 'secret-read: log'))
+        self.bash(f'cat .env {self.J} "x"')
+        self.assertEqual(1, len([r for r in self.log() if r.get('hook') == 'secret-read']))
+
+    def test_only_shell_text_is_joined(self):
+        whole = 'git config user.name X'
+        split = whole.replace('user.n', f'user.n{self.J}')
+        ctx = 'mcp__x__ctx_execute'
+        for language in ('shell', 'zsh', 'Bash', None):
+            self.assertIsNotNone(self.gate(ctx, {'language': language, 'code': split}), language)
+        self.assertIsNotNone(self.gate('mcp__x__ctx_batch_execute', {'commands': ['ls', {'command': split}]}))
+        self.assertIsNone(hooks.joined_call({'tool_name': 'PowerShell', 'tool_input': {'command': split}}))
+        self.assertIsNone(hooks.joined_call({'tool_name': ctx, 'tool_input': {'language': 'python', 'code': split}}))
+        self.assertIsNone(hooks.joined_call({'tool_name': 'mcp__x__ctx_batch_execute', 'tool_input': {'commands': ['ls \\', whole]}}))
+
+
 class GateOverAnEmptySlot(Case):
     extra = GATES + '  tell the client: slot\\.py \\S+ ask notify\n'
 
