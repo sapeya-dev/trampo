@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""The gate answers in time that grows with a command and not with its square, so that no shape outlasts the hook's limit."""
+import contextlib
+import io
+import os
+import random
+import shlex
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import testenv  # noqa: E402
+import event  # noqa: E402
+import hooks  # noqa: E402
+import shellread  # noqa: E402
+
+SMALL, LARGE = 10_000, 40_000
+CREDENTIAL = 'run:\n  credential_env:\n    - TOKEN_X=one\n'
+CONTROL = 'echo x > constitution.md'
+
+
+class Grows(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.tmp.cleanup)
+        cls.ws = testenv.workspace(Path(cls.tmp.name) / 'ws', extra='gated_commands:\n  send: deliver\\.sh\n' + CREDENTIAL)
+        env = mock.patch.dict(os.environ, {'TRAMPO_USER': 'Robin Vale'})
+        env.start()
+        cls.addClassCleanup(env.stop)
+        with contextlib.redirect_stdout(io.StringIO()):
+            event.main(['open', '--ws', str(cls.ws), '--kind', 'card', '--subject', 'refund-letter', '--session', 'c1'])
+        cls.data = {'tool_name': 'Bash', 'cwd': str(cls.ws), 'session_id': 'c1', 'permission_mode': 'bypassPermissions',
+                    'transcript_path': testenv.sitting(cls.ws, 'c1', ('human', 'please draft it'))}
+
+    def gate(self, cmd):
+        return hooks.gate_why({**self.data, 'tool_input': {'command': cmd}})
+
+    def linear(self, read, piece, before='', after=''):
+        spent = []
+        for size in (SMALL, LARGE):
+            cmd = before + piece * (size // len(piece)) + after
+            began = time.process_time()
+            said = read(cmd)
+            spent.append(time.process_time() - began)
+        # four times the text: a square takes sixteen times as long, and a busy machine far less than twice its four
+        self.assertLess(spent[1], max(0.15, spent[0] * 9), piece)
+        return said
+
+    def test_the_whole_gate_reads_a_long_word_and_refuses_the_write_after_it(self):
+        for piece in ('a', './', '\\a'):
+            with self.subTest(piece):
+                self.assertIn('control file', self.linear(self.gate, piece, 'grep ', '\n' + CONTROL) or '')
+
+    def test_the_whole_gate_reads_many_lines_and_refuses_the_write_after_them(self):
+        for piece in ('cd sub; ./a\n', "cat > n <<'E'\nit's\nE\n", 'cat <<E\n', 'a "b c" ', 'a=constitution.md ', '$('):
+            with self.subTest(piece):
+                self.assertIn('control file', self.linear(self.gate, piece, after='\n' + CONTROL) or '')
+
+    def test_a_program_named_many_times_on_one_line(self):
+        guard = lambda cmd: hooks.guard_why(self.ws, self.data, cmd, None)
+        records = lambda cmd: hooks.records_why(self.ws, cmd, None)
+        agents = lambda cmd: any(map(hooks.starts_or_stops, shellread.typed_words(cmd)))
+        for read, piece, after, refused in ((records, 'rm ', '', False), (records, 'find ', 'state/proof/x', False), (guard, 'pgrep ', '| xargs kill', False),
+                                            (guard, 'kill ', '', False), (guard, 'unset ', '', False), (guard, 'env ', '-i ls', True), (agents, 'claude ', '', False),
+                                            (shellread.piped_push, 'git ', 'push | tail', True), (shellread.piped_push, 'git push ', '; ls', False), (hooks.journal_proposals, 'event.py journal ', '--approval x', True),
+                                            (shellread.moves_team_copy, 'eval ', 'git update-ref refs/remotes/origin/main x', True)):
+            with self.subTest(piece):
+                self.assertEqual(bool(self.linear(read, piece, after=after)), refused)
+
+    def test_a_guarded_name_repeated_in_one_word(self):
+        ledger, records = lambda cmd: hooks.ledger_why(self.ws, cmd, None), lambda cmd: hooks.records_why(self.ws, cmd, None)
+        folder = lambda cmd: shellread.shell_write(cmd, [r'memory/[^\s;&|<>"\']*'], raw=True)
+        for read, piece, before, after, refused in (
+                (ledger, 'telemetry/events/', 'cp a ', '', False), (ledger, 'telemetry/events/', 'cp a ', 'x.jsonl', True), (records, 'state/p', 'cp a ', '', False), (records, 'state/p', 'cp a ', '*', True),
+                (folder, 'memory/', 'cp a ', '<b', False), (folder, 'memory/', 'cp a ', '', True), (folder, 'x=(', 'echo $x > ', 'memory/a', True), (folder, 'x=(', 'echo > $y; ', ' memory/a', False),
+                (folder, 'o', 'sh -c "curl -', ' memory/a"', True), (folder, 'o', 'sh -c "curl -', '; ls memory/a"', False)):
+            with self.subTest(piece + after):
+                self.assertEqual(bool(self.linear(read, piece, before, after)), refused)
+
+    def test_many_skill_paths_and_one_write_answer_well_inside_the_limit(self):
+        paths = [f'.claude/skills/a{i}/x' for i in range(8_000)]
+        read = 'ls ' + ' '.join(paths) + '\n'
+        for cmd, labels in ((read + CONTROL, {'constitution.md'}), (read + 'cp n ' + paths[-1], {'skills/a7999'}), (read + 'a=' + paths[0] + '; tee $a', {'skills/a0'}),
+                            ('tee ' + ' '.join(paths), {f'skills/a{i}' for i in range(8_000)})):
+            began = time.process_time()
+            self.assertEqual(hooks.written_controls(self.ws, cmd)[0], labels)
+            self.assertLess(time.process_time() - began, 5)
+
+    def test_an_instruction_file_written_after_many_shells_on_one_line(self):
+        instructions = lambda cmd: hooks.instruction_writes(self.ws, cmd, str(self.ws))
+        self.assertEqual(self.linear(instructions, 'sh -c ', after='\necho x >> AGENTS.md'), [{'AGENTS.md'}])
+
+    def test_a_write_call_and_a_number_repeated(self):
+        for read, piece in ((lambda cmd: shellread.WRITE_API.search(cmd), 'open('), (lambda cmd: shellread.WRITE_API.search(cmd), 'open(a, '), (lambda cmd: shellread.WRITE_API.search('open' + cmd), ' '),
+                            (shellread.piped_push, '1'), (lambda cmd: hooks.SECRET_FILE.search(cmd), 'a'), (lambda cmd: hooks.RELATIVE_JSONL.findall(cmd), 'a')):
+            with self.subTest(piece):
+                self.assertFalse(self.linear(read, piece))
+
+
+class SameWords(unittest.TestCase):
+    def test_words_are_split_as_shlex_splits_them(self):
+        pick = random.Random(197)
+        for _ in range(20_000):
+            text = ''.join(pick.choice(['a', 'b', ' ', '\n', '\t', '\r', '\f', '\u00a0', "'", '"', '\\', '#', '$', ';']) for _ in range(pick.randint(0, 9)))
+            for comments in (False, True):
+                said = []
+                for split in (shlex.split, shellread.split_words):
+                    try:
+                        said.append(split(text, comments=comments))
+                    except ValueError:
+                        said.append('refused')
+                self.assertEqual(*said, (text, comments))
+
+
+if __name__ == '__main__':
+    unittest.main()

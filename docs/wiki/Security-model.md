@@ -310,6 +310,10 @@ These are stated in `core/protocols/gates.md` as known ways past the hooks.
   or links to, other than `constitution.md`, and the other files the runtime loads (`CLAUDE.local.md`,
   `.claude/CLAUDE.md`, `.claude/rules/`) change with no yes: a reviewer reads those.
 - A hook that times out or throws lets the call through. Every hook lets the call through when it cannot tell.
+  The gate hook has 15 seconds. The time it takes grows with the
+  length of a command and not with its square, so 200 KB in any shape measured is answered in a few seconds. What can still
+  outlast its limit: a command of a megabyte or more, and a pattern of the team's own under `gated_commands` that is slow on
+  long text.
   Inside the gate, each check runs on its own: one that throws is skipped, and the checks after it still run and may
   refuse. The skip is logged by name in the workspace's `.trampo/state/hook-log.jsonl` when the call is in a workspace
   the hook can find; outside one, nothing is logged.

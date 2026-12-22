@@ -14,6 +14,7 @@ import shlex
 from collections import deque
 
 SEPARATORS = ';&|\n'
+SEPARATOR = re.compile(r'[;&|\n]')
 # Two shapes of text that cannot run, and only when nothing in them executes: a heredoc with a quoted delimiter read
 # by cat or tee on a line with no pipe, and the whole segment of a search command
 PRINTER = re.compile(r'\b(?:cat|tee)\b')
@@ -35,62 +36,56 @@ def joined(text):
     return CONTINUED.sub(r'\1', text)
 
 
+def _piece(*ends):
+    """One escaped character or quoted string: it captures its end, and nothing when the text ends inside a quote."""
+    escaping = [rf"""{re.escape(e)}[^{re.escape(e[-1])}\\]*+(?:\\.[^{re.escape(e[-1])}\\]*+)*+(?:\\\Z)?({e[-1]})?""" for e in ends]
+    return re.compile('|'.join([r'(\\(?:.|\Z))', *escaping, "'[^']*+(')?"]), re.S)
+
+
+BASH_QUOTES = {True: _piece("$'", '"', '`'), False: _piece("$'", '"')}
+SHELL_QUOTES = _piece('"')
+PLAIN_QUOTES = re.compile(r"""'[^']*+(')?|"[^"]*+(")?""")
+
+
+def _masked(text, pieces):
+    mask, last = bytearray(len(text)), None
+    for last in pieces.finditer(text):
+        start, end = last.span()
+        mask[start:end] = b'\1' * (end - start)
+    return mask, last is not None and last.lastindex is None
+
+
 def quoted(text, backticks=True):
     """([whether each character is quoted or escaped], whether the text ends inside a quote), by bash's rules: a backslash
     outside single quotes takes the next character, '...' takes everything to the next ', $'...' and "..." let a
     backslash take a quote, and a backtick, when `backticks`, runs to the next unescaped backtick."""
-    mask, quote, i = [False] * len(text), None, 0
-    opens = '"\'`' if backticks else '"\''
-    while i < len(text):
-        ch = text[i]
-        if quote is None:
-            if ch == '\\':
-                mask[i:i + 2] = [True] * len(mask[i:i + 2])
-                i += 2
-                continue
-            if ch == '$' and text[i + 1:i + 2] == "'":
-                quote, mask[i:i + 2] = "$'", [True, True]
-                i += 2
-                continue
-            if ch in opens:
-                quote, mask[i] = ch, True
-        else:
-            mask[i] = True
-            if ch == '\\' and quote != "'":
-                mask[i + 1:i + 2] = [True] * len(mask[i + 1:i + 2])
-                i += 2
-                continue
-            if ch == quote[-1]:
-                quote = None
-        i += 1
-    return mask, quote is not None
+    return _masked(text, BASH_QUOTES[backticks])
 
 
 def plain_quoted(text):
     """The older, simpler reading: ' and " only, no backslash. Kept beside quoted() so the reader never splits less or
     cuts a comment sooner than it did: what the two readings disagree on, the reader takes the reading that sees more."""
-    mask, quote = [False] * len(text), None
-    for i, ch in enumerate(text):
-        if quote:
-            mask[i], quote = True, (None if ch == quote else quote)
-        elif ch in '"\'':
-            mask[i], quote = True, ch
-    return mask, quote is not None
+    return _masked(text, PLAIN_QUOTES)
 
 
+@functools.lru_cache(maxsize=16)
 def _splits(text):
     """The indexes of the separators segments() splits at: outside quotes by either reading. A backtick holds commands
     that run, so its text is split like any other."""
+    found = [m.start() for m in SEPARATOR.finditer(text)]
+    if not found:
+        return ()
     bash, plain = quoted(text, backticks=False)[0], plain_quoted(text)[0]
-    out, cur = [], ''
-    for i, ch in enumerate(text):
-        if (not bash[i] or not plain[i]) and ch in SEPARATORS \
-                and not (ch in '|&' and cur.endswith(('>', '<')) and not cur.endswith(('\\>', '\\<'))):
-            out.append(i)
-            cur = ''
-        else:
-            cur += ch
-    return out
+    out, start = [], 0
+    for i in found:
+        if bash[i] and plain[i]:
+            continue
+        before = text[max(start, i - 2):i]
+        if text[i] in '|&' and before.endswith(('>', '<')) and not before.startswith('\\'):
+            continue
+        out.append(i)
+        start = i + 1
+    return tuple(out)
 
 
 def segments(text):
@@ -112,7 +107,7 @@ def feeds_a_pipe(text):
 
 
 def _comments(text, mask):
-    return {i for i, ch in enumerate(text) if ch == '#' and not mask[i] and (i == 0 or text[i - 1].isspace() and not mask[i - 1])}
+    return {m.start() for m in re.finditer('#', text) if not mask[at := m.start()] and (at == 0 or text[at - 1].isspace() and not mask[at - 1])}
 
 
 def comment_or_open_quote(text):
@@ -125,25 +120,41 @@ def uncommented(seg):
     """The segment up to its comment. A shell starts one only at a # that begins a word outside quotes, so a # inside a
     word (a review id such as repo#7, or $#) is part of the word; the text is cut only at a # both readings call a
     comment, so it never loses words either reading keeps."""
+    if '#' not in seg:
+        return seg
     both = _comments(seg, quoted(seg)[0]) & _comments(seg, escaped_mask(seg))
     return seg[:min(both)] if both else seg
 
 
 def escaped_mask(text):
     """plain_quoted() with a backslash outside single quotes taking the next character, as the comment rule always read."""
-    mask, quote, i = [False] * len(text), None, 0
-    while i < len(text):
-        ch = text[i]
-        if ch == '\\' and quote != "'":
-            mask[i:i + 2] = [True] * len(mask[i:i + 2])
-            i += 2
+    return _masked(text, SHELL_QUOTES)[0]
+
+
+BLANK = re.compile(r'[ \t\r\n]*+')
+QUOTED_PART = r"""\\.|'[^']*+'|"[^"\\]*+(?:\\.[^"\\]*+)*+\""""
+SHELL_WORD = {hashes: re.compile(rf"""(?:[^ \t\r\n'"\\{'#' if hashes else ''}]++|{QUOTED_PART})++""", re.S) for hashes in (True, False)}
+QUOTED_PARTS = re.compile(QUOTED_PART, re.S)
+
+
+def _bare(part):
+    said = part[0]
+    return said[1:] if said[0] == '\\' else said[1:-1] if said[0] == "'" else re.sub(r'\\(["\\])', r'\1', said[1:-1])
+
+
+def split_words(text, comments=False):
+    """What shlex.split gives, a ValueError included, in time that grows with the text and not with the square of a word."""
+    out, at, word = [], 0, SHELL_WORD[comments]
+    while (at := BLANK.match(text, at).end()) < len(text):
+        if comments and text[at] == '#':
+            at = text.find('\n', at) + 1 or len(text)
             continue
-        if quote:
-            mask[i], quote = True, (None if ch == quote else quote)
-        elif ch in '"\'':
-            mask[i], quote = True, ch
-        i += 1
-    return mask
+        found = word.match(text, at)
+        if not found:
+            raise ValueError('a quote or a backslash that nothing ends')
+        out.append(QUOTED_PARTS.sub(_bare, found[0]))
+        at = found.end()
+    return out
 
 
 def without_inert_heredocs(text):
@@ -180,33 +191,44 @@ def without_inert_heredocs(text):
     return '\n'.join(out)
 
 
+@functools.lru_cache(maxsize=8)
 def live(cmd):
     """The command without the text in it that cannot run. Anything that could still reach a shell stays in."""
     text = without_inert_heredocs(cmd)
     return '\n'.join(s for s in segments(text) if not (SEARCH.search(s) and not RUNS_INSIDE.search(s)))
 
 
+# the first `open(` before a `)` stands for each one after it, so the text between is read once
+def _call(name, args):
+    return rf'(?:\A|\))(?>[^)]*?{name}\()[^)]*{args}'
+
+
 INTERPRETER = re.compile(r'(?<![\w./-])(?:python[\d.]*|node|ruby|perl|osascript)\b')
-WRITE_API = re.compile(r'''open\([^)]*,\s*(?:mode\s*=\s*)?['"](?:[wax]|r\+)|\.open\(\s*['"][wax]|write_(?:text|bytes)|'''
+WRITE_API = re.compile(_call('open', r''',\s*(?:mode\s*=\s*)?['"](?:[wax]|r\+)''') + r'''|\.open\(\s*['"][wax]|write_(?:text|bytes)|'''
                        r'''(?:append|write|copy)File(?:Sync)?\b|createWriteStream|shutil\.(?:copy|move)|os\.(?:open|rename|replace)|'''
-                       r'''\b(?:File|IO)\.(?:bin)?write\b|\bFile\.new\([^)]*,\s*['"][wa]|'''
-                       r'''\bopen\s*\(?\s*(?:my\s+)?[$\w]+\s*,\s*['"](?:\+?>|\+<)''')
+                       r'''\b(?:File|IO)\.(?:bin)?write\b|''' + _call(r'\bFile\.new', r''',\s*['"][wa]''') + r'''|'''
+                       r'''\bopen\s*(?:\(\s*)?(?:my\s+)?[$\w]+\s*,\s*['"](?:\+?>|\+<)''')
 END = r'''["']?(?=$|[\s;&|)])'''
 TOKEN = r'''["']?[^\s;&|<>"']*'''
 
 
 def words(cmd):
     """typed_words(), then each command that placed() says a group holds or moved. The order says no folder: placed() does."""
-    return typed_words(cmd) + [toks for _, toks, grouped in placed(cmd) if grouped]
+    return [*typed_words(cmd), *(toks for _, toks, grouped in placed(cmd) if grouped)]
 
 
 def typed_words(cmd):
     """The command as the arguments of each part, with the comments dropped: what a command line says it runs on, as
     opposed to every character in it."""
+    return [*_typed_words(cmd)]
+
+
+@functools.lru_cache(maxsize=16)
+def _typed_words(cmd):
     out = []
     for seg in segments(cmd):
         try:
-            toks = shlex.split(uncommented(seg))
+            toks = split_words(uncommented(seg))
         except ValueError:
             toks = []
             for t in seg.split():
@@ -215,7 +237,7 @@ def typed_words(cmd):
                 toks.append(t.strip('"\''))
         if toks:
             out.append(toks)
-    return out
+    return tuple(out)
 
 
 READS = ('--get', '--get-all', '--get-regexp', '--list', '-l', '--get-urlmatch')
@@ -224,10 +246,13 @@ WRAPPERS = ('env', 'nohup', 'timeout', 'command', 'exec', 'nice', 'time', 'setsi
 SHELL = re.compile(r'(?:ba|da|z|k)?sh')
 
 
+BEFORE_THE_PROGRAM = re.compile(r'\w+=.*|-\w+|\d+[smhd]?')
+
+
 def unwrapped(toks):
     """The words from the program on, past variable settings and the wrappers a program is commonly started behind."""
     at = 0
-    while at < len(toks) and (re.fullmatch(r'\w+=.*|-\w+|\d+[smhd]?', toks[at]) or toks[at].rsplit('/', 1)[-1] in WRAPPERS):
+    while at < len(toks) and (BEFORE_THE_PROGRAM.fullmatch(toks[at]) or toks[at].rsplit('/', 1)[-1] in WRAPPERS):
         at += 2 if toks[at] == '-u' else 1  # env -u NAME
     return toks[at:]
 
@@ -344,6 +369,18 @@ def git_move(verb, args):
     return None
 
 
+def eval_text(rest):
+    """What an eval runs, past the evals it starts with when reading them one by one would change none of its words."""
+    at = 1
+    for n, word in enumerate(rest[1:], 1):
+        program = word.rsplit('/', 1)[-1]
+        if program == 'eval':
+            at = n + 1
+        elif word == '-u' or not re.fullmatch(r'[\w=./-]*', word) or program not in WRAPPERS and not BEFORE_THE_PROGRAM.fullmatch(word):
+            break
+    return ' '.join(rest[at:] if at == len(rest) or typed_words(' '.join(rest[at:])) == [rest[at:]] else rest[1:])
+
+
 def moves_team_copy(cmd):
     """What the command does to origin's branch as this checkout knows it, or to where that comes from, or None: a ref
     under refs/remotes/ or refs/replace/ or one named origin/..., a replace object, a remote, the config that says where
@@ -354,7 +391,7 @@ def moves_team_copy(cmd):
         env = dict(t.split('=', 1) for t in toks[:len(toks) - len(rest)] if re.fullmatch(r'\w+=.*', t))
         prog = rest[0].rsplit('/', 1)[-1] if rest else ''
         if (SHELL.fullmatch(prog) and '-c' in rest[1:-1]) or prog == 'eval':
-            found = moves_team_copy(rest[rest.index('-c') + 1] if prog != 'eval' else ' '.join(rest[1:]))
+            found = moves_team_copy(rest[rest.index('-c') + 1] if prog != 'eval' else eval_text(rest))
             if found:
                 return found
         if prog != 'git':
@@ -423,30 +460,123 @@ class Split(str):
     """write_texts output: its downloads are already spelled out, and its word copies no longer show where a word ends."""
 
 
-def write_rules(cmd, names, raw=False, by_target=False):
-    cmd = cmd if isinstance(cmd, Split) else joined_outputs_split(cmd) + downloads_spelled_out(cmd)
-    name = '(?:' + '|'.join(names if raw else map(re.escape, names)) + ')'
-    if not re.search(name, cmd):
-        return False, False
-    held = re.findall(rf'(?:^|[\s;&(])(\w+)={TOKEN}{name}{END}', cmd)
-    target = f'(?:{TOKEN}{name}{END}' + ''.join(rf'''|["']?\$\{{?{v}\}}?{END}''' for v in held) + ')'
-    parts = re.split(r'[;&|\n]', cmd)
+# stands between the parts of a line put together: no word or name crosses it, and each one before it has ended
+APART = ';\n;'
+LONG_RUN = re.compile(r"""[^\s;&|<>"']{256,}+""")
+ENDS_A_NAME = re.compile(r"""["']?(?:[\s;&|)]|\Z)""")
+SETS = re.compile(r'(?:^|[\s;&(])(\w+)=')
+USES = re.compile(r"""(?<=\$)(\{?)(\w+)(?=\}?["']?(?:[\s;&|)]|\Z))""")
+VALUE = re.compile(r"""["']?[^\s;&|<>"']*+""")
+OPTION_WORD = re.compile(r'-[\w-]*=?')
+WRITERS = {'tee': 'tee', 'truncate': 'truncate', 'in place': 'sed|perl', 'copy': 'cp|mv|install|rsync|ln|dd', 'curl': 'curl', 'wget': 'wget'}
+IN_PLACE = re.compile(r'\s-\w*i')
 
-    def after(program, rest, option=None):
-        for part in parts:
-            m = re.search(rf'(?<![\w-])(?:{program})\b', part)
-            tail = part[m.end():] if m else ''
-            o = re.search(option, tail) if m and option else None
-            if m and (not option or o) and re.search(rest, tail[o.end():] if o else tail):
-                return True
-        return False
-    form = (any(re.search(f, cmd) for f in (rf'>>?\|?\s*{target}', rf'>&\s*{target}', rf'\s--outp[a-z-]*(?:=|\s+){target}'))
-            or after('tee', rf'\s{target}') or after('truncate', rf'\s{target}')
-            or after('sed|perl', rf'\s{target}', option=r'\s-\w*i')
-            or after('cp|mv|install|rsync|ln|dd', rf'\s(?:of=)?{target}\s*(?:$|\))')
-            or after('curl', rf'\s-[a-zA-Z]*o\s*{target}') or after('wget', rf'\s-[a-zA-Z]*[oO]\s*{target}'))
-    named = re.search(rf'''["'][^\s"']*{name}["']''', cmd) if by_target else True
-    return form, bool(named and INTERPRETER.search(cmd) and WRITE_API.search(cmd))
+
+@functools.lru_cache(maxsize=16)
+def without_dead_runs(text):
+    """The text with each long run of word characters that no written name can end in blanked, so no rule reads it again."""
+    def dead(m):
+        return not (')' in m[0] or ENDS_A_NAME.match(text, m.end()) or OPTION_WORD.fullmatch(m[0]))
+    return LONG_RUN.sub(lambda m: '_' * len(m[0]) if dead(m) else m[0], text)
+
+
+@functools.lru_cache(maxsize=16)
+def write_forms(cmd):
+    """({form: the text its target may stand in}, whether an interpreter shares the line with a write call)."""
+    parts, forms = re.split(r'[;&|\n]', cmd), {}
+    for form, programs in WRITERS.items():
+        program, tails = re.compile(rf'(?<![\w-])(?:{programs})\b'), []
+        for part in parts if program.search(cmd) else ():
+            m = program.search(part)
+            m = IN_PLACE.search(part, m.end()) if m and form == 'in place' else m
+            if m:
+                tails.append(part[m.end():])
+        if tails:
+            forms[form] = APART.join(tails)
+    if '>' in cmd or '--outp' in cmd:
+        forms['redirect'] = cmd
+    return forms, bool(INTERPRETER.search(cmd) and WRITE_API.search(cmd))
+
+
+def names_set(cmd, name, in_one_run):
+    """(variable, where the word stands) for each variable the command sets to a word that ends in the name."""
+    out, at, passed, value = [], 0, 0, re.compile(f'({TOKEN}{name}){END}')
+    for m in SETS.finditer(cmd):
+        # a run that holds no such name after one of its = holds none after its later ones
+        if m.start() < at or m.end() < passed:
+            continue
+        end = VALUE.match(cmd, m.end()).end()
+        could = not in_one_run or ENDS_A_NAME.match(cmd, end) or ')' in cmd[m.end():end]
+        found = could and value.match(cmd, m.end())
+        if found:
+            out.append((m[1], found.span(1)))
+            at = found.end()
+        else:
+            passed = end
+    return out
+
+
+def write_rules(cmd, names, raw=False, by_target=False):
+    cmd = cmd if isinstance(cmd, Split) else spelled_out(cmd)
+    forms, interpreter = write_forms(cmd)
+    name = '(?:' + '|'.join(names if raw else map(re.escape, names)) + ')'
+    if not (forms or interpreter) or not re.search(name, cmd):
+        return False, False
+    # a name with \S in it may run on past a quote or a separator
+    in_one_run = r'\S' not in name
+    held = [v for v, _ in names_set(cmd, name, in_one_run)] if forms and '$' in cmd else []
+    target = f'(?:{TOKEN}{name}{END}' + (rf"""|["']?\$\{{?{held[0]}\}}?{END}""" if held else '') + ')'
+    same = {v: held[0] for v in held}
+
+    def writes(form, text):
+        text = without_dead_runs(text) if in_one_run else text
+        text = USES.sub(lambda m: m[1] + same.get(m[2], m[2]), text) if held else text
+        return re.search(write_rule(form, target), text)
+    form = any(writes(*f) for f in forms.items())
+    named = interpreter and by_target and re.search(rf"""["'][^\s"']*{name}["']""", cmd)
+    return form, bool(interpreter and (named or not by_target))
+
+
+def write_rule(form, target):
+    return {'redirect': rf'>>?\|?\s*{target}|>&\s*{target}|\s--outp[a-z-]*(?:=|\s+){target}', 'copy': rf'\s(?:of=)?{target}\s*(?:$|[;)])',
+            'curl': joined_or_apart('o', target), 'wget': joined_or_apart('[oO]', target)}.get(form, rf'\s{target}')
+
+
+def written_among(cmd, paths, start):
+    """The paths the command writes onto, as shell_write tells of each alone, read once for them all. Each begins with a match of `start`."""
+    cmd = cmd if isinstance(cmd, Split) else spelled_out(cmd)
+    forms, interpreter = write_forms(cmd)
+    if interpreter or not paths:
+        return set(paths)
+    sizes, out = {len(p) for p in paths}, set()
+
+    def ending(text, first, end):
+        for size in sizes:
+            at = end - size
+            if at >= first and text[at:end] in paths and not re.match(r'[\w.-]', text[at - 1:at]):
+                out.add(text[at:end])
+    name = rf"""(?>[^\s;&|<>"']*?{start}[^\s;&|<>"']*)"""
+    held = {}
+    for variable, word in names_set(cmd, name, True) if forms and '$' in cmd else ():
+        held.setdefault(variable, []).append(word)
+    for form, text in forms.items():
+        for m in re.finditer(write_rule(form, rf"""((?>["']?{name})|["']?\$\{{?\w+\}}?){END}"""), text):
+            variable = re.fullmatch(r"""["']?\$\{?(\w+)\}?""", m[m.lastindex])
+            if not variable:
+                ending(text, *m.span(m.lastindex))
+            for word in held.pop(variable[1], ()) if variable else ():
+                ending(cmd, *word)
+    return out
+
+
+def joined_or_apart(letter, target):
+    """An output option before its target: from the first such letter of a word when joined, from its last when apart."""
+    return rf"""\s-(?>[a-zA-Z]*?{letter}){target}|\s-[a-zA-Z]*{letter}(?=[\s"'$])\s*{target}"""
+
+
+@functools.lru_cache(maxsize=16)
+def spelled_out(cmd):
+    return joined_outputs_split(cmd) + downloads_spelled_out(cmd)
 
 
 # ponytail: no parse ends the list of spellings (an alias, a pipe into a shell, another language's exec), so a line
@@ -743,6 +873,7 @@ class Endings:
         return out
 
 
+@functools.lru_cache(maxsize=16, typed=True)
 def read_shell(text):
     """(commands, heredocs as (opener, body start, body end, closing line's end), commands with what stands between), by bash's rules."""
     out, heredocs, steps, outer, waiting, endings = [], [], [], [], deque(), Endings(text)
@@ -942,7 +1073,11 @@ def take(toks, count, levels, header):
 def placed(text, cwd=''):
     """(folder or None when the text can't tell it, words, in a group or after one that moved) of each command that bash runs."""
     out, bodies, inside = [], [], [(None, True, [Level(cwd)])]
-    for step in read_shell(text)[2]:
+    steps = read_shell(text)[2]
+    for step in steps:
+        if isinstance(step, Command):
+            step.taken = 0
+    for step in steps:
         opener, runs, levels = inside[-1]
         if isinstance(step, str):
             levels[-1].operator(step)
@@ -1138,6 +1273,7 @@ def downloads_spelled_out(cmd):
     return ''.join(f'\n{program} -o {name}' for program, name in dict.fromkeys(files_downloaded(cmd)) if name and not re.search(r'[\s;&|<>]', name))
 
 
+@functools.lru_cache(maxsize=8)
 def write_texts(cmd):
     """The command as a check on what it writes reads it: each part as typed and as the shell splits it into words,
     so a name spelled with quotes or backslashes inside it is still the name, and each heredoc body it keeps, whole.
@@ -1165,6 +1301,7 @@ def write_texts(cmd):
     return Split('\n'.join(out + [joined_outputs_split(b) for b in bodies]) + downloads)
 
 
+@functools.lru_cache(maxsize=8)
 def spoken(cmd):
     """The line as the push tripwire reads it. On a line that pipes nothing, substitutes nothing and writes no file,
     echo and printf text, a search pattern, a commit message and an inert heredoc only name words, so they are
@@ -1187,11 +1324,19 @@ def push_bypass(cmd):
     return bool(PUSH.search(flat) and BYPASS_WORD.search(flat))
 
 
-PIPED = re.compile(r'(?<![\w-])(?:git\s[^;&|\n]*?(?<![\w-])push|prepush\.py\s+run)(?![\w-])[^;&|\n]*\|(?!\|)')
+PIPED = re.compile(r'(?<![^;&|\n])([^;&|\n]*)\|(?!\|)')
+CHECK_BY_HAND = re.compile(r'(?<![\w-])prepush\.py\s+(?=run(?![\w-]))')
+GIT_WORD, PUSH_WORD = re.compile(r'(?<![\w-])git\s'), re.compile(r'(?<![\w-])push(?![\w-])')
 
 
 def piped_push(cmd):
     """Whether the line pipes a push, or the pre-push check run by hand, into another program: the shell reports the last
     program's status, so a refusal does not show. A line that sets pipefail passes."""
-    bare = re.sub(r'\|&', '|', re.sub(r'\d*>&\d*', ' ', QUOTED.sub('', spoken(cmd))))
-    return bool(PIPED.search(bare)) and 'pipefail' not in cmd
+    bare = re.sub(r'\|&', '|', re.sub(r'(?:(?<!\d)\d+)?>&\d*', ' ', QUOTED.sub('', spoken(cmd))))
+    # a line break after either program's name does not part it from its words here
+    bare = re.sub(r'(?<![\w-])git\n', '\ngit ', CHECK_BY_HAND.sub('\nprepush.py ', bare))
+    for part in PIPED.findall(bare) if 'pipefail' not in cmd else ():
+        git = GIT_WORD.search(part)
+        if CHECK_BY_HAND.search(part) or git and PUSH_WORD.search(part, git.end()):
+            return True
+    return False
