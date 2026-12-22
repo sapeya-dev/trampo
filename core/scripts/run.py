@@ -1705,7 +1705,8 @@ def confirm(run, item):
     if qa:
         lacks.append(qa.split('. ')[0])
     else:
-        event.promote_runbooks(run.ws, item)
+        for refusal in event.promote_runbooks(run.ws, item)[2]:
+            print(f'not promoted: {refusal}')
     report = run.ws / 'sessions' / item / 'report.md'
     said = report.read_text(encoding='utf-8') if report.is_file() else ''
     if not said.strip():

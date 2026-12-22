@@ -38,7 +38,9 @@ working copy that may lag it.
   stops it.
 - If there is no runbook for a flow on the path, write one as you replay: stage the flow's steps in
   `sessions/<item>/runbooks/flows/<flow>.md`, each a heading under `## Steps` that ends with `(observed)` or
-  `(traced from code)`, and the system facts in `sessions/<item>/runbooks/<system>.md`. Stage no
+  `(traced from code)`, and the system facts in `sessions/<item>/runbooks/<system>.md`. Name every
+  staged path in full on one line of `sessions/<item>/session.md`, `runbook: <the staged paths>`: a system with no
+  runbook gets one only when that line names its file. Stage no
   front matter: once your session has ended, the runbook promotion creates the flow as `not-yet-replayed` and appends the
   system facts, and a second agent's replay is what verifies it.
 

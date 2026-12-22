@@ -1968,7 +1968,8 @@ class Confirm(Case):
         (self.ws / 'sessions/W-1/qa-report.md').write_text('## Pass 1\n\nVerdict: PASS\n')
         common.append(self.ws, 'w1', {'kind': 'card', 'ev': 'start', 'subject': 'W-1'})
         common.append(self.ws, 'w1', {'kind': 'card', 'ev': 'end', 'outcome': 'done'})
-        self.cmd('confirm', 'W-1', status=1)
+        (self.ws / 'sessions/W-1/runbooks/notes.md').write_text('- what this card changed\n')
+        self.assertIn('not promoted: sessions/W-1/runbooks/notes.md is not named', self.cmd('confirm', 'W-1', status=1))
         self.assertIn('The export sits under Reports (observed)', (self.ws / 'runbooks/systems/billing.md').read_text())
 
 

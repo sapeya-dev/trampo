@@ -138,9 +138,10 @@ lesson: say what the session should have done differently.>
 
 ### Runbook
 
-<System facts this card learned, each written into its system or flow runbook in this session. One line, read at close.>
+<System facts this card learned, each staged for its system or flow runbook in this session. One line, read at close: a system with no runbook
+gets one only when its staged path, sessions/<item>/runbooks/<system>.md, is named here in full.>
 
-runbook: <paths of the runbooks changed | none learned | left in <where>, when the workspace has no runbooks folder>
+runbook: <the staged paths | none learned | left in <where>, when the workspace has no runbooks folder>
 
 ### Lesson
 

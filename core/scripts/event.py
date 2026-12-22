@@ -721,6 +721,7 @@ def qa_problem(ws, subject):
 
 
 RUNBOOK_LINE = re.compile(r'(?mi)^runbook:[ \t]*([^<\s].*)$')
+RUNBOOK_PATH = re.compile(r'(?<![\w./-])(?:sessions/[\w.-]+/)?runbooks/[\w./-]+\.md')
 
 
 def runbook_line(ws, sid):
@@ -733,7 +734,7 @@ def runbook_line(ws, sid):
         return None, None
     m = RUNBOOK_LINE.search(record.read_text(encoding='utf-8', errors='replace'))
     said = m.group(1).strip() if m else ''
-    paths = re.findall(r'(?<![\w./-])(?:sessions/[\w.-]+/)?runbooks/[\w./-]+\.md', said)
+    paths = RUNBOOK_PATH.findall(said)
     lost = [p for p in paths if '..' in p.split('/') or not (Path(ws) / p).is_file()]
     if lost:
         return (f'the "runbook:" line of {record.relative_to(ws)} names what is not a file here: {", ".join(lost)}. Write the '
@@ -745,8 +746,19 @@ def runbook_line(ws, sid):
                   + ('' if (Path(ws) / 'runbooks').is_dir() else ', or "runbook: left in <where>" since there is no runbooks folder'))
 
 
+def named_runbooks(ws, item):
+    """The paths every "runbook:" line of the item's record names."""
+    record = Path(ws) / 'sessions' / item / 'session.md'
+    try:
+        text = record.read_text(encoding='utf-8', errors='replace') if record.is_file() else ''
+    except OSError:
+        text = ''
+    return {p for said in RUNBOOK_LINE.findall(text) for p in RUNBOOK_PATH.findall(said)}
+
+
 SYSTEM_FILE = re.compile(r'(?!(?i:readme)\.md\Z)\w[\w.-]*\.md')
 FLOW_FILE = re.compile(r'\w[\w.-]{0,79}\.md')
+STAGED_FOLDERS = {'flows': (FLOW_FILE, 'is not a flow file name'), 'systems': (SYSTEM_FILE, 'is neither a system file nor the flows folder')}
 SAFE_ITEM = re.compile(r'[\w.-]+')
 # a staged runbook fact file: anything bigger is not a card's notes
 STAGED_MAX = 64 * 1024
@@ -773,16 +785,15 @@ def staged_file(dfd, name):
         raw = os.read(fd, STAGED_MAX + 1)
         if len(raw) > STAGED_MAX:
             return None, f'is larger than {STAGED_MAX} bytes'
-        return raw.decode('utf-8', errors='replace'), None
+        return (None, 'is not plain text') if b'\0' in raw else (raw.decode('utf-8'), None)
+    except UnicodeDecodeError:
+        return None, 'is not plain text'
     finally:
         os.close(fd)
 
 
 def staged(ws, item):
-    """(name, text, why) for each entry of sessions/<item>/runbooks/ and of its flows/ folder, the latter named
-    flows/<flow>.md. Every folder and file is opened without following a link and checked on the open descriptor, so a
-    still-running worker cannot swap in a file from outside between check and read: a link, a hard link, anything but a
-    regular file, or one over STAGED_MAX is refused and never read."""
+    """(name, text, why) of each staged entry, read on its open descriptor: a worker still running may swap in a link."""
     if not item or '/' in item or item in ('.', '..'):
         return []
     folder = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -798,31 +809,57 @@ def staged(ws, item):
     out = []
     try:
         for name in sorted(os.listdir(fds[-1])):
-            if name == 'flows':
-                out += staged_flows(fds[-1])
+            if name in STAGED_FOLDERS:
+                out += staged_folder(fds[-1], name)
             elif not SYSTEM_FILE.fullmatch(name):
-                out.append((name, None, 'is neither a system file nor the flows folder'))
+                out.append((name, None, STAGED_FOLDERS['systems'][1]))
             else:
                 out.append((name, *staged_file(fds[-1], name)))
     finally:
         for fd in fds:
             os.close(fd)
-    return out
+    places = f': a system is staged as sessions/{item}/runbooks/<system>.md and a flow as sessions/{item}/runbooks/flows/<flow>.md'
+    return [(name, text, why + places if why in [said for _, said in STAGED_FOLDERS.values()] else why) for name, text, why in out]
 
 
-def staged_flows(parent):
+def staged_folder(parent, folder):
+    pattern, said = STAGED_FOLDERS[folder]
     try:
-        dfd = os.open('flows', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        dfd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
     except OSError:
-        return [('flows', None, 'is a link or not a folder, and only a folder the card wrote is promoted')]
+        return [(folder, None, 'is a link or not a folder, and only a folder the card wrote is promoted')]
     try:
-        return [(f'flows/{n}', *((None, 'is not a flow file name') if not FLOW_FILE.fullmatch(n) else staged_file(dfd, n)))
-                for n in sorted(os.listdir(dfd))]
+        return [(f'{folder}/{n}', *(staged_file(dfd, n) if pattern.fullmatch(n) else (None, said))) for n in sorted(os.listdir(dfd))]
     finally:
         os.close(dfd)
 
 
 FRONT_MATTER = re.compile(r'\A\s*---\n.*?\n---[ \t]*(?:\n|\Z)', re.S)
+FRONT_KEY = re.compile(r'(?m)^(status|basis)[ \t]*:')
+OPEN_FRONT = re.compile(r'\A\s*---\n(?:status|basis)[ \t]*:')
+
+
+def staged_home(name, text):
+    """(kind, staged name) where this file belongs: its front matter's key says the kind, or without one its folder does."""
+    folder, base = os.path.split(name)
+    front = FRONT_MATTER.match(text or '')
+    keys = set(FRONT_KEY.findall(front[0])) if front else set()
+    flow = keys == {'status'} or folder == 'flows' and keys != {'basis'}
+    return ('flows', f'flows/{base}') if flow else ('systems', base)
+
+
+def staging_step(ws, item, name, home, known, body):
+    """What a person does before this staged file can be promoted, or None."""
+    folder = f'sessions/{item}/runbooks/'
+    if not body.strip():
+        return 'holds no text to promote: write the runbook in it, or delete it'
+    if OPEN_FRONT.match(body):
+        return 'has front matter with no closing --- line: add it'
+    line = '' if known or folder + home in named_runbooks(ws, item) else f'write "runbook: {folder}{home}" in sessions/{item}/session.md'
+    if home != name:
+        move = f'add its text to {folder}{home} and delete it' if os.path.lexists(ws / folder / home) else f'move it to {folder}{home}'
+        return f'is staged in the wrong place: {move}' + (f' and {line}' if line else '')
+    return f'is not named in the item\'s record, so it may be a note: for a new system\'s runbook, {line}; a flow goes in {folder}flows/' if line else None
 
 
 def new_runbook(name, item, day, text):
@@ -849,10 +886,7 @@ def flow_problems(name, text):
 
 
 def promote_runbooks(ws, item):
-    """Promote what a card staged in sessions/<item>/runbooks/ from outside the worker's sandbox and only once the card's
-    session has ended, once per content, as a journal write in the ledger: a system file is appended under a dated heading,
-    or created when the system has no runbook; a flow under flows/ is created when it has none and passes the health check,
-    never touched when it has. The promoter writes a new file's front matter. (promoted paths, {path: note}, refusals)"""
+    """(promoted paths, {path: note}, refusals) once the card's session ended; docs/agents.md says what is taken and refused."""
     ws, promoted, notes, refused = Path(ws), [], {}, []
     events = load_events(ws)[0]
     sid = card_sid(ws, item, events)
@@ -860,11 +894,13 @@ def promote_runbooks(ws, item):
         return promoted, notes, refused
     done = {e.get('note') for e in events if e.get('ev') == 'write'}
     day = datetime.now(timezone.utc).strftime('%Y-%m-%d')
-    for name, text, why in staged(ws, item):
+    # a misplaced file comes last: the step it is given depends on what was just promoted
+    for name, text, why in sorted(staged(ws, item), key=lambda f: staged_home(*f[:2])[1] != f[0]):
         rel = f'sessions/{item}/runbooks/{name}'
-        dest = f'runbooks/{"" if name.startswith("flows/") else "systems/"}{name}'
+        kind, home = staged_home(name, text)
+        dest = f'runbooks/{kind}/{Path(name).name}'
         target = ws / dest
-        if text is not None and (not text.strip() or f'{PROMOTION}{rel} {sha(text)}' in done):
+        if text is not None and f'{PROMOTION}{rel} {sha(text)}' in done:
             continue
         # a worker may have read untrusted item text: what it stages may add facts, never steer how a runbook is trusted,
         # so its own front matter is dropped and the promoter writes the one a new file gets
@@ -872,14 +908,14 @@ def promote_runbooks(ws, item):
         dropped = body is not None and body != text
         why = why or (None if text is None or not STEERS.search(text) else
                       'holds a production watch heading or a run, timeout, action, security, query or threshold line, which only a person writes')
-        why = why or (f'names {dest}, which exists, and a promotion never changes a flow' if name.startswith('flows/') and os.path.lexists(target) else
+        why = why or (f'names {dest}, which exists, and a promotion never changes a flow' if kind == 'flows' and os.path.lexists(target) else
                       'comes from an item name that cannot head a runbook' if not os.path.lexists(target) and not SAFE_ITEM.fullmatch(item) else None)
+        step = None if why else staging_step(ws, item, name, home, kind == 'flows' or os.path.lexists(target), body)
+        why = why or step
         try:
-            if not why and not body.strip():
-                continue
-            old = target.read_text(encoding='utf-8') if os.path.lexists(target) else None
+            old = target.read_text(encoding='utf-8') if not why and os.path.lexists(target) else None
         except UnicodeDecodeError:
-            old, why = None, why or 'is not valid UTF-8, which a promotion never rewrites'
+            old, why = None, 'is not valid UTF-8, which a promotion never rewrites'
         except OSError:
             break
         failed = []
@@ -897,6 +933,7 @@ def promote_runbooks(ws, item):
             refused.append(f'{rel} {why}')
             # the check's message quotes what a worker wrote, and the notice reaches a channel
             reason = (f'its flow {re.sub(r"[^a-zA-Z0-9_-]", "-", Path(name).stem)} fails the runbooks health check: see the close output' if failed else
+                      'it is not staged the way a runbook is: see the close output' if step else
                       'its flow already has a runbook, which a promotion never changes' if 'which exists' in why else
                       'it would change what a check runs or alerts on, which only a person writes' if 'only a person writes' in why else
                       'the runbook is not valid UTF-8, and a promotion never rewrites what it cannot read' if 'UTF-8' in why else

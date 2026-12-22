@@ -74,6 +74,18 @@ code with no stamp; a machine-local path; a system file with no `## Local` secti
 the workspace, or was added with no approver. `scripts/health.py <workspace>` runs the same checks alone.
 A flow a card staged is read by the same check before it is promoted, and one that fails stays staged.
 
+## What a card staged
+
+| Staged under `sessions/<item>/runbooks/` | At the card's close |
+| --- | --- |
+| `<system>.md`, the system has a runbook | its text is added to `runbooks/systems/<system>.md` |
+| `<system>.md`, no runbook yet, named on the record's `runbook:` line | creates `runbooks/systems/<system>.md` |
+| `<system>.md`, no runbook yet, not named there | stays staged as a note; the close gives the line to write |
+| `flows/<flow>.md`, no runbook yet | creates `runbooks/flows/<flow>.md` when it passes the health check |
+| `flows/<flow>.md`, the flow has a runbook | stays staged: a promotion never changes a flow |
+| `systems/<system>.md`, or front matter of the other kind (`status:` is a flow's, `basis:` a system's) | stays staged; the close names the place to move it to |
+| another folder or name, a file with no text, front matter that is not closed, a file that is not text, a link | stays staged; the close says why |
+
 ## With the other parts
 
 Nothing here needs them. When a team adds them:
