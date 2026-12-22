@@ -151,7 +151,8 @@ What a person still does with unattended agents:
   in `sessions/<item>/proof.md` and a question in `sessions/<item>/ask.md`; the controller (`run.py publish`) or the
   agent's tick shares, deploys to the test environment while holding its one lock, posts and asks, and writes what it
   did to `sessions/<item>/outward.md`. Only a proof whose last line is `Status: final` is posted, and
-  it moves the item to ready only when it was handed over with the newest shared commit, or after it. Its work area, in
+  it moves the item to ready only when it was handed over with the newest shared commit, or after it. An item that is already ready when
+  a newer commit is shared is reported by `run.py follow` and held by the release gate until a new proof is posted. Its work area, in
   `sessions/<item>/area.md`, is claimed before it edits, and the call that claims it sends nothing out.
 - **Claims.** A worker's work area, its port block and the test environment's lock are files in
   `sessions/agents/claims/`, shared like the other records: the one shared first holds, so two machines never hold one.

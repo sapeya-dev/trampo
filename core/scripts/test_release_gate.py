@@ -258,6 +258,20 @@ class Verdict(unittest.TestCase):
         self.sign()
         self.assertTrue(self.verdict()['release'])
 
+    def test_no_signature_releases_an_item_whose_proof_is_older_than_its_newest_shared_commit(self):
+        store = agent.kept(self.ws) / 'outward.json'
+        store.parent.mkdir(parents=True, exist_ok=True)
+        for out in ('green', 'amber', 'red'):
+            self.colour(out)
+            release_gate.record(self.ws, 'W-1', self.head, ALL_PASS)
+            self.sign()
+            store.write_text(json.dumps({'W-1': {'commit': self.head, 'proof': 'p', 'proofs': {'p': 'a' * 40}}}))
+            v = self.verdict()
+            self.assertFalse(v['release'], out)
+            self.assertIn(f'{self.head} is the newest shared commit', v['waits'][0])
+            store.write_text(json.dumps({'W-1': {'commit': self.head, 'proof': 'q', 'proofs': {'q': self.head}}}))
+            self.assertTrue(self.verdict()['release'], out)
+
     def test_a_green_item_whose_checks_were_never_recorded_waits_and_is_not_raised(self):
         self.colour('green')
         self.sign()

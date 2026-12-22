@@ -14,7 +14,8 @@
                                                 marked `Status: final` and ask its question, each said before it is done; a
                                                 call that claims its work area sends nothing out (outward.py)
   run.py --ws W --run R confirm ITEM            the close-out checklist, read from the item's own records
-  run.py --ws W --run R follow                  move each tracker item to the state its last phase earns
+  run.py --ws W --run R follow                  move each tracker item to the state its last phase earns,
+                                                and say each one that is ready on a proof older than its commit
   run.py --ws W --run R rails                   the rules a controller keeps, as the start hook says them
 
 R names the run, never one of its items: a worker may write sessions/<item>/, so plan, write and dispatch refuse a
@@ -73,6 +74,8 @@ LADDER = ('Intake', 'Coding', 'Local checks', 'Review request', 'Waiting build',
           'Triaging findings', 'Deploy to test', 'Waiting test deploy', 'Test checks', 'Evidence on item', 'Ready',
           'Peer review', 'Owner review', 'Ready for release', 'Merged', 'Released', 'Done')
 WORKED = LADDER[:LADDER.index('Ready')]
+# where an item stands on its posted proof until a person merges it
+PROVEN = LADDER[LADDER.index('Ready'):LADDER.index('Merged')]
 OFF_LADDER = ('parked', 'Open', 'Abandoned')
 BACK_TO, BACK_FROM = ('Coding', 'Local checks'), LADDER.index('Review request')
 CAUSE = re.compile(r'^(ci|review|qa|po|reopen|ext|scope):')
@@ -338,7 +341,7 @@ def apply(run, batch):
             line = f'{stamp()} {item} {was} -> {to}  {why}'
             if len(line) > LOG_CAP:
                 raise Refused(f'{where}: a phase line is at most {LOG_CAP} characters; the detail belongs in the item\'s record')
-            old = to in LADDER[LADDER.index('Ready'):LADDER.index('Merged')] and outward.old_proof(run.ws, item)
+            old = to in PROVEN and outward.old_proof(run.ws, item)
             if old:
                 raise Refused(f'{where}: {item} does not move to {to}: {old}')
             if to == 'Ready for release' and gated:
@@ -484,12 +487,34 @@ def lanes(ledger):
     return out
 
 
+def typed(run):
+    """The start of a command on this run, as a person types it from any folder."""
+    return shlex.join(['python3', '-B', str(Path(__file__).resolve()), '--ws', str(Path(run.ws).resolve()), '--run', run.name])
+
+
+def outdated(run, item):
+    """Why the item's posted proof does not cover its newest shared commit and what to type about it, or None."""
+    old = outward.old_proof(run.ws, item)
+    if not old:
+        return None
+    try:
+        commit = outward.progress(run.ws)[1][item]['commit']
+    except outward.Unread:
+        return old
+    me, back = typed(run), json.dumps({'message': f'run {run.name}: {item} sent back', 'records': [
+        {'op': 'move', 'item': item, 'to': 'Coding', 'why': 'reopen: its proof is older than its newest shared commit'}]})
+    return (f'{old}. Do not release it on that proof. Once its worker checks {commit} and writes sessions/{item}/proof.md anew, '
+            f'post that with `{me} publish {item}`. To send it back, run `printf %s {shlex.quote(back)} | {me} write -`, then `{me} follow`.')
+
+
 def state(run, item=None):
     ledger, phases, lines, listing = run.ledger(), run.phases(), [], functools.cache(runtime.listing)
     if item:
         lines += [f'{item}: ' + ', '.join(f'{k} {v}' for k, v in ledger.get(item, {}).items() if v)]
         lines += [f'  {at} {was} -> {to}  {why}' for at, i, was, to, why in run.moves() if i == item]
         lines += [f'  waits: {w}' for w in run.waiting_on(item)]
+        old = phases.get(item) in PROVEN and outdated(run, item)
+        lines += [f'  {item}: {old}'] if old else []
         if phases.get(item) in WORKED:
             lines.append('  ' + worker_next(run, item, *worker_fate(run, item, listing)))
         return lines
@@ -504,6 +529,8 @@ def state(run, item=None):
         lines.append(f"{i}: {phase}{'' if fate[0] == 'ended' else worker_seen(run, i, row)}" + (f' ({mark})' if mark else ''))
         if fate[0] != 'live' and record_left(run, i) != 'closed':
             lines.append(f'  {i}: {worker_next(run, i, *fate)}')
+        old = phase in PROVEN and outdated(run, i)
+        lines += [f'  {i}: {old}'] if old else []
     return lines
 
 
@@ -626,7 +653,7 @@ def worker_next(run, item, fate, why, session):
     if asked and not any(b['missing'] == answer and b['status'].startswith('open') for b in run.blockers()):
         records.append({'op': 'block', 'missing': answer, 'items': item, 'owner': 'an approver', 'resume': 'an approver answered it',
                         'ask': 'direction'})
-    me = shlex.join(['python3', '-B', str(Path(__file__).resolve()), '--ws', str(Path(run.ws).resolve()), '--run', run.name])
+    me = typed(run)
     batch, last = json.dumps({'message': f'run {run.name}: {item} parked', 'records': records}), last_dispatch(run.ws, item)
     if fate == 'ended':
         left = {'closed': 'and closed its record', 'parked': f'with its record parked: read why in sessions/{item}/ first'}
@@ -1609,6 +1636,9 @@ def merge(run, item):
     review = run.ledger().get(item, {}).get('review')
     if run.phases().get(item) != 'Ready for release' or not review:
         raise Refused(f'{item} is not at Ready for release with a review request, so there is nothing to merge')
+    old = outdated(run, item)
+    if old:
+        raise Refused(f'{item} is not merged: {old}')
     why = slot.merge_refusal(run.ws, [review])
     if why:
         raise Refused(why)
@@ -1649,7 +1679,9 @@ def publish(run, item):
             'continue': f'send the worker on, from its record: sessions/{item}/outward.md says what was done',
             'nothing': 'read its report: it handed over nothing new',
             'failed': 'fix what the line above says, or ask its owner'}[word]
-    return word, notes + [f'{item}: {then}']
+    phase = run.phases().get(item)
+    old = phase in PROVEN and outdated(run, item)
+    return word, notes + ([f'{item}: at {phase}, and {old}'] if old else []) + [f'{item}: {then}']
 
 
 SEEN_POINT = re.compile(r'(?m)^\W*(Acceptance \d+): *PROVEN\b(.*)$')
@@ -1737,19 +1769,21 @@ def follow(run):
     states = {**STATES, **(cfg.get('states') if isinstance(cfg, dict) and isinstance(cfg.get('states'), dict) else {})}
     said = []
     for item, phase in run.phases().items():
-        if phase not in LADDER or phase in PERSONS:
+        # a parked item keeps its tracker state, so it can still show as ready for release
+        old = phase in (*PROVEN, 'parked') and outdated(run, item)
+        if phase in PERSONS or phase not in LADDER and not old:
             continue
-        want = next((states[p] for p in reversed(LADDER[:LADDER.index(phase) + 1]) if p in states), None)
+        want = next((states[p] for p in reversed(LADDER[:LADDER.index(phase) + 1]) if p in states), None) if phase in LADDER else None
         rows = slot_rows(run.ws, 'tracker', 'read', item)
-        if rows is None:
+        at = rows[0].get('state') if rows else None
+        if old:
+            if at != 'done' and (phase != 'parked' or at in (None, states['Ready for release'])):
+                said.append(f'{item}: ' + (f'stays at {at}' if at else 'the tracker slot did not answer') + f': {old}')
+        elif rows is None:
             said.append(f'{item}: the tracker slot did not answer; ask a person to set it to "{want}"')
-        elif rows and want and rows[0].get('state') != want and rows[0].get('state') != 'done':
-            old = LADDER.index(phase) >= LADDER.index('Ready') and outward.old_proof(run.ws, item)
-            if old:
-                said.append(f'{item}: stays at {rows[0].get("state")}: {old}')
-                continue
+        elif rows and want and at != want and at != 'done':
             moved = slot_rows(run.ws, 'tracker', 'move', item, *want.split())
-            said.append(f'{item}: {rows[0].get("state")} -> {want}' if moved else f'{item}: the tracker refused "{want}"')
+            said.append(f'{item}: {at} -> {want}' if moved else f'{item}: the tracker refused "{want}"')
     return said
 
 
