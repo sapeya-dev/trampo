@@ -767,14 +767,14 @@ class PushesThatSkipTheCheck(Case):
 
     def test_a_hook_whose_input_is_the_terminal_never_waits_for_someone_to_type(self):
         stub = self.ws / '.git/hooks/pre-push'
-        for mark, code, said in (({'TRAMPO_PASS_PRE_PUSH': '1'}, 0, ''), ({}, 1, 'a hook that runs before it passes its own input on')):
+        for mark in ({'TRAMPO_PASS_PRE_PUSH': '1'}, {}):
             ours, theirs = os.openpty()
             self.addCleanup(os.close, ours)
             self.addCleanup(os.close, theirs)
             r = subprocess.run([str(stub), 'origin', 'x'], cwd=self.ws, stdin=theirs, capture_output=True, text=True, timeout=20,
                                env={**os.environ, **mark})
-            self.assertEqual(r.returncode, code, r.stderr)
-            self.assertIn(said, r.stderr)
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn('the hook that calls this check has to pass its own input on', r.stderr)
 
     def test_a_hook_installed_before_is_replaced_by_the_next_install(self):
         hook = self.ws / '.git/hooks/pre-push'

@@ -170,11 +170,11 @@ A standing grant is a written entry in `memory/shared/grants.md` that opens a ga
 - The installed hooks start Python isolated and in UTF-8: `PYTHONPATH`, `PYTHONHOME` and modules in the current folder have
   no say in them. A hook installed by an earlier version is replaced at the next session start.
 - Before it runs a chained hook, the pre-push hook sets `TRAMPO_PASS_PRE_PUSH`. A pre-push hook that finds it set does the
-  whole check and runs no chained hook, so nothing calls itself without end and setting it by hand skips no check. It does
-  skip the chained hooks. A chained hook may call back from a folder that is in no repository: the push is then judged as
-  the workspace's own. One that closed its input, or turned it
-  to the terminal, hands over no refs, so that second run has nothing to judge and ends at once. Git itself
-  always hands them over, and the first run judged them.
+  whole check and runs no chained hook, so nothing calls itself without end. Setting it by hand skips the chained hooks, and
+  the check only where a machine-wide hook runs first and closes the input of ours (issue #254). A chained hook may call back from a folder that is in no repository: the push is then judged as
+  the workspace's own. One that closed its input hands over no refs, so that second run has nothing to judge. Git itself
+  always hands them over, and the first run judged them. With the terminal as input the check refuses the push, marked or
+  not. An empty input reads as a push of nothing, also when a hook before ours has read the refs (issue #254).
 - A push is the workspace's own when git's answer says so or when the hook runs in the workspace's top folder. So a push
   told of a copy of the git folder is checked from there too. From a linked worktree or any other folder it is not.
 - Where the machine's git config names one hooks folder for every repository, that folder is left as it is. The
