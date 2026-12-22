@@ -313,6 +313,13 @@ These are stated in `core/protocols/gates.md` as known ways past the hooks.
   is given to a shell, or in a `case` inside a substitution that is an argument (`cat "$(case a in a) ...;; esac)"`,
   `cat <(case a in a) ...;; esac)`); a control file written, or a push piped, in backticks or a quoted substitution; and
   zsh's own forms `repeat 3 { }`, `=( )`, `{x}` with no spaces and `if [[ ]] { }`.
+- **A `cd` or `pushd` that fails leaves the shell where it was.** When its folder can't be entered at the moment the gate
+  looks, what follows is judged in both folders and the stricter answer counts. What only runs when the `cd` worked is not:
+  the commands tied to it by `&&`, and those after `|| exit` or `|| { ...; exit 1; }`. So a line that makes a folder first
+  (`mkdir x; cd x; ...`), one that relies on `set -e`, and `if ! cd x; then exit 1; fi` are judged in the first folder too.
+  The refusal names what works: `cd <folder> && ...`, or full paths. Still read as if the `cd` had worked: a folder with
+  `$`, a backtick, a pattern or `{` in its name, a `cd` with a word too many, a folder removed between the look and the
+  run, and a line that mixes a folder it makes first with a `cd` that fails.
 - A hook that reads a command is passed by rewording it: quoting, a variable, a wrapper script, a function,
   command substitution, a tool the wiring does not list.
 - A shell write to the workspace's own `AGENTS.md` or `CLAUDE.md` passes the gate hook when the text can't tell which

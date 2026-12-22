@@ -509,7 +509,7 @@ UNPLACED = ('the path of the folder this command changes to is too long to tell 
             'short path, or name the file by its full path, and run it again')
 
 
-def instruction_writes(ws, cmd, cwd):
+def instruction_writes(ws, cmd, cwd, read=shellread.placed_within):
     """For each write onto an instruction file, the labels its commit may need: two when the text can't tell which."""
     bare = re.sub(r"""[\\"']""", '', cmd).casefold()
     if not any(f.casefold() in bare for f in approval.INSTRUCTIONS):
@@ -518,9 +518,9 @@ def instruction_writes(ws, cmd, cwd):
     line = re.sub(r'[&<]?>+[|&]?(?!\()', f' {REDIRECT} ', shellread.joined_outputs_split(cmd) + shellread.downloads_spelled_out(cmd))
     whole = shellread.write_texts(cmd)
     piped = shellread.PIPED_TO_A_RUNNER.search(cmd)
-    placed = [(folder, toks, whole if piped else None) for folder, toks in shellread.placed_within(line, str(cwd))]
+    placed = [(folder, toks, whole if piped else None) for folder, toks in read(line, str(cwd))]
     # a heredoc may hold another language: its paths count from the last folder
-    placed += [(placed[-1][0] if placed else str(cwd), [body], whole) for body in shellread.split_heredocs(line)[1]]
+    placed += [(placed[-1][0] if placed else str(cwd), [body], whole) for body in shellread.split_heredocs(line)[1] if placed or read is shellread.placed_within]
     values, gone, out = {}, set(), []
     for folder, toks, text in placed:
         values.update([('PWD', '$PWD' if not folder or shellread.too_long(folder) else folder), *(t.split('=', 1) for t in toks if re.match(r'\w+=', t))])
@@ -551,10 +551,11 @@ def written_controls(ws, cmd, cwd=None):
     """(labels, why): the label of every control path the command writes, or why it is refused outright. A note fed
     to cat or handed to the event script may name a control path."""
     instructions = instruction_writes(ws, cmd, cwd or ws)
-    if any(UNPLACED in labels for labels in instructions):
+    stayed = instruction_writes(ws, cmd, cwd or ws, shellread.placed_if_cd_fails)
+    if any(UNPLACED in labels for labels in instructions + stayed):
         return set(), UNPLACED
     cmd = shellread.write_texts(cmd)
-    labels = {l for l, pat in control_patterns(ws) if shellread.shell_write(cmd, [pat], raw=True)}.union(*instructions)
+    labels = {l for l, pat in control_patterns(ws) if shellread.shell_write(cmd, [pat], raw=True)}.union(*instructions, *stayed)
     for path in shellread.written_among(cmd, {m.group(0) for m in SKILL_PATH.finditer(cmd)}, SKILLS):
         if '..' in path.split('/'):
             return labels, f'{shown(path, 80)} reaches a skill through "..": name the skill\'s own path'
@@ -913,7 +914,7 @@ def direct_slot_why(ws, data, cmd, places=None, slots=None):
             elif found := why(typed, here, toks, shellread.too_long(typed)):
                 return found
     at = {'': [Place('/', links=False), Place('/')], cwd: places}
-    for folder, toks, in_group in shellread.placed(cmd, cwd):
+    for folder, toks, in_group in [*shellread.placed(cmd, cwd), *((*c, True) for c in shellread.placed_if_cd_fails(cmd, cwd))]:
         toks = shellread.unwrapped(toks) if in_group and folder is not None else []
         if toks and toks[0] != 'cd' and (found := why(folder, places_from(at, folder), toks, shellread.too_long(folder))):
             return found
@@ -1829,7 +1830,7 @@ def push_skips(cmd, ws, cwd):
     """Whether the line sends this workspace's commits with no pre-push hook, or tells git or the hook of another place."""
     import prepush
     kept, names = set(), lambda words: {w.partition('=')[0] for w in words if '=' in w} & MOVES_PUSH
-    for folder, toks in shellread.placed_within(cmd, str(cwd)):
+    for folder, toks in shellread.placed_within(cmd, str(cwd)) + shellread.placed_if_cd_fails(cmd, str(cwd)):
         # an unknown folder is no repository: only a full path on the command still names one
         folder, start = folder or os.sep, shellread.program_at(toks)
         rest = toks[start:] or ['']
@@ -1862,6 +1863,8 @@ def push_skips(cmd, ws, cwd):
     return False
 
 
+CD_MAY_FAIL = ('\nA folder this line changes to can\'t be entered now. If the change fails, the shell goes on in the folder it was in, so what follows '
+               'is judged there too. If that is the reason, write `cd <folder> && ...`, or use full paths')
 PIPED_PUSH = ('this push, or the pre-push check run by hand, is piped into another program, and the shell then reports that program\'s exit status, '
               'so a refusal does not stop the line. Redirect the output to a file and read it in a second call, or run `set -o pipefail` first')
 
@@ -1975,6 +1978,8 @@ def answer_of(ws, data, cmd, path, cwd, unreadable, away):
         gated_action,
         ('outside_why', lambda: outside_why(ws, cfg, data, path)),
     ])
+    if why and cmd and guarded(ws, 'cd_may_fail', lambda: shellread.placed_if_cd_fails(cmd, cwd)):
+        why += CD_MAY_FAIL
     if why and mode == 'log':
         common.hook_log(ws, {'hook': 'gate', 'would_block': True, 'tool': tool, 'why': why[:200]})
         return None
