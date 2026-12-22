@@ -1087,6 +1087,48 @@ class HonestMerges(HistoryWorld):
         self.fine(self.team, self.made([added, library], {'lib/a': 'a\n'}))
 
 
+class TwoSpellings(HistoryWorld):
+    """Two spellings of a control file are one file: a clone on a disk that ignores letter case holds only one of them."""
+
+    PAIRS = ('slots/x', 'SLOTS/x'), ('slots/\u00e9', 'slots/\u00c9'), ('slots/\u00e9', 'slots/e\u0301'), ('slots/ma\u00dfe', 'Slots/MASSE')
+
+    def setUp(self):
+        super().setUp()
+        # one yes stands for every commit here: which yes is used up is tested elsewhere
+        self.enterContext(mock.patch.object(prepush, 'used', return_value=set()))
+
+    def test_another_spelling_does_not_bring_back_what_the_team_deleted_or_changed(self):
+        for one, other in self.PAIRS:
+            held = self.made([self.team], {one: 'x\n'}, self.slots)
+            work = self.made([held], {other: 'mine\n'}, self.slots)
+            for now in (None, 'theirs\n'):
+                newer = self.made([held], {one: now}, self.slots)
+                for parents, change in (([newer, work], {other: 'mine\n'}), ([work, newer], {one: now})):
+                    with self.subTest(other=ascii(other), now=now):
+                        merge = self.made(parents, change)
+                        self.asked(newer, merge, merge, other)
+                        self.fine(newer, self.made(parents, change, self.slots))
+
+    def test_a_spelling_the_push_does_not_touch_still_counts(self):
+        for one, other in self.PAIRS:
+            with self.subTest(ascii(other)):
+                both = self.made([self.team], {one: 'x\n', other: 'mine\n'}, self.slots)
+                versions = prepush.Versions(self.ws, both, team=self.team)
+                self.assertEqual(set(versions.read([one])[one].text[both]), {one, other})
+
+    def test_honest_changes_to_a_spelling_pass(self):
+        renamed = {'slots/x': None, 'Slots/x': 'slots/x\n'}
+        both = self.made([self.team], {'SLOTS/x': 'mine\n'}, self.slots)
+        moved = self.made([self.team], {'notes/o.md': 'o\n'})
+        work = self.made([self.team], renamed, self.slots)
+        self.fine(self.team, work)
+        self.fine(moved, self.made([moved, work], renamed))
+        self.fine(moved, self.made([work, moved], {'notes/o.md': 'o\n'}))
+        self.fine(self.team, both)
+        for gone in ('slots/x', 'SLOTS/x'):
+            self.fine(both, self.made([both], {gone: None}, self.slots))
+
+
 class MergesThatDecide(HistoryWorld):
     """A merge whose own version of a control file no yes stands for."""
 
@@ -1559,6 +1601,53 @@ class Boundary(Case):
         self.commit('draft', 'workspace.yaml', self.more_approvers())
         r = subprocess.run(['git', '-C', str(self.ws), 'push', '-q', 'origin', 'draft'], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0)
+
+    def refs(self, *lines, branch='main'):
+        with mock.patch.object(common, 'branch_of', return_value=branch):
+            return prepush.run(self.ws, 'origin', [' '.join(line) for line in lines])
+
+    def test_another_spelling_of_the_team_branch_is_the_team_branch(self):
+        team, none = testenv.sh(self.ws, 'git', 'rev-parse', 'HEAD'), '0' * 40
+        self.commit('add an approver', 'workspace.yaml', self.more_approvers())
+        tip = testenv.sh(self.ws, 'git', 'rev-parse', 'HEAD')
+        for branch, ref in (('main', 'refs/heads/Main'), ('main', 'refs/Heads/main'), ('\u00e9quipe', 'refs/heads/\u00c9quipe'),
+                            ('\u00e9quipe', 'refs/heads/e\u0301quipe'), ('stra\u00dfe', 'refs/heads/STRASSE')):
+            with self.subTest(ascii(ref)):
+                said = self.refs(('x', tip, ref, none), branch=branch)
+                self.assertEqual(len(said), 1)
+                self.assertIn(f'git push origin <your branch>:{branch}', said[0])
+                said = self.refs(('(delete)', none, ref, team), branch=branch)
+                self.assertEqual(len(said), 1)
+                self.assertIn(f'deletes the team branch (refs/heads/{branch})', said[0])
+        said = self.refs(('x', tip, 'refs/heads/Main', team))
+        self.assertEqual(len(said), 2)
+        self.assertIn('checked as one to refs/heads/main', said[0])
+        self.assertIn('changes workspace.yaml, a control file', said[1])
+
+    def test_a_ref_that_differs_in_more_than_spelling_is_not_checked(self):
+        self.commit('add an approver', 'workspace.yaml', self.more_approvers())
+        tip = testenv.sh(self.ws, 'git', 'rev-parse', 'HEAD')
+        for ref in ('refs/heads/maine', 'refs/heads/Main/x', 'refs/heads/x/main', 'refs/tags/Main', 'refs/tags/main'):
+            for old in ('0' * 40, tip):
+                self.assertEqual(self.refs(('x', tip, ref, old)), [], ref)
+
+    def test_two_branches_that_differ_in_case_are_both_checked_against_the_teams_copy(self):
+        old = testenv.sh(self.ws, 'git', 'rev-parse', 'HEAD')
+        self.commit('notes', 'notes.md', 'x\n')
+        line = 'x', testenv.sh(self.ws, 'git', 'rev-parse', 'HEAD'), 'refs/heads/Main', old
+        self.assertEqual(self.refs(line), [])
+        testenv.sh(self.ws, 'git', 'update-ref', '-d', 'refs/remotes/origin/main')
+        with self.assertRaisesRegex(prepush.CannotTell, 'run git fetch origin'):
+            self.refs(line)
+
+    def test_a_push_to_another_spelling_never_moves_the_packed_team_branch(self):
+        team = testenv.sh(self.origin, 'git', 'rev-parse', 'main')
+        testenv.sh(self.origin, 'git', 'pack-refs', '--all')
+        self.commit('add an approver', 'workspace.yaml', self.more_approvers())
+        r = subprocess.run(['git', '-C', str(self.ws), 'push', '-q', 'origin', 'main:Main'], capture_output=True, text=True)
+        self.assertEqual(testenv.sh(self.origin, 'git', 'rev-parse', 'main'), team)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('git push origin <your branch>:main', r.stderr)
 
     def test_a_check_set_to_log_in_the_teams_copy_lets_through_and_a_local_edit_does_not_switch_it_off(self):
         self.commit('off locally', 'workspace.yaml', (self.ws / 'workspace.yaml').read_text() + 'hooks:\n  prepush: off\n')
