@@ -69,9 +69,34 @@ Three things open a gate, and the assistant can write none of them.
 3. **A standing grant** in `memory/shared/grants.md`: gate, scope and holder required; target, ceiling, expiry and
    review date optional. It must name an approver and where they said yes.
 
-A gated command needs an open session and must name the session's subject: a yes is for one subject. When the hook
-reads a yes it writes an `approve` line to the ledger with a hash of the message it read; `event.py approvals` lists
-them. Nothing else writes that line, and `event.py emit` refuses to.
+A gated command needs an open session and must name the session's subject: a yes is for one subject. The hook reads the
+line as the commands the shell would run: comments and data heredocs left out, each command inside a substitution, an
+`eval`, a `trap` or a shell's `-c` on its own, redirects and their files taken off. Each gated command among them must
+name the subject by itself, in the words the gate's pattern matches or in another plain argument. A file the output goes
+to, an input file, a here-string, a variable set in front and an option's value beside another argument do not count. A
+command whose subject is a variable, or comes from another program, is refused, and the refusal says to write it out. The
+word after an option may be its value or an argument, so where no plain argument follows what the pattern matches, any
+word may name the subject (`./send.sh --to B`); for a tool with verbs, a pattern that covers the verb (`tool deploy`)
+keeps that working. The approvals that read an item from a command (a validate, a merge, an adopted commit, a proposal, a
+close without QA) read the same commands, and a validate or merge whose review request is not one plain id is refused
+without asking for a yes.
+
+**What still passes on a yes for A.** Each of these is asked about, and runs on a yes for A when A stands in it as shown:
+
+- two arguments, one of them the subject: `./send.sh A B`, `./send.sh A,B`, `./send.sh A/../B`;
+- an option's value where no argument stands beside it: `./send.sh --to B --log A.log`;
+- commands the hook sees only as one text, which names A anywhere, such as `./send.sh A; ./send.sh B`:
+  - given to a program other than a shell, `eval` or `trap` (`ssh host "..."`, `watch "..."`, `python3 -c "..."`);
+  - kept in a variable or an alias and run later (`X="..."; eval "$X"`), or printed into a shell (`echo "..." | sh`);
+  - given to `trap` after an option (`trap -- "..." EXIT`), to a shell more than three shells deep, or to a shell behind
+    a wrapper option whose value is a program's name (`exec -a cat bash -c "..."`, `xargs -a file bash -c "..."`);
+- a gated command that is only printed, by `echo` or in a `( )` group, into a file: the words around it count too.
+
+A gated command printed in the middle of a group whose output goes to a file (`{ cat x; echo ./send.sh B; } > do.sh`) is
+not asked about, and running a script file never is.
+
+When the hook reads a yes it writes an `approve` line to the ledger with a hash of the message it read;
+`event.py approvals` lists them. Nothing else writes that line, and `event.py emit` refuses to.
 
 When an approve line is checked later, the typed message is looked up in the runtime's own transcript of that
 sitting, found by the sitting's id in the runtime's folder for this workspace. A path written in the ledger is never

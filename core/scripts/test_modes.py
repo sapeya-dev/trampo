@@ -17,6 +17,7 @@ import testenv  # noqa: E402
 import common  # noqa: E402
 import approval  # noqa: E402
 import doctor  # noqa: E402
+import event  # noqa: E402
 import slot  # noqa: E402
 from untrusted import DATA  # noqa: E402
 
@@ -59,9 +60,9 @@ class Shipped(unittest.TestCase):
                 self.assertTrue((top / rel).is_file(), f'{mode}: {rel}')
 
     def test_the_templates_keep_the_sections_the_modes_fill(self):
-        want = {'mode-adhoc/templates/session.md': ['## Goal', '## Next', '## Open', '## Decisions', '## Log'],
+        want = {'mode-adhoc/templates/session.md': ['## Goal', '## Tasks', '## Next', '## Open', '## Decisions', '## Log'],
                 'mode-card/templates/session.md': ['## Premise check', '## Goal list', '## Gate log', '## Interaction log', '## Close-out',
-                                                   '### Memory promotion', '### Lesson'],
+                                                   '## Tasks', '### Memory promotion', '### Lesson'],
                 'mode-card/templates/proof.md': ['### What changed', '### Proof', '### Not proven', '### What a person must do'],
                 'mode-agents/templates/draft.md': ['## Readiness', 'Verdict: <', '1. <question>'],
                 'mode-triage/templates/incident/analysis.md': ['## Timeline', '## Evidence ledger', 'PROVEN / REFUTED / OPEN', '## Ruled out'],
@@ -71,6 +72,56 @@ class Shipped(unittest.TestCase):
             text = (ROOT / 'modules' / rel).read_text()
             for head in heads:
                 self.assertIn(head, text, f'{rel}: {head}')
+
+
+class TaskList(unittest.TestCase):
+    TOOL = re.compile(r'(?i)\btask tools?\b|\bTask(?:Create|Update|List)\b|\bTodo(?:Write|Read)\b')
+    OWN_LIST = re.compile(r'(?i)\bseed (?:its|your) own (?:task )?list\b')
+
+    def blocks(self):
+        for rel, text in product_text().items():
+            headed = re.sub(r'(?m)^(#+ .+)\n\s*\n', r'\1\n', text)
+            for block in re.split(r'\n\s*\n|\n(?=\s*(?:[-*]|\d+\.) |#)', headed):
+                yield rel, ' '.join(block.split())
+
+    def test_a_text_that_names_the_task_tool_says_where_the_list_goes_without_one(self):
+        named = [(rel, block) for rel, block in self.blocks() if self.TOOL.search(block)]
+        self.assertIn('core/seeds/AGENTS.md', [rel for rel, _ in named])
+        self.assertIn('core/skills/session/SKILL.md', [rel for rel, _ in named])
+        for rel, block in named:
+            self.assertRegex(block, r'## Tasks\b|tasks-<helper>\.md`', rel)
+
+    def test_a_text_that_tells_a_helper_to_seed_its_list_names_a_file_the_helper_does_not_share(self):
+        told = [(rel, block) for rel, block in self.blocks() if self.OWN_LIST.search(block)]
+        self.assertEqual(sorted({rel for rel, _ in told}),
+                         ['core/seeds/AGENTS.md', 'modules/mode-card/seeds/modes/card.md', 'modules/mode-card/skills/card/SKILL.md',
+                          'modules/runbooks/templates/first-load/writer-brief.md', 'modules/runbooks/templates/replay-brief.md'])
+        for rel, block in told:
+            self.assertRegex(block, r'tasks-<helper>\.md`|`## Tasks` in your (?:notes|record)', rel)
+            if 'tasks-<helper>.md' in block:
+                self.assertRegex(block, r'full path.*\beach helper\b', rel)
+
+    def test_every_kind_of_session_a_person_or_an_assistant_opens_has_a_named_place_for_its_list(self):
+        step = self.step('### 4. Seed the task list', 'core/skills/session/SKILL.md')
+        rule = self.step('## Task list: the goal, kept visible', 'core/seeds/AGENTS.md')
+        # a monitor's tick is code and keeps no list
+        for kind in set(event.KINDS) - {'monitor'}:
+            templates = ROOT / 'modules' / f'mode-{kind}' / 'templates'
+            if (templates / 'session.md').is_file():
+                self.assertIn('\n## Tasks\n', (templates / 'session.md').read_text(), kind)
+            elif (templates / 'incident/README.md').is_file():
+                self.assertIn('add the section when the record has none', step, kind)
+            else:
+                for text in (step, rule):
+                    self.assertRegex(text, rf'\ba {kind}\b[^.;]*`sessions/<subject>/tasks\.md`', kind)
+
+    def step(self, head, rel):
+        text = (ROOT / rel).read_text()
+        return ' '.join(re.split(r'\n#+ ', text.split(f'\n{head}\n', 1)[1])[0].split())
+
+    def test_the_close_says_the_stop_hook_does_not_see_what_a_helper_wrote(self):
+        self.assertIn('It does not see files a helper wrote: add those yourself.',
+                      self.step("### 3. Share only this session's paths", 'core/skills/session/SKILL.md'))
 
 
 class Readiness(unittest.TestCase):

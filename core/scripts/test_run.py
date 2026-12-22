@@ -7,8 +7,10 @@ import json
 import shutil
 import os
 import re
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -17,11 +19,17 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import testenv  # noqa: E402
 import agent  # noqa: E402
+import claims  # noqa: E402
 import common  # noqa: E402
+import doctor  # noqa: E402
 import event  # noqa: E402
 import hooks  # noqa: E402
+import outward  # noqa: E402
 import release_gate  # noqa: E402
 import run  # noqa: E402
+import runtime  # noqa: E402
+import slot  # noqa: E402
+from test_asks import GOOD  # noqa: E402
 from test_slots import mocked  # noqa: E402
 from test_card_check import record  # noqa: E402
 
@@ -105,6 +113,17 @@ class Records(Case):
     def setUp(self):
         super().setUp()
         self.cmd('plan', 'W-1', 'W-2', 'W-3')
+
+    def test_the_controllers_task_list_beside_the_ledger_survives_a_write_and_passes_the_checks(self):
+        before = doctor.check(self.ws)
+        mine = self.ws / 'sessions/export/tasks.md'
+        mine.write_text('# Tasks: export\n\n- [ ] W-1 is done (in progress)\n')
+        self.write({'op': 'block', 'missing': 'the test site login', 'items': 'W-1', 'owner': 'Robin Vale',
+                    'resume': 'the login works', 'ask': 'access'})
+        self.assertIn('W-1 is done', mine.read_text())
+        self.assertEqual(doctor.check(self.ws), before)
+        call = {'tool_name': 'Write', 'tool_input': {'file_path': str(mine), 'content': 'x'}, 'cwd': str(self.ws), 'session_id': 'c1'}
+        self.assertIsNone(hooks.gate_why(call))
 
     def test_a_blocker_is_one_row_for_the_missing_thing_and_every_item_that_waits(self):
         self.write({'op': 'block', 'missing': 'the test site login', 'items': 'W-1 W-3', 'owner': 'Robin Vale',
@@ -660,6 +679,438 @@ class Wake(DispatchWorld):
         self.assertIn('run.py --ws . --run <run> wait', mode)
 
 
+def sid(n):
+    return f'{n:08x}-0000-4000-8000-0000000000a1'
+
+
+class DeadWorker(DispatchWorld):
+    """An item whose worker is gone is given a new one, and one whose worker may still run never is."""
+
+    def setUp(self):
+        super().setUp()
+        self.ready()
+        self.rows, self.asked = [], 0
+        patch = mock.patch.object(runtime, 'call', self.runtime)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def runtime(self, *args):
+        self.assertEqual(args, ('agents', '--json', '--all'))
+        self.asked += 1
+        return (None, 'claude agents failed: no answer') if self.rows is None else (json.dumps(self.rows), '')
+
+    def person(self, n, **more):
+        """A person's open session, as the list prints it: no `state` and no `id`."""
+        return {'pid': 7, 'cwd': '/x', 'kind': 'interactive', 'startedAt': int(time.time() * 1000), 'sessionId': sid(n), 'name': 'me',
+                'status': 'busy', **more}
+
+    def row(self, n, word, started=None, **more):
+        return {'id': sid(n)[:8], 'cwd': '/x', 'kind': 'background', 'startedAt': int((started or time.time()) * 1000), 'sessionId': sid(n),
+                'name': 'w', 'state': word, **more}
+
+    def listed(self, *rows):
+        """The list as the runtime prints it, with the controller's own open session in it."""
+        self.rows = [self.person(99), *(self.row(*r) if isinstance(r, tuple) else r for r in rows)]
+
+    def prompt(self, n, item='W-1'):
+        with mock.patch.dict(os.environ, {run.WORKER_ENV: item}):
+            hooks.touch({'cwd': str(self.tree), 'session_id': sid(n)})
+
+    def mark(self, n, item='W-1'):
+        return common.proof_dir(self.ws) / 'workers' / item / sid(n)
+
+    def aged(self, seconds, *files):
+        for f in files:
+            os.utime(f, (time.time() - seconds,) * 2)
+
+    def to(self, phase, why='tick'):
+        self.write({'op': 'move', 'item': 'W-1', 'to': phase, 'why': why})
+
+    def coding(self, *sessions):
+        """Dispatched here and at Coding, with these sessions started for the item."""
+        self.go()
+        for n in sessions:
+            self.prompt(n)
+        self.to('Coding', 'dispatched')
+
+    def refused(self, *words, without=()):
+        said = self.go(status=1)
+        for w in words:
+            self.assertIn(w, said)
+        for w in without:
+            self.assertNotIn(w, said)
+        return said
+
+    def session_may(self, command):
+        return hooks.gate_why({'tool_name': 'Bash', 'tool_input': {'command': command}, 'cwd': str(self.ws), 'session_id': sid(98)}) is None
+
+    def park(self, said):
+        """Run the park command the refusal printed, as a shell would."""
+        command = next(l for l in re.findall(r'`([^`]+)`', said) if '"parked"' in l)
+        self.assertTrue(self.session_may(command))
+        r = subprocess.run(command, shell=True, capture_output=True, text=True, cwd=self.tmp.name)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(run.Run(self.ws, 'export').phases()['W-1'], 'parked')
+
+    def held_until(self, step, *words):
+        """Refused at Coding and parked, naming this way out and no park command; after it the item is dispatched."""
+        for phase in ('parked', 'Coding'):
+            self.to(phase)
+            said = self.refused(f'W-1 is at {phase}', *words, without=['"parked"'])
+        step(said)
+        self.park(self.refused())
+        return self.go()
+
+    def unchecked(self, *words):
+        """Refused at Coding with no park command, and dispatched once a person parked it, with one line that says these words."""
+        self.to('Coding')
+        self.refused('W-1 is at Coding', 'cannot be told', *words, without=['"parked"', 'claude stop'])
+        self.to('parked')
+        said = [l for l in self.go().splitlines() if 'cannot be told' in l]
+        self.assertEqual(len(said), 1)
+        for w in words:
+            self.assertIn(w, said[0])
+        return said[0]
+
+    def stop(self, said):
+        """`claude stop <id>`, as the refusal names it: the row turns to stopped and loses its process."""
+        ident = re.search(r'`claude stop (\S+)`', said)[1]
+        hit = [r for r in self.rows if r['sessionId'] == ident]
+        self.assertTrue(hit)
+        for r in hit:
+            r.update(state='stopped')
+            r.pop('pid', None), r.pop('status', None)
+
+    def test_a_worker_the_runtime_lists_as_ended_is_replaced_by_the_printed_commands_and_its_work_stays(self):
+        for n, word in ((1, 'failed'), (2, 'stopped'), (3, 'done')):
+            self.coding(n)
+            (self.tree / 'half-done.txt').write_text('not committed\n')
+            self.assertIsNone(claims.take(self.ws, 'area', 'app', 'W-1', 'run export'))
+            self.assertIsNone(outward.take(self.ws, 'staging', 'W-1', 'run export'))
+            self.listed(*((i, 'failed') for i in range(1, n)), (n, word))
+            said = self.refused('W-1 is at Coding', f'lists session {sid(n)} as {word}', 'without closing its record', str(self.tree.resolve()))
+            self.assertEqual(f'claude attach {sid(n)}' in said, word == 'done')
+            self.park(said)
+            self.assertEqual([r for _, r in claims.shared(self.ws)], [])
+            self.assertEqual(outward.locks(self.ws), [])
+            self.assertNotIn('cannot be told', self.go())
+            goal = (self.ws / 'sessions/export/workers/W-1.goal').read_text()
+            self.assertIn(f'A worker before you may have left work in {self.tree.resolve()}', goal)
+            self.assertIn('never discard', goal)
+            self.assertEqual((self.tree / 'half-done.txt').read_text(), 'not committed\n')
+
+    def test_the_first_worker_on_an_item_is_not_told_of_one_before_it(self):
+        self.go()
+        self.assertNotIn('A worker before you', (self.ws / 'sessions/export/workers/W-1.goal').read_text())
+
+    def test_a_worker_the_runtime_lists_as_running_or_paused_is_never_replaced_until_it_is_stopped(self):
+        self.coding(1)
+        for phase in ('Coding', 'parked', 'Open'):
+            self.to(phase)
+            for word in ('working', 'busy', 'idle', 'waiting', 'blocked'):
+                self.listed((1, word))
+                self.refused(f'W-1 is at {phase}', f'lists session {sid(1)} as {word}', 'Send it back to that worker', without=['"parked"'])
+        self.held_until(self.stop, 'Send it back to that worker')
+
+    def test_an_ended_word_on_a_session_whose_process_still_runs_is_not_dead(self):
+        self.coding(1)
+        for word in ('done', 'stopped', 'failed'):
+            self.listed(self.row(1, word, pid=9, status='idle'))
+            self.refused(f'as {word}, and its process still runs')
+        self.held_until(self.stop)
+
+    def test_a_session_a_person_has_open_is_never_a_dead_workers_until_it_is_closed(self):
+        self.coding(1)
+        for rows in ([self.row(1, 'failed'), self.person(1)], [self.person(1, status='idle'), self.row(1, 'failed')], [self.person(1)]):
+            self.rows = rows
+            self.refused('cannot be told', f'session {sid(1)}', 'Close it there', without=['"parked"'])
+        self.rows = [self.person(1), self.row(1, 'failed'), self.person(77)]
+        self.held_until(lambda said: self.rows.pop(0), 'open at a terminal')
+
+    def test_the_short_id_in_the_ledger_finds_a_session_a_person_has_open(self):
+        self.coding()
+        self.write({'op': 'item', 'item': 'W-1', 'set': {'worker': sid(1)[:8]}})
+        self.rows = [self.person(1), self.row(1, 'failed')]
+        self.held_until(lambda said: self.rows.pop(0), 'open at a terminal')
+
+    def test_a_session_listed_twice_is_judged_by_each_of_its_rows(self):
+        self.coding(1)
+        for rows in (((1, 'failed'), (1, 'working')), ((1, 'working'), (1, 'failed'))):
+            self.listed(*rows)
+            self.refused(f'lists session {sid(1)} as working', without=['"parked"'])
+        self.held_until(self.stop)
+
+    def test_a_list_that_cannot_be_read_holds_the_item_at_coding_and_not_a_parked_one(self):
+        self.coding(1)
+        for more in ({'state': 4}, {'state': {'phase': 'working'}}, {'sessionId': None}):
+            self.listed({**self.row(1, 'failed'), **more})
+            self.refused('cannot be told', without=['"parked"'])
+        self.rows = {'sessions': []}
+        self.refused('not in the shape expected')
+        self.rows = None
+        self.unchecked('no answer')
+
+    def test_a_word_the_product_does_not_know_holds_the_item_until_the_session_is_stopped(self):
+        self.coding(1)
+        self.listed((1, 'dreaming'))
+        self.held_until(self.stop, 'as dreaming', 'not known here')
+
+    def test_a_second_start_that_left_no_mark_is_found_by_its_name_or_folder_and_start(self):
+        self.coding(1)
+        for fits in ({'name': 'w-1 worker brief'}, {'cwd': str(self.tree)}, {'cwd': str(self.tree.resolve() / 'src')}):
+            self.listed((1, 'failed'), self.row(2, 'working', **fits))
+            self.refused(f'lists session {sid(2)} as working', 'its name or folder', without=['"parked"'])
+        self.held_until(self.stop, 'its name or folder')
+        self.listed(self.person(2, name='W-1 by hand'))
+        self.refused('open at a terminal')
+
+    def test_a_session_that_only_looks_near_the_item_holds_nothing(self):
+        self.coding(1)
+        self.to('parked')
+        self.listed((1, 'failed'), self.row(2, 'working', name='w-10 worker brief'), self.row(3, 'working', name='w-1', started=time.time() - 60),
+                    self.row(4, 'working', cwd=str(self.tree.parent)), self.person(5, name='run W-1'))
+        with mock.patch.dict(os.environ, {'CLAUDE_CODE_SESSION_ID': sid(5)}):
+            self.go()
+
+    def test_a_worker_the_ledger_names_by_a_free_name_is_found_by_it(self):
+        self.coding()
+        self.write({'op': 'item', 'item': 'W-1', 'set': {'worker': 'Export-Worker'}})
+        self.listed(self.row(1, 'blocked', name='export-worker'))
+        self.held_until(self.stop, f'lists session {sid(1)} as blocked')
+
+    def test_a_parked_item_whose_worker_never_opened_a_session_is_dispatched_again(self):
+        self.coding()
+        self.listed()
+        said = self.refused('cannot be told', 'no session of it was seen since its last dispatch')
+        self.park(said)
+        self.assertIn('W-1: whether an earlier worker of it still runs cannot be told: no session of it was seen', self.go())
+
+    def test_a_parked_item_last_worked_on_a_machine_that_is_gone_is_dispatched_here(self):
+        self.coding()
+        for f in common.binding_files():
+            f.unlink()
+        self.park(self.refused('cannot be told', 'this machine did not dispatch it'))
+        self.assertEqual(self.asked, 0)
+        self.assertIn('this machine did not dispatch it', self.go())
+
+    def test_an_item_parked_for_days_whose_session_left_the_list_is_dispatched_with_what_was_checked(self):
+        self.coding(1)
+        self.rows = []
+        self.park(self.refused(f"session {sid(1)} is no longer in this machine's session list"))
+        self.aged(5 * 86400, *common.binding_files())
+        self.aged(5 * 86400 - 60, self.mark(1))
+        said = self.go()
+        self.assertIn(f"session {sid(1)} is no longer in this machine's session list", said)
+        self.assertNotIn('is gone', said)
+        self.assertIn('A worker before you may have left work', (self.ws / 'sessions/export/workers/W-1.goal').read_text())
+
+    def test_a_claim_of_another_copy_holds_the_item_at_coding_and_not_a_parked_one(self):
+        self.coding(1)
+        self.listed((1, 'failed'))
+        with mock.patch.object(claims, 'copy_of', lambda ws: 'another-copy'):
+            self.assertIsNone(claims.take(self.ws, 'area', 'app', 'W-1', 'run export'))
+        self.unchecked('another copy of the workspace holds a claim')
+
+    def test_a_worker_that_runs_here_holds_a_parked_item_whatever_else_was_not_checked(self):
+        self.coding(1)
+        with mock.patch.object(claims, 'copy_of', lambda ws: 'another-copy'):
+            self.assertIsNone(claims.take(self.ws, 'area', 'app', 'W-1', 'run export'))
+            self.prompt(2)
+        self.listed((1, 'working'))
+        self.to('parked')
+        self.refused(f'lists session {sid(1)} as working', 'Send it back to that worker')
+
+    def test_an_item_parked_in_one_copy_of_a_shared_folder_is_dispatched_from_another(self):
+        cfg = self.ws / 'workspace.yaml'
+        cfg.write_text(re.sub(r'(?m)^storage:.*\n', '', cfg.read_text()) + 'storage: files\n')
+        self.assertEqual(common.storage_of(self.ws), 'files')
+        with mock.patch.object(claims, 'copy_of', lambda ws: 'another-copy'):
+            self.coding(1)
+        for f in common.binding_files():
+            f.unlink()
+        self.listed()
+        self.unchecked(f'session {sid(1)} ran in another copy of the workspace')
+
+    def test_two_starts_under_two_runtime_folders_do_not_send_a_parked_item_from_one_to_the_other(self):
+        with mock.patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': '/one'}):
+            self.coding(1)
+            os.environ['CLAUDE_CONFIG_DIR'] = '/two'
+            self.prompt(2)
+            self.listed((2, 'failed'))
+            self.unchecked(f'session {sid(1)} ran under another runtime folder', '/one')
+
+    def test_a_worker_that_left_the_list_is_never_called_ended_for_another_that_did(self):
+        self.coding(1, 2)
+        self.listed((1, 'failed'))
+        gone = f"session {sid(2)} is no longer in this machine's session list"
+        self.assertNotIn('has ended', self.cmd('state'))
+        self.park(self.refused('cannot be told', gone, without=['has ended']))
+        self.assertIn(gone, self.go())
+
+    def test_a_worker_of_another_workspace_with_the_same_item_id_holds_nothing_and_is_never_offered_to_be_stopped(self):
+        other, tree = Path(self.tmp.name) / 'other-ws', Path(self.tmp.name) / 'other-tree'
+        for d in (other, tree):
+            d.mkdir()
+        (other / 'workspace.yaml').write_text('team: other\n')
+        self.coding(1)
+        run.bind(tree, other, 'export', 'W-1')
+        common.sitting_workspace(sid(7), other)
+        self.write({'op': 'item', 'item': 'W-1', 'set': {'worker': 'Export-Worker'}})
+        theirs = [self.row(5, 'working', name='w-1 worker brief', cwd=str(other)), self.row(6, 'working', name='export-worker', cwd=str(tree)),
+                  self.row(7, 'dreaming', name='w-1'), self.person(8, name='W-1', cwd=str(other / 'docs'))]
+        self.listed((1, 'failed'), *theirs)
+        self.park(self.refused(f'lists session {sid(1)} as failed', without=['claude stop', *map(sid, (5, 6, 7, 8))]))
+        self.assertNotIn('cannot be told', self.go())
+        self.listed(*theirs, self.row(9, 'working', name='w-1 worker brief', cwd=str(self.ws)))
+        self.refused(f'claude stop {sid(9)}')
+
+    def test_two_spellings_of_one_runtime_folder_match(self):
+        home = Path(self.tmp.name).resolve() / 'home'
+        (home / '.claude').mkdir(parents=True)
+        (home / 'linked').symlink_to(home / '.claude')
+        with mock.patch.object(Path, 'home', lambda: home), mock.patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(home / '.claude')}):
+            self.coding()
+            self.to('parked')
+            for mine, asks in (('.claude', 'linked'), ('linked', None), ('.claude', '')):
+                os.environ['CLAUDE_CONFIG_DIR'] = str(home / mine)
+                self.prompt(1)
+                os.environ.pop('CLAUDE_CONFIG_DIR')
+                if asks is not None:
+                    os.environ['CLAUDE_CONFIG_DIR'] = asks and str(home / asks)
+                self.assertIn("no longer in this machine's session list", self.go())
+
+    def test_a_first_worker_that_ended_says_nothing_of_the_second(self):
+        self.coding(1)
+        self.listed((1, 'failed'))
+        self.park(self.refused())
+        self.aged(60, self.mark(1))
+        self.coding()
+        self.listed((1, 'failed', time.time() - 60))
+        self.refused('cannot be told', 'no session of it was seen')
+        self.prompt(2)
+        self.listed((1, 'failed', time.time() - 60), (2, 'failed'))
+        self.refused(f'lists session {sid(2)} as failed', without=['cannot be told'])
+
+    def test_a_worker_resumed_under_a_new_id_is_live_and_a_cleared_one_is_found_by_the_id_its_row_keeps(self):
+        self.coding(1)
+        self.prompt(2)
+        self.listed((1, 'stopped'), (2, 'blocked'))
+        self.refused(f'lists session {sid(2)} as blocked', without=['"parked"'])
+        self.mark(2).unlink()
+        self.listed(self.row(2, 'working', id=sid(1)[:8]))
+        self.held_until(self.stop, f'lists session {sid(2)} as working')
+
+    def test_a_closed_item_opened_again_still_finds_a_worker_that_runs(self):
+        self.coding(1)
+        self.to('Abandoned', 'not needed')
+        self.to('Open', 'needed after all')
+        self.listed((1, 'working'))
+        self.held_until(self.stop, f'lists session {sid(1)} as working')
+
+    def test_an_item_at_ready_or_later_is_never_offered_for_replacement(self):
+        self.coding(1)
+        self.listed((1, 'done'))
+        with mock.patch.object(run.Run, 'phases', lambda r: {'W-1': 'Ready for release'}):
+            self.refused('W-1 is at Ready for release', without=['"parked"'])
+            self.assertNotIn('ended', self.cmd('state'))
+
+    def test_an_item_no_worker_ever_started_on_is_dispatched_without_a_look_at_the_list(self):
+        self.assertNotIn('cannot be told', self.go())
+        self.to('parked', 'the login is missing')
+        self.assertEqual(self.asked, 0)
+
+    def question(self):
+        (self.ws / 'sessions/W-1/ask.md').write_text(GOOD)
+        said = self.refused('publish W-1', '"parked"', 'open question')
+        self.assertLess(said.index('publish W-1'), said.index('"parked"'))
+        return said
+
+    def test_the_park_command_carries_a_question_nobody_has_answered(self):
+        self.coding(1)
+        self.listed((1, 'failed'))
+        self.refused(without=['publish W-1', 'question'])
+        said = self.question()
+        self.assertIn('asked a person', self.cmd('publish', 'W-1'))
+        self.refused('open question', without=['publish W-1'])
+        self.park(said)
+        self.assertIn('sessions/W-1/ask.md', self.refused('blocker 1'))
+        self.write({'op': 'edit', 'id': '1', 'status': 'cleared', 'note': 'answered'})
+        self.go()
+
+    def test_a_question_an_approver_answered_is_not_put_on_the_register_again(self):
+        self.coding(1)
+        self.listed((1, 'failed'))
+        self.question()
+        key = re.search(r'asked a person, as (\S+)', self.cmd('publish', 'W-1')).group(1)
+        records = next((self.ws / '.trampo/state/ask').glob('*.jsonl'))
+        reply = {'ev': 'answer', 'key': key, 'id': 'r1', 'by': 'Tin Agent', 'text': 'why?', 'at': '2026-01-05T10:00:00Z'}
+        for by, still_open in (('Tin Agent', True), ('Robin Vale', False)):
+            records.write_text(records.read_text() + json.dumps({**reply, 'by': by}) + '\n')
+            self.assertEqual('open question' in self.refused('"parked"'), still_open, by)
+        self.park(self.refused())
+        self.go()
+
+    def test_a_question_that_cannot_be_asked_as_written_still_holds_the_item(self):
+        self.coding(1)
+        self.listed((1, 'failed'))
+        (self.ws / 'sessions/W-1/ask.md').write_text('Which currency does the export use?\n')
+        self.park(self.refused('open question'))
+        self.refused('blocker 1')
+
+    def test_what_a_dead_worker_handed_over_goes_out_before_the_item_is_parked(self):
+        self.coding(1)
+        self.listed((1, 'failed'))
+        self.refused(without=['publish W-1'])
+        (self.ws / 'sessions/W-1/report.md').write_text('Commit: aaa1111\n')
+        said = self.refused('publish W-1', without=['question'])
+        self.assertLess(said.index('publish W-1'), said.index('"parked"'))
+
+    def test_the_state_marks_a_worker_that_ended_without_closing_and_says_what_to_do_next(self):
+        self.coding(1)
+        self.listed((1, 'working'))
+        self.assertNotIn('ended', self.cmd('state'))
+        self.listed((1, 'failed'))
+        said = self.cmd('state')
+        for w in (f'lists session {sid(1)} as failed', 'without closing its record', str(self.tree.resolve()), '"parked"'):
+            self.assertIn(w, said)
+        self.assertNotIn('no worker session has opened', said)
+        self.assertIn(f'lists session {sid(1)} as failed', self.cmd('state', 'W-1'))
+        self.assertEqual(self.asked, 3)
+        self.rows = None
+        for said in (self.cmd('state'), self.cmd('state', 'W-1')):
+            self.assertIn('cannot be told', said)
+            self.assertNotIn('"parked"', said)
+
+    def test_a_worker_that_closed_its_record_is_not_marked(self):
+        self.coding(1)
+        self.listed((1, 'done'))
+        with contextlib.redirect_stdout(io.StringIO()):
+            event.main(['open', '--ws', str(self.ws), '--kind', 'card', '--subject', 'W-1', '--session', sid(1)])
+        self.assertIn('without closing its record', self.cmd('state'))
+        with contextlib.redirect_stdout(io.StringIO()):
+            event.main(['close', '--ws', str(self.ws), '--session', sid(1), '--park', '--cause', 'approval-gate', '--note', 'waits for the login'])
+        self.assertIn('with its record parked: read why in sessions/W-1/ first', self.cmd('state'))
+        with contextlib.redirect_stdout(io.StringIO()):
+            event.main(['close', '--ws', str(self.ws), '--session', sid(1), '--outcome', 'handed-off'])
+        self.assertNotIn('its worker has ended', self.cmd('state'))
+        self.refused('closed its record')
+
+    def test_only_a_workers_own_session_is_marked_and_no_worker_can_write_the_mark(self):
+        self.go()
+        hooks.touch({'cwd': str(self.ws), 'session_id': sid(3)})
+        self.assertFalse(self.mark(3).exists())
+        with mock.patch.dict(os.environ, {run.WORKER_ENV: 'W-1'}):
+            hooks.gate_why({'tool_name': 'Bash', 'tool_input': {'command': 'ls'}, 'cwd': str(self.tree), 'session_id': sid(4)})
+        self.assertEqual(json.loads(self.mark(4).read_text()), {'copy': claims.copy_of(self.ws), 'config': os.path.realpath(os.environ['CLAUDE_CONFIG_DIR'])})
+        self.assertIn('W-1: Open (worker session started, gate hook seen', self.cmd('state'))
+        box = json.loads((self.ws / 'sessions/export/workers/W-1.settings.json').read_text())['sandbox']['filesystem']
+        self.assertIn(str(common.proof_dir(self.ws).resolve()), box['denyWrite'])
+
+    def test_the_run_mode_says_to_look_for_a_worker_that_ended_without_a_word(self):
+        mode = ' '.join((HERE.parent.parent / 'modules/mode-run/seeds/modes/run.md').read_text().split())
+        self.assertIn('A worker that dies writes no event and ends no wait', mode)
+
+
 class Fence(DispatchWorld):
     def write(self, path, item='W-1'):
         call = {'tool_name': 'Write', 'tool_input': {'file_path': str(path), 'content': 'x'}, 'cwd': str(self.tree),
@@ -1125,6 +1576,98 @@ class OwnerValidation(Case):
         self.move('Ready for release')
         self.assertEqual(run.Run(self.ws, 'export').phases()['W-1'], 'Ready for release')
         self.assertTrue(any(e.get('gate') == event.OWNER_GATE and e.get('key') == self.ref for e in common.load_events(self.ws)[0]))
+
+    REDIRECTED = ('{0} 2>&1', '{0} > out.txt', '{0} >out.txt 2>&1', '{0} 2>err.txt', '{0} 2> err.txt', '{0} &> all.txt', '{0} &>>all.txt',
+                  '{0} >| out.txt', '{0} >> "my log.txt"', '{0} < /dev/null', '{0} <<< x', '{0}>out.txt', '{0} >&2', '{0} 2>&-',
+                  '2>&1 {0}', '> out.txt {0}', '{0} | tee log.txt', '{0} 2>&1 | head -3', '{0} |& cat', '{0}; ls', '{0} && ls', '{0} &',
+                  '-- {0}', '"{0}" 2>&1', "'{0}' > R99")
+
+    def test_the_owners_yes_names_the_review_however_the_command_is_redirected(self):
+        self.move('Ready')
+        base = 'python3 core/scripts/run.py --ws . --run export validate '
+        spelled = [base + s.format(self.ref) for s in self.REDIRECTED] + [
+            f'python3 core/scripts/run.py --ws . 2>err.txt --run export validate {self.ref}',
+            f'python3 core/scripts/run.py --ws=. --run=validate > R99 validate {self.ref}',
+            f'2>&1 python3 core/scripts/run.py --ws . --run export validate {self.ref}',
+            f'(python3 core/scripts/run.py --ws . --run export validate {self.ref})',
+            f'OUT=$(python3 core/scripts/run.py --ws . --run export validate {self.ref} 2>&1)',
+        ]
+        for command in spelled:
+            with self.subTest(command):
+                said = self.says(command, ('human', 'looks fine, carry on'))
+                self.assertIn(f'needs a yes for {self.ref} from', said or '')
+        for command in spelled:
+            with self.subTest(command):
+                self.assertIn(f'needs a yes for {self.ref} from', self.says(command, ('human', 'Yes, I approve R99.')) or '')
+        self.assertEqual(self.given(), [])
+        self.assertIsNone(self.says(base + f'{self.ref} > R99 2>&1', ('human', f'Yes, I validate {self.ref} as the owner.')))
+        self.assertEqual(self.given(), [self.ref])
+
+    def given(self):
+        return [e.get('key') for e in common.load_events(self.ws)[0] if e.get('ev') == 'approve']
+
+    def test_a_validate_whose_review_cannot_be_read_asks_for_no_yes_and_records_none(self):
+        self.move('Ready')
+        said = [('human', 'Yes, I validate 2>&1 as the owner.'), ('human', 'Yes, I validate validate as the owner.'),
+                ('human', 'Yes, I validate $R as the owner.'), ('human', f'Yes, I validate {self.ref} as the owner.')]
+        for rest in ('', '2>&1', '"2>&1"', '> out.txt', '$R', '"$R"', '$(cat r.txt)', '`cat r.txt`', f'{self.ref} R99', f'R99 -- {self.ref}',
+                     f'{self.ref} --force', '"R99 two"', '"> R99"', 'R*', '{R1,R2}', '-h', "<<'E'\nR99\nE", '../R99'):
+            with self.subTest(rest):
+                why = self.says(f'python3 core/scripts/run.py --ws . --run export validate {rest}', *said) or ''
+                self.assertIn('names no single review request', why)
+                self.assertNotIn('needs a yes', why)
+        self.assertEqual(self.given(), [])
+
+    def test_one_yes_never_covers_the_review_named_in_a_redirect_or_beside_it(self):
+        self.move('Ready')
+        yes = ('human', f'Yes, I validate {self.ref} as the owner.')
+        self.assertIsNone(self.yes(yes))
+        base = 'python3 core/scripts/run.py --ws . --run export validate '
+        for rest in (f'R99 > {self.ref}', f'R99 2>{self.ref}', f'> {self.ref} R99', f'R99 | tee {self.ref}', f'R99 # {self.ref}', f'R99>{self.ref}'):
+            with self.subTest(rest):
+                self.assertIn('needs a yes for R99 from', self.says(base + rest, yes) or '')
+        self.assertIn('needs a yes for R99 from', self.says(f'{base}{self.ref}; {base}R99', yes) or '')
+        self.assertEqual(self.given(), [self.ref])
+
+    def test_a_validate_is_found_behind_a_comment_a_heredoc_and_inside_another_command(self):
+        self.move('Ready')
+        base = 'python3 core/scripts/run.py --ws . --run export validate '
+        yes = ('human', f'Yes, I validate {self.ref} as the owner.')
+        self.assertIsNone(self.yes(yes))
+        for command in (f"# don't wait\n{base}R99", f"cat > n.md <<'EOF'\nit's\nEOF\n{base}R99 > {self.ref}", f'X="$({base}R99)"', f"bash -c '{base}R99'",
+                        f'eval "{base}{self.ref}; {base}R99"', f"{base}{self.ref} # it's ok\n{base}R99", f'{base}R99 > $(date +%F)-{self.ref}'):
+            with self.subTest(command):
+                self.assertIn('needs a yes for R99 from', self.says(command, yes) or '')
+        for command in (f"cat > n.md <<'EOF'\nit's\nEOF\n{base}{self.ref} 2>&1", f'X="$({base}{self.ref} 2>&1)"', f"# it's\n{base}{self.ref} > $(date +%F).log",
+                        f"cat > n.md <<'EOF'\nit's {base}R99\nEOF", 'cat core/scripts/run.py validate R99', f'gh pr create --body "$(cat <<\'EOF\'\n{base}R99\nEOF\n)"'.replace('gh pr', 'tool')):
+            with self.subTest(command):
+                self.assertIsNone(self.says(command, yes))
+        self.assertIn('names no single review request', self.says(f'echo R99 | xargs {base}', yes) or '')
+        self.assertIn('needs a yes for R99 from', self.says(f'echo {base}R99 > do.sh', yes) or '')
+
+    def test_a_merge_is_read_behind_a_heredoc_with_an_apostrophe(self):
+        self.at_ready_for_release()
+        merge = 'python3 core/scripts/slot.py . code-host merge '
+        yes = ('human', f'Yes, merge {self.ref} at {slot.head_of(self.ws, self.ref)}')
+        for before in ("cat > n.md <<'EOF'\nit's\nEOF\n", "# don't wait\n"):
+            with self.subTest(before):
+                self.assertIsNone(self.says(f'{before}{merge}{self.ref} 2>&1', yes))
+                self.assertIsNotNone(self.says(f'{before}{merge}R99 > {self.ref}', yes))
+
+    def test_a_run_named_like_the_verb_is_not_a_validate(self):
+        self.assertIsNone(self.says('python3 core/scripts/run.py --ws . --run validate plan W-1'))
+
+    def test_a_merge_names_its_review_however_it_is_redirected_and_a_merge_that_names_none_is_refused(self):
+        self.at_ready_for_release()
+        merge = 'python3 core/scripts/slot.py . code-host merge '
+        for rest in ('{0} 2>&1', '{0} > out.txt', '2>err.txt {0}', '{0} --rows 2>&1', '--rows {0}', '{0} --timeout 9 &> x', '{0} > R99', '{0} | cat'):
+            with self.subTest(rest):
+                self.assertIn(f'needs a yes for {self.ref} from', self.says(merge + rest.format(self.ref), ('human', 'carry on')) or '')
+        for rest in ('', '2>&1', '"2>&1"', '$R', f'{self.ref} R99', f'R99 {self.ref} > x', '--force'):
+            with self.subTest(rest):
+                why = self.says(merge + rest, ('human', f'Yes, merge {self.ref} at {"a" * 40}'), ('human', 'Yes, merge 2>&1')) or ''
+                self.assertIn('names no single review request', why)
+                self.assertNotIn('needs a yes', why)
 
     def at_ready_for_release(self):
         self.team_off('the owner reviews every change on the code host, 2026-12-17')
