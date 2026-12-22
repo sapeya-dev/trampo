@@ -360,13 +360,13 @@ NOBODY = ('nobody yet. A new workspace gets its approvers and its other control 
 
 def decide(ws, key, transcript, text='', cfg=None, also=(), since=0, action=(), accept=None):
     """(None, by, via, ref, proof) when an approver's latest word on this subject is a yes, else (why, None, None, None, {}).
-    The proof ties the line the hook writes to the message it read, so that line cannot stand alone. `also` are other
-    names the subject was shown under, read only in the messages typed from number `since` on, and never for a yes typed
-    during a turn: it may have been typed before the ask and delivered after it."""
+    The proof ties the line the hook writes to the message it read. `also` are other names the subject was shown under, read
+    from message number `since` on, never for a yes typed during a turn: it may have been typed before the ask."""
     approvers = listed(cfg if cfg is not None else approved_config(ws), 'approvers')
     me = common.identity(ws)
     mine = any(same(me, a) for a in approvers)
-    read = [(t, verdict(t['text'], key, also if t['turn'] >= since else (), action)) for t in said_by_person(transcript)]
+    read = [(t, verdict(t['text'], key, (also if t['turn'] >= since else ()) or ((key,) if t['midturn'] else ()), action))
+            for t in said_by_person(transcript)]
     unnamed = [t for t, v in read if t['midturn'] and v == 'yes' and verdict(t['text'], key, (), action) != 'yes']
     read = [(t, v) for t, v in read if t not in unnamed]
     said = [{**t, 'yes': v == 'yes', 'who': me or 'the person here', 'via': 'typed'} for t, v in read if v]

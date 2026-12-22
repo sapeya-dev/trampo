@@ -60,9 +60,11 @@ Three things open a gate, and the assistant can write none of them.
 
    A message typed while the assistant is working counts too, from the moment the runtime delivers it, and each message
    counts once. The order is by when it was typed: a yes that waited in the queue does not outrank a no typed after it.
-   A yes typed during a turn must name the subject, even where a yes sent between turns may use other words, because it may have been
-   typed before the ask. A short refusal typed during a turn counts against the gated command that turn runs, named or
-   not. Text queued as a shell command, and a message from another agent or a notification, never counts.
+   A yes typed during a turn must name the subject, even where a yes sent between turns may use other words, because it
+   may have been typed before the ask. A short refusal typed during a turn ("no, stop") needs no name: it holds back
+   every action whose yes is read after it, a merge too, whatever else is waiting, until a newer yes names the subject.
+   It does not take back a standing grant, or a merge yes already on record for the same head. Text queued as a shell
+   command, and a message from another agent or a notification, never counts.
 
    For a file change that waits outside the workspace the subject is the file's name. While that write is the only
    one waiting in the sitting, a yes typed after it was refused may also name it by the words of its file name the

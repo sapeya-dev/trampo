@@ -659,8 +659,8 @@ def gated_why(ws, cfg, data, cmd):
         store.parent.mkdir(parents=True, exist_ok=True)
         store.write_text(json.dumps(waiting), encoding='utf-8')
         if why:
-            how = (f'It is the one gated action waiting in this sitting, so a yes typed from here on may use its own words '
-                   f'({", ".join(words)}) without naming {subject}' if len(waiting) == 1 and words else
+            how = (f'It is the one gated action waiting in this sitting, so the yes that opens it is '
+                   f'"Yes, go ahead with {subject}"' if len(waiting) == 1 and words else
                    f'{len(waiting)} gated actions are waiting in this sitting ({"; ".join(sorted(waiting))}), so the yes must '
                    f'name {subject}')
             return f'"{gate}" is a gated action.\n{why}.\n{how}'

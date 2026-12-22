@@ -226,6 +226,30 @@ class TypedDuringATurn(Case):
         self.assertIn('is a no', self.bash(SEND, person(self.YES, 0), midturn('No, stop.', 5)) or 'opened')
         self.assertIsNone(self.bash(SEND, person(self.YES, 0), midturn('No, stop.', 5), person(self.YES, 7)))
 
+    def test_a_short_no_stops_every_gated_command_whatever_else_waits_until_a_newer_yes_names_the_subject(self):
+        self.assertIn('needs a yes', self.bash('./deploy.sh refund-letter', person('get it ready', 0)))
+        said = [person('get it ready', 0), person(self.YES, 1), midturn('No, stop.', 5)]
+        self.assertIn('is a no', self.bash(SEND, *said) or 'opened')
+        self.assertIn('needs a yes', self.bash(SEND, *said, midturn('Yes, go on.', 6)) or 'opened')
+        self.assertIsNone(self.bash(SEND, *said, midturn(self.YES, 7)))
+
+    def test_a_short_no_stops_a_merge_until_a_newer_yes_names_it(self):
+        def why(*lines):
+            return approval.decide(self.ws, 'shop#12', '\n'.join(map(json.dumps, lines)), accept=lambda said: None)[0]
+        yes = 'Yes, merge shop#12 at 0123456789ab'
+        self.assertIsNone(why(person(yes, 0)))
+        self.assertIn('is a no', why(person(yes, 0), midturn('No, stop.', 5)) or 'opened')
+        self.assertIsNone(why(person(yes, 0), midturn('No, stop.', 5), midturn(yes, 6)))
+        self.assertIsNone(why(person(yes, 0), person('No, stop.', 5)), 'between turns a no still has to name the subject')
+
+    def test_the_refusal_gives_one_yes_that_works_during_a_turn_and_between_turns(self):
+        why = self.bash(SEND, person('get it ready', 0))
+        self.assertNotIn('without naming', why)
+        self.assertIn('"Yes, go ahead with refund-letter"', why)
+        for line in (person, midturn):
+            self.assertIsNone(self.bash(SEND, person('get it ready', 0), line('Yes, go ahead with refund-letter', 5)))
+            (common.state_dir(self.ws) / 'waiting.c1.json').unlink(missing_ok=True)
+
     def test_a_count_kept_by_a_sitting_open_across_the_upgrade_still_points_at_the_same_message(self):
         before = [person('get it ready', 0), midturn('and the notes', 1), midturn('thanks', 2), person('Yes, send it to the client.', 3)]
         store = common.state_dir(self.ws) / 'waiting.c1.json'
