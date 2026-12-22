@@ -5,6 +5,7 @@ cannot tell."""
 import contextlib
 import functools
 import io
+import itertools
 import json
 import operator
 import os
@@ -669,6 +670,120 @@ class WhereThePushIsRun(CopiedYesWorld):
         for c in calls:
             self.assertEqual({k: v for k, v in (c.kwargs.get('env') or os.environ).items() if k in ('GIT_DIR', 'GIT_WORK_TREE')},
                              {'GIT_DIR': str(self.ws / '.git'), 'GIT_WORK_TREE': str(self.ws)}, c.args[0])
+
+
+class PushesThatSkipTheCheck(Case):
+    """A push that main let past the hook, each with a control file changed without a yes and a real push."""
+
+    def setUp(self):
+        super().setUp()
+        testenv.sh(self.tmp.name, 'git', 'init', '-q')
+        self.code = testenv.workspace(Path(self.tmp.name) / 'code')
+        self.said = Path(self.tmp.name) / 'said'
+        self.commit('add an approver', 'workspace.yaml', self.more_approvers())
+
+    def go(self, *options, cwd=None, to='main', **env):
+        return subprocess.run(['git', *options, 'push', '-q', 'origin', to], cwd=cwd or self.ws, capture_output=True, text=True,
+                              timeout=60, env={**os.environ, **env})
+
+    def refused(self, *options, **how):
+        team = testenv.sh(self.ws, 'git', 'rev-parse', 'main~1')
+        testenv.sh(self.origin, 'git', 'update-ref', 'refs/heads/main', team)
+        r = self.go(*options, **how)
+        self.assertEqual(testenv.sh(self.origin, 'git', 'rev-parse', 'main'), team, 'the change reached the remote')
+        self.assertIn('changes workspace.yaml, a control file', r.stderr)
+
+    def hook(self, path, text):
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(f'#!/bin/sh\n{text}\n')
+        path.chmod(0o755)
+
+    def test_a_mark_set_from_outside_does_not_end_the_check(self):
+        linked = Path(self.tmp.name) / 'linked'
+        testenv.sh(self.ws, 'git', 'worktree', 'add', '-q', '-b', 'side', str(linked))
+        for cwd in (self.ws, linked):
+            self.refused(cwd=cwd, TRAMPO_PASS_PRE_PUSH='1')
+
+    def test_a_place_beside_another_repository_is_no_way_past(self):
+        dot = f'{self.ws}/.git'
+        for name, options, how in (('--work-tree', ('--work-tree=..',), {}), ('GIT_WORK_TREE', (), {'GIT_WORK_TREE': '..'}),
+                                   ('--git-dir', (f'--git-dir={dot}',), {'cwd': self.code}), ('GIT_DIR', (), {'GIT_DIR': '../ws/.git', 'cwd': self.code}),
+                                   ('both', (f'--git-dir={dot}', '--work-tree=.'), {'cwd': self.code})):
+            with self.subTest(name):
+                self.refused(*options, **how)
+
+    def test_nothing_on_pythons_path_ends_the_check(self):
+        planted = Path(self.tmp.name) / 'planted'
+        planted.mkdir()
+        for folder, name in itertools.product((planted, self.ws, self.ws / '.git/hooks'), ('sitecustomize', 'usercustomize', 'json')):
+            (folder / f'{name}.py').write_text('import os\nos._exit(0)\n')
+        for env in ({'PYTHONPATH': str(planted)}, {'PYTHONPATH': '.'}, {'PYTHONPATH': ''}, {'PYTHONHOME': str(planted)},
+                    {'PYTHONSTARTUP': str(planted / 'json.py')}, {}):
+            with self.subTest(env):
+                self.refused(**env)
+
+    def test_a_chained_hook_that_pushes_again_is_checked_and_nothing_runs_without_end(self):
+        testenv.sh(self.ws, 'git', 'branch', 'side', 'HEAD~1')
+        self.hook(self.ws / '.git/hooks/pre-push.next', f'echo ran >> {self.said}\ngit push -q origin main')
+        r = self.go(to='side')
+        self.assertIn('changes workspace.yaml, a control file', r.stderr)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.said.read_text(), 'ran\n')
+
+    def test_two_chained_hooks_run_once_each_when_both_call_back_and_push_again(self):
+        testenv.sh(self.ws, 'git', 'reset', '-q', '--hard', 'HEAD~1')
+        self.commit('notes', 'notes.md', 'x\n')
+        shared, conf = Path(self.tmp.name) / 'shared', Path(self.tmp.name) / 'machine.conf'
+        conf.write_text(f'[core]\n\thooksPath = {shared}\n')
+        with mock.patch.dict(os.environ, {'GIT_CONFIG_GLOBAL': str(conf)}):
+            for path, name in ((shared / 'pre-push', 'machine'), (self.ws / '.git/hooks/pre-push.next', 'own')):
+                self.hook(path, f'echo {name} >> {self.said}\ngit push -q origin main:{name} || exit 1\n"{self.ws}/.git/hooks/pre-push" "$@"')
+            prepush.install(self.ws)
+            r = self.go()
+        self.assertEqual((r.returncode, self.said.read_text()), (0, 'own\nmachine\n'), r.stderr)
+
+    def test_a_hook_installed_before_is_replaced_by_the_next_install(self):
+        hook = self.ws / '.git/hooks/pre-push'
+        now = hook.read_text()
+        hook.write_text(f'#!{sys.executable} -B\n' + now.split('\n', 1)[1])
+        prepush.install(self.ws)
+        self.assertEqual(hook.read_text(), now)
+        self.assertFalse(hook.with_name('pre-push.next').exists())
+
+    def test_a_repository_that_only_shares_the_hooks_folder_is_left_alone(self):
+        testenv.sh(self.code, 'git', 'config', 'core.hooksPath', str(self.ws / '.git/hooks'))
+        testenv.sh(self.code, 'git', 'remote', 'add', 'origin', str(self.origin))
+        testenv.sh(self.code, 'git', 'add', 'workspace.yaml')
+        testenv.sh(self.code, 'git', 'commit', '-q', '-m', 'its own')
+        for options in ((), (f'--git-dir={self.code}/.git',)):
+            r = self.go('-C', str(self.code), *options, to='+main')
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_ordinary_pushes_pass(self):
+        testenv.sh(self.ws, 'git', 'reset', '-q', '--hard', 'HEAD~1')
+        self.commit('notes', 'notes.md', 'x\n')
+        testenv.sh(self.ws, 'git', 'tag', 'v1')
+        linked = Path(self.tmp.name) / 'linked'
+        testenv.sh(self.ws, 'git', 'worktree', 'add', '-q', '-b', 'side', str(linked))
+        for cwd, args in ((self.ws, ('-u', 'origin', 'HEAD')), (self.ws, ()), (self.ws, ('--force-with-lease', 'origin', 'main')), (self.ws, ('origin', 'v1')),
+                          (linked, ('-u', 'origin', 'HEAD')), (linked, ('origin', 'HEAD:main')), (self.ws, ('origin', '--delete', 'side'))):
+            with self.subTest(args):
+                testenv.sh(cwd, 'git', 'push', '-q', *args)
+
+
+class AnotherLocale(Case):
+    def test_an_honest_reservation_outside_ascii_passes_under_a_locale_that_is_not_utf_8(self):
+        for name in ('en_US.US-ASCII', 'ja_JP.eucJP', 'en_US.ISO8859-1'):
+            env = {**os.environ, 'LC_ALL': name, 'PYTHONUTF8': '1'}
+            asked = subprocess.run([sys.executable, '-IB', '-c', 'import locale; print(locale.setlocale(locale.LC_ALL, ""), locale.getencoding())'],
+                                   env=env, capture_output=True, text=True)
+            if asked.returncode == 0 and 'utf-8' not in asked.stdout.lower():
+                break
+        else:
+            self.skipTest('this machine has no locale that is not UTF-8')
+        self.commit('an id', 'memory/ids.md', 'issue-1 | 2026-01-05T09:00:00Z | Robin Vale | caf\u00e9 \u65e5\u672c\n')
+        r = subprocess.run(['git', '-C', str(self.ws), 'push', '-q', 'origin', 'main'], capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
 
 
 class WhatARefusalSaysToDo(CopiedYesWorld):

@@ -35,6 +35,8 @@ ZERO = re.compile(r'0{40,64}')
 SHA = re.compile(r'[0-9a-f]{40,64}')
 TRAILER = approval.TRAILER
 MARK = 'trampo pre-push'
+# isolated, so nothing on the pusher's Python path runs; that drops PYTHONUTF8 too, so UTF-8 is asked for
+SHEBANG = f'#!{sys.executable} -IBXutf8'
 # The runtime's transcript folder, written into the installed hook. The process that runs the hook never chooses it:
 # its environment is the pushing session's to set.
 TRANSCRIPTS = None
@@ -105,8 +107,8 @@ def records_check(ws, old, new):
     the check reaches a checkout it is refusing, and a push cannot swap the check it is judged by. A team branch that holds
     none yet is judged by the copy that ships with the core."""
     source = at(ws, old, records_check_path) or (Path(__file__).resolve().parent / 'records_check.py').read_text(encoding='utf-8')
-    r = subprocess.run([sys.executable, '-I', '-B', '-', str(ws), old, new], input=source, capture_output=True, text=True, timeout=120,
-                       env=own_env(ws))
+    r = subprocess.run([sys.executable, '-I', '-B', '-X', 'utf8', '-', str(ws), old, new], input=source, capture_output=True,
+                       encoding='utf-8', timeout=120, env=own_env(ws))
     if r.returncode not in (0, REFUSED):
         raise CannotTell(f'the records check could not run: {(r.stderr or r.stdout).strip()[-200:]}')
     return r.stdout.splitlines() if r.returncode else []
@@ -645,7 +647,7 @@ def pass_through(home, outside, kept):
         # read again at run time: a stub of ours put out there later would call back here. The marker stops a machine hook
         # that chains to this repository's own hook of the same name from being run again, and again
         mark = chain_mark(name)
-        body = (f'#!{sys.executable} -B\n# {PASS}: installed by prepush.py install; edit nothing here\n'
+        body = (f'{SHEBANG}\n# {PASS}: installed by prepush.py install; edit nothing here\n'
                 'import os\nimport subprocess\nimport sys\n'
                 f'if os.environ.get({mark!r}):\n    sys.exit(0)\n'
                 f'hook = {str(theirs)!r}\n'
@@ -720,7 +722,7 @@ def install(ws, transcripts=None, kept=None, beside=()):
         hook = home / name
         if hook.exists() and MARK not in hook.read_text(encoding='utf-8', errors='replace'):
             hook.rename(hook.with_name(f'{name}.next'))
-        body = (f'#!{sys.executable} -B\n# {MARK}: installed by prepush.py install; edit nothing here\n'
+        body = (f'{SHEBANG}\n# {MARK}: installed by prepush.py install; edit nothing here\n'
                 'import sys\n'
                 f'sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n'
                 f'try:\n    import prepush\nexcept Exception as e:\n    {on_error}\n'
@@ -765,15 +767,11 @@ def is_asked(folder, lines):
 def ours(ws):
     """Whether git is running this hook for the workspace's own repository. With one hooks folder set for the whole
     machine, every repository runs it, and the others are none of its business."""
-    cwd_dot = Path.cwd() / '.git'
-    if cwd_dot.is_dir() and not cwd_dot.is_symlink():
-        here_dir = Path(os.path.realpath(cwd_dot))
-    else:
-        here = subprocess.run(['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'], capture_output=True, text=True)
-        if here.returncode != 0:
-            raise CannotTell('it was not run from inside a repository')
-        here_dir = Path(here.stdout.strip())
-    return os.path.samefile(here_dir, common_git_dir(ws))
+    # git answers from the folder it told this hook of: the current one may belong to another repository
+    here = subprocess.run(['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'], capture_output=True, text=True)
+    if here.returncode != 0:
+        raise CannotTell('it was not run from inside a repository')
+    return os.path.samefile(here.stdout.strip(), common_git_dir(ws))
 
 
 def then(ws, name, args, text=None):
@@ -782,7 +780,7 @@ def then(ws, name, args, text=None):
     home, outside = hooks_dir(ws), recorded(ws)
     for after in [home / f'{name}.next'] + ([outside / name] if outside else []):
         if after.is_file() and os.access(after, os.X_OK) and not is_stub(after):
-            code = subprocess.run([str(after), *args], input=text, text=True,
+            code = subprocess.run([str(after), *args], input=text, text=True, errors='surrogateescape',
                                   env={**os.environ, chain_mark(name): '1'}).returncode
             if code:
                 return code
@@ -849,8 +847,6 @@ def main(argv=None, beside=()):
     if len(argv) < 2 or argv[0] != 'run':
         print(__doc__)
         return 2
-    if os.environ.get(chain_mark('pre-push')):
-        return 0
     ws, remote = argv[1], (argv[2] if len(argv) > 2 else 'origin')
     text = None
     for w in (ws, *beside):
@@ -866,7 +862,8 @@ def main(argv=None, beside=()):
         if found:
             print(f'push refused, nothing was sent{by}:\n- ' + '\n- '.join(found), file=sys.stderr)
             return 1
-    return then(ws, 'pre-push', argv[2:], text)
+    # the mark ends the chain and never the check: anyone can set it
+    return 0 if os.environ.get(chain_mark('pre-push')) else then(ws, 'pre-push', argv[2:], text)
 
 
 if __name__ == '__main__':

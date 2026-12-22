@@ -99,7 +99,7 @@ Every commit in the push is read, the first commit of a merged branch included, 
 deletion, a rename, a file mode, a link or a submodule in place of a file or of a whole control folder. A name counts in
 any letter case and with any characters in it. After a push the check allows, each control file reads as the team last
 shared it, or as an approver said yes to in a commit that already had the team's last change to that file in its history.
-A file whose name differs only in letter case from a control file is an exception on a disk that ignores case (#210).
+A file whose name differs only in letter case from a control file is an exception on a disk that ignores case (#234).
 So a merge needs its own yes when its version is in no parent, or when it replaces what the team reads now by a version
 written without it: an approver the team removed doesn't come back through an edit approved on a branch that had not seen
 the removal. A merge needs none for bringing in approved changes, or for settling a conflict with the team's version,
@@ -157,6 +157,11 @@ A standing grant is a written entry in `memory/shared/grants.md` that opens a ga
   outside the repository is written.
 - The install writes `pre-push` and `prepare-commit-msg`. A hook already there is renamed to `<name>.next` and
   still runs after the installed one.
+- The installed hooks start Python isolated and in UTF-8: `PYTHONPATH`, `PYTHONHOME` and modules in the current folder have
+  no say in them. A hook installed by an earlier version is replaced at the next session start.
+- Before it runs a chained hook, the pre-push hook sets `TRAMPO_PASS_PRE_PUSH`. A pre-push hook that finds it set does the
+  whole check and runs no chained hook, so nothing calls itself without end and setting it by hand skips no check. It does
+  skip the chained hooks.
 - Where the machine's git config names one hooks folder for every repository, that folder is left as it is. The
   install sets the repository's own local hooks-path setting to its `.git/hooks` folder and writes pass-through
   stubs there, so the machine's hooks still run for the workspace.
