@@ -2195,6 +2195,22 @@ class Confirm(Case):
         self.session('w2', 'W-1', kind='card', bound='W-1')
         self.assertEqual(release_gate.other_review(self.ws, 'W-1', ref, head), (True, ''))
 
+    def test_no_review_counts_as_another_sessions_and_no_item_is_confirmed_while_a_ledger_file_is_skipped(self):
+        ref = self.reviewed(sitting='w1-sitting', bound='W-1')
+        self.slot('code-host', 'sim-check', ref, 'build', 'passed')
+        head = self.slot('code-host', 'status', ref)[0]['head']
+        self.session('r1', ref, refs=[ref, head])
+        self.assertEqual(release_gate.other_review(self.ws, 'W-1', ref, head), (True, ''))
+        self.assertIn('every row', self.cmd('confirm', 'W-1'))
+        mend = testenv.spoil(self.ws / 'telemetry/events/w0.jsonl', 'folder')
+        counts, why = release_gate.other_review(self.ws, 'W-1', ref, head)
+        self.assertFalse(counts)
+        self.assertIn('w0.jsonl', why)
+        self.assertIn('w0.jsonl', self.cmd('confirm', 'W-1', status=1))
+        self.assertIn('w0.jsonl', '\n'.join(run.record_spawns(run.Run(self.ws, 'export'), ['W-1'])))
+        mend()
+        self.assertIn('every row', self.cmd('confirm', 'W-1'))
+
     def test_a_helpers_review_counts_only_from_a_ledger_that_is_not_the_items(self):
         ref = self.reviewed(sitting='w1-sitting', bound='W-1')
         head = self.slot('code-host', 'status', ref)[0]['head']
@@ -2954,6 +2970,19 @@ class OwnerValidation(Case):
                                    capture_output=True, text=True)
                 self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
                 self.assertIn('no merge has used yet', r.stderr)
+
+    def test_a_ledger_file_that_cannot_be_read_opens_no_second_merge_and_the_refusal_names_it(self):
+        used = self.merge_yes_used()
+        self.line(used, sid='another-session')
+        for how in testenv.BAD_LEDGERS:
+            with self.subTest(how):
+                mend = testenv.spoil(self.ws / 'telemetry/events' / f'{used["sid"]}.jsonl', how)
+                self.assertIsNone(event.merge_yes(self.ws, self.ref))
+                code, said = self.merge_slot()
+                self.assertEqual(code, 2)
+                self.assertIn(f'{used["sid"]}.jsonl', said)
+                self.assertIn('Nothing was merged', said)
+                mend()
 
     def test_a_copy_that_names_another_approver_is_used_even_once_the_first_one_has_left(self):
         used = self.merge_yes_used()

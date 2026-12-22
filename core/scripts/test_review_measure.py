@@ -320,6 +320,16 @@ class Escapes(unittest.TestCase):
         self.record(days=1)
         self.assertEqual(self.escapes(), [('alpha', 'watch-failed', ['review', 'qa'])])
 
+    def test_no_escape_is_written_again_while_the_file_that_holds_it_is_skipped(self):
+        self.released(verdict='FAIL')
+        self.record(days=1)
+        (f,) = [f for f in (self.ws / 'telemetry/events').iterdir() if '"escape"' in f.read_text()]
+        mend = testenv.spoil(f, 'folder')
+        self.record(days=2)
+        mend()
+        self.record(days=2)
+        self.assertEqual(len(self.escapes()), 1)
+
     def test_a_passing_watch_with_no_fix_is_no_escape(self):
         self.released(verdict='PASS')
         self.record()

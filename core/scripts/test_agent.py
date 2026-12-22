@@ -181,6 +181,19 @@ class CardAgent(CardAgentWorld):
         self.assertEqual(self.sent(), self.items[:2])
         self.assertEqual(agent.load(self.bot, 'card-agent', 'notices'), {})
 
+    def test_a_ledger_of_the_day_that_cannot_be_read_never_stops_a_tick_and_a_person_is_told_once(self):
+        for n, how in enumerate(testenv.BAD_LEDGERS):
+            with self.subTest(how):
+                if n:
+                    self.tearDown()
+                    self.setUp()
+                day = agent.day_file(self.bot, 'card-agent', time.time())
+                testenv.spoil(day, how)
+                self.assertEqual([self.tick() for _ in range(3)], ['launched', 'capped', 'capped'])
+                self.assertEqual(self.sent(), self.items[:2])
+                told = [e['text'] for ws in ('runbooks', 'card-agent') for e in agent.load(self.bot, ws, 'notices').values()]
+                self.assertEqual(len([t for t in told if 'ledger file' in t]), 1, told)
+
     def test_no_worker_starts_while_a_credential_probe_does_not_hold_and_one_that_starts_gets_the_scoped_environment(self):
         top = Path(self.tmp.name)
         (top / 'probe.sh').write_text('#!/bin/sh\n[ "$CLOUD_PROFILE" = "$1" ]\n')
@@ -930,6 +943,33 @@ class PromotedRunbooks(CardAgentWorld):
                 self.assertEqual(self.git('show', 'HEAD:runbooks/systems/billing.md').count(f'- fact {n}'), 1)
                 self.assertEqual((self.bot / 'runbooks/systems/billing.md').read_text().count(f'- fact {n}'), 1)
                 self.assertEqual(self.told(), [])
+
+    def test_a_ledger_file_that_cannot_be_read_adds_no_text_twice_and_holds_no_other_card(self):
+        self.item, first = self.items[0], self.items[1:]
+        for n, how in enumerate(testenv.BAD_LEDGERS):
+            for shared in (True, False):
+                with self.subTest(how, shared=shared):
+                    if n or not shared:
+                        self.tearDown()
+                        self.setUp()
+                        first = self.items[1:]
+                    billing = self.bot / 'runbooks/systems/billing.md'
+                    events = self.bot / 'telemetry/events'
+                    self.stage('billing.md', '- the export moved\n')
+                    if shared:
+                        self.tick()
+                        self.assertEqual(billing.read_text().count('- the export moved'), 1)
+                    (events / 'copy.jsonl').write_text(''.join(l for l in (events / 'w1.jsonl').open() if '"write"' not in l))
+                    mend = testenv.spoil(events / 'w1.jsonl', how)
+                    words = [self.tick() for _ in range(4)]
+                    self.assertEqual(billing.read_text().count('- the export moved'), int(shared), words)
+                    self.assertEqual(self.sent(), first)
+                    told = [e['text'] for who in ('runbooks', 'card-agent') for e in agent.load(self.bot, who, 'notices').values()]
+                    self.assertEqual(len([t for t in told if 'ledger file' in t]), 1, told)
+                    mend()
+                    self.tick()
+                    self.tick()
+                    self.assertEqual(billing.read_text().count('- the export moved'), 1)
 
     def test_a_new_hold_on_a_runbook_is_told_after_the_first_was_resolved_and_an_edit_to_a_held_one_is_not(self):
         rel = 'runbooks/systems/billing.md'

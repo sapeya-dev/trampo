@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Text other people wrote is printed as data: one capped line, a checked name, a quoted argument."""
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -88,6 +90,54 @@ class WrongTypes(unittest.TestCase):
                              f'{self.AT}, "ns": Infinity': last, f'{self.AT}, "ns": 1{"0" * 400}': last}.items():
             with self.subTest(fields=fields[:60]):
                 self.assertEqual(self.load(fields), want)
+
+
+class BadFiles(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.ws = testenv.workspace(Path(self.tmp.name) / 'ws')
+        self.good = common.append(self.ws, 'good', {'ev': 'note'})
+        self.bad = self.ws / 'telemetry/events/bad.jsonl'
+
+    def test_a_file_that_cannot_be_read_is_skipped_by_name_and_the_others_load(self):
+        for how in testenv.BAD_LEDGERS:
+            with self.subTest(how):
+                mend = testenv.spoil(self.bad, how)
+                events, bad = common.load_events(self.ws)
+                self.assertEqual(events, [self.good])
+                self.assertEqual([b.split(': ')[0] for b in bad], ['bad.jsonl'])
+                self.assertIn('A person', bad[0])
+                events, why = common.whole_ledger(self.ws)
+                self.assertEqual(events, [])
+                self.assertIn('bad.jsonl', why)
+                self.assertEqual(common.session_ledger(self.ws, 'bad'), ([], bad))
+                mend()
+        self.assertEqual(common.whole_ledger(self.ws), ([self.good], ''))
+
+    def test_a_pipe_is_skipped_and_never_waited_on(self):
+        os.mkfifo(self.bad)
+        self.assertEqual(common.load_events(self.ws)[0], [self.good])
+        self.assertTrue(common.whole_ledger(self.ws)[1])
+
+    def test_a_file_that_disappears_while_the_ledger_is_read_is_skipped_by_name(self):
+        self.bad.write_text('')
+        real = Path.read_bytes
+
+        def gone(f):
+            if f.name == self.bad.name:
+                f.unlink()
+            return real(f)
+        with mock.patch.object(Path, 'read_bytes', gone):
+            events, bad = common.load_events(self.ws)
+        self.assertEqual((events, [b.split(': ')[0] for b in bad]), ([self.good], ['bad.jsonl']))
+        self.assertEqual(common.load_events(self.ws), ([self.good], []))
+
+    def test_an_empty_file_one_that_is_not_utf8_and_a_bad_line_leave_the_ledger_whole(self):
+        for raw in (b'', b'\xff\xfe\n', b'not json\n'):
+            with self.subTest(raw):
+                self.bad.write_bytes(raw)
+                self.assertEqual(common.whole_ledger(self.ws), ([self.good], ''))
 
 
 if __name__ == '__main__':
