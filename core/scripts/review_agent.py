@@ -921,32 +921,45 @@ def merged_duplicates(findings, table):
             return False
         return first == start or (first <= end and start <= last and title(one) and title(one) == title(other))
 
-    out, members, gone = [], [], 0
-    for f in findings:
-        at = next((i for i, group in enumerate(members) if any(copies(f, member) for member in group)), None)
-        if at is None:
-            out.append(f)
-            members.append([f])
+    # the merge builds these, so a copy arriving with them set cannot name lenses or titles it never had
+    clean = [{k: v for k, v in f.items() if k not in ('lenses', 'merged_titles', 'also_titles', 'merged_lines')}
+             for f in findings]
+    parent = list(range(len(clean)))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i, one in enumerate(clean):
+        for j in range(i + 1, len(clean)):
+            if copies(one, clean[j]):
+                parent[root(j)] = root(i)
+    groups = {}
+    for i, f in enumerate(clean):
+        groups.setdefault(root(i), []).append(f)
+    out = []
+    for group in groups.values():
+        if len(group) == 1:
+            out.append(group[0])
             continue
-        gone += 1
-        members[at].append(f)
-        kept = out[at]
-        lenses = kept.get('lenses') or ([kept['lens']] if kept.get('lens') else [])
-        if f.get('lens') and f['lens'] not in lenses:
-            lenses = [*lenses, f['lens']]
-        titles = kept.get('merged_titles') or [kept.get('title')]
-        if f.get('title') not in titles:
-            titles = [*titles, f.get('title')]
-        out[at] = {**(f if rank(f) < rank(kept) else kept), 'lenses': lenses, 'merged_titles': titles}
-    for i, f in enumerate(out):
-        if 'merged_titles' in f:
-            seen, also = set(), []
-            for t in f['merged_titles']:
-                if isinstance(t, str) and t.strip() and title({'title': t}) != title(f) and title({'title': t}) not in seen:
-                    seen.add(title({'title': t}))
-                    also.append(t)
-            out[i] = {**{k: v for k, v in f.items() if k != 'merged_titles'}, **({'also_titles': also} if also else {})}
-    return out, gone
+        kept = min(group, key=lambda f: (rank(f), span(f), title(f), str(f.get('title') or ''),
+                                         LENSES.index(f['lens']) if f.get('lens') in LENSES else len(LENSES),
+                                         str(f.get('body') or '')))
+        lenses = sorted({f['lens'] for f in group if isinstance(f.get('lens'), str) and f['lens']},
+                        key=lambda lens: (LENSES.index(lens) if lens in LENSES else len(LENSES), lens))
+        seen, also = set(), []
+        for t in sorted({f['title'] for f in group if isinstance(f.get('title'), str) and f['title'].strip()},
+                        key=lambda t: (title({'title': t}), t)):
+            if title({'title': t}) != title(kept) and title({'title': t}) not in seen:
+                seen.add(title({'title': t}))
+                also.append(t)
+        merged = [{'path': f['path'], 'line': f['line'], 'end_line': f.get('end_line'),
+                   'category': f.get('category'), 'evidence_quote': f.get('evidence_quote', '')}
+                  for f in sorted(group, key=lambda f: span(f)) if f is not kept]
+        out.append({**kept, 'lenses': lenses, 'merged_lines': merged, **({'also_titles': also} if also else {})})
+    return out, len(clean) - len(out)
 
 
 def verified(findings, hosted, sections, marks):
@@ -1036,7 +1049,10 @@ def checked(ws, rec, findings, diff, labels, now, hold=False):
     if not isinstance(data, dict) or not isinstance(data.get('findings', []), list) or not all(
             isinstance(f, dict) for f in data.get('findings', [])):
         raise ValueError('the findings file holds no table with a list of findings')
-    data['findings'] = [{**f, 'category': 'general'} if str(f.get('category')).strip().lower() == GAP else f
+    # lenses and also_titles are built by the merge below, never read from the worker's file
+    data['findings'] = [{**{k: v for k, v in f.items()
+                            if k not in ('lenses', 'merged_titles', 'also_titles', 'merged_lines')},
+                         **({'category': 'general'} if str(f.get('category')).strip().lower() == GAP else {})}
                         for f in data.get('findings', [])]
     hosted, unread = answered(ws, 'code-host', 'diff', rec['ref'])
     hosted, unread = diff_text(hosted) if hosted is not None else (None, unread)
@@ -1098,6 +1114,12 @@ def checked(ws, rec, findings, diff, labels, now, hold=False):
     remember = {f"{f['path']}:{f['line']}": {'path': f['path'], 'line': f['line'], 'category': f.get('category'),
                                              'quote': f.get('evidence_quote', ''), 'head': rec.get('head'), 'keys': [] if f.get('category') == GAP else cited(rec, f)}
                 for f in kept}
+    # a merged copy's line is remembered too, so the same copy a few lines on is not posted as new next round
+    for f in kept:
+        for m in f.get('merged_lines') or []:
+            remember.setdefault(f"{m['path']}:{m['line']}",
+                                {'path': m['path'], 'line': m['line'], 'category': m.get('category'),
+                                 'quote': m.get('evidence_quote', ''), 'head': rec.get('head'), 'keys': cited(rec, m)})
     return summary, paragraphs, remember, files, comment_counts(rec['tree'], hosted, kept)
 
 
