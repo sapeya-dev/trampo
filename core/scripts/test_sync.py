@@ -20,6 +20,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import testenv  # noqa: E402
 import common  # noqa: E402
+import hooks  # noqa: E402
 import sync  # noqa: E402
 
 
@@ -63,6 +64,26 @@ class Case(unittest.TestCase):
 
     def rev(self, name, repo=None):
         return testenv.sh(repo or self.ws, 'git', 'rev-parse', name).strip()
+
+    def session(self):
+        """What a session start says, and the exit code of the sync it starts, run to its end here."""
+        ran = []
+        with unittest.mock.patch.object(hooks, 'detach', lambda argv, log: ran.append(self.sync(argv[-1]))), \
+                unittest.mock.patch.object(hooks, 'install_hooks', return_value=[]):
+            said = hooks.start({'cwd': str(self.ws)})
+        return said['say'] if said else '', ran[0][0]
+
+    def files(self, top):
+        return {p.relative_to(top): p.read_bytes() if p.is_file() else None for p in top.rglob('*')}
+
+    def move_the_workspace(self, w):
+        self.ws = self.ws.rename(self.ws.with_name('moved ws'))
+
+    def half_clean(self, w):
+        (w / 'sub').mkdir()
+        for p in w.iterdir():
+            if p.is_file():
+                p.unlink()
 
     def level(self):
         return self.rev('HEAD') == self.rev('refs/heads/main', self.origin)
@@ -778,7 +799,10 @@ class Asked(Case):
                 testenv.sh(self.ws, 'git', 'push', '-q')
                 (self.ws / 'plan.md').write_text('plan, not committed\n')
                 (self.ws / 'draft.md').write_text('draft\n')
-                with unittest.mock.patch.object(tempfile, 'tempdir', str(self.ws / '.tmp')):
+                late = random.Random(-seed - 1).choice([None, Case.move_the_workspace, Case.half_clean])
+                away = self.ws.parent / 'away'
+                away.mkdir()
+                with unittest.mock.patch.object(tempfile, 'tempdir', str(away if late else self.ws / '.tmp')):
                     w = self.stopped(kind)
                     if pick.random() < .7:
                         self.repair()
@@ -803,6 +827,17 @@ class Asked(Case):
                         did.append('no .git')
                     if w.is_dir():
                         self.kept(w, did)
+                    if late and w.is_dir():
+                        late(self, w)
+                        self.left_for_a_new_folder(w, (seed, late.__name__, did))
+
+    def left_for_a_new_folder(self, w, did):
+        before, plan = self.files(w), (self.ws / 'plan.md').read_bytes()
+        first, second = self.session(), self.session()
+        self.assertEqual((self.files(w), (self.ws / 'plan.md').read_bytes()), (before, plan), did)
+        self.assertEqual((str(w) in first[0], str(w) in second[0]), (False, True), (did, first, second))
+        self.assertTrue(self.level() if first[1] == 0 else 'did not finish' in second[0], (did, first, second))
+        self.assertEqual(list(w.parent.iterdir()), [w], did)
 
     def kept(self, w, did):
         def files(top, *without):
@@ -954,6 +989,79 @@ class OwnFolder(Case):
                     self.assertEqual(code, 2, text)
                     self.assertIn('commit: ', text)
                     self.assertEqual({k: v for k, v in self.snapshot().items() if k in before}, before)
+
+    def broken(self, make):
+        """A half settled conflict whose folder, outside the workspace, stopped being provably the sync's."""
+        self.tearDown()
+        self.doCleanups()
+        self.setUp()
+        away = self.top / 'away'
+        away.mkdir()
+        tempfile.tempdir = str(away)
+        w = self.left(True)
+        (w / 'notes.md').write_text('both\n')
+        (self.ws / 'fine.md').write_text('fine\n')
+        make(self, w)
+        return w
+
+    def test_a_session_start_shares_from_a_new_folder_and_names_the_old_one_once(self):
+        for make in (Case.move_the_workspace, Case.half_clean):
+            with self.subTest(make.__name__):
+                w = self.broken(make)
+                before = self.files(w)
+                said = []
+                for _ in range(3):
+                    text, code = self.session()
+                    said.append(text)
+                    self.assertEqual((code, self.level(), self.files(w)), (0, True, before), text)
+                    self.assertEqual(list(w.parent.iterdir()), [w])
+                self.assertEqual([str(w) in text for text in said], [False, True, False], said)
+                self.assertIn('settled by hand in the old folder is not in that replay', said[1])
+                self.assertRegex(said[1], '1 local commit.*set aside, not lost')
+                self.assertEqual((self.ws / 'untracked.md').read_text(), 'not committed\n')
+
+    def test_a_sync_that_still_fails_is_said_at_each_start_until_one_shares(self):
+        w = self.broken(Case.half_clean)
+        hook = self.origin / 'hooks' / 'pre-receive'
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text('#!/bin/sh\nexit 1\n')
+        hook.chmod(0o755)
+        self.assertEqual(self.session()[1], 1)
+        for _ in range(2):
+            text, code = self.session()
+            self.assertEqual(code, 1)
+            self.assertIn('did not finish', text)
+            self.assertIn('push rejected', text)
+        hook.unlink()
+        self.assertEqual(self.sync()[0], 2)
+        self.assertEqual(self.sync('--abort')[0], 0)
+        text, code = self.session()
+        self.assertEqual((code, 'did not finish' in text), (0, True), text)
+        self.assertNotIn('did not finish', self.session()[0])
+        self.assertTrue(w.is_dir())
+
+    def test_a_waiting_replay_a_session_start_drops_is_said_as_dropped(self):
+        w = self.left(True)
+        (self.ws / 'fine.md').write_text('fine\n')
+        self.assertEqual((self.session(), w.exists()), (('', 2), False))
+        text, code = self.session()
+        self.assertEqual((code, self.level()), (0, True), text)
+        self.assertRegex(text, r'(?s)did not finish.*already waiting.*is dropped since, with any conflict settled in it')
+
+    def test_what_abort_prints_for_such_a_folder_works(self):
+        for make in (Case.move_the_workspace, Case.half_clean):
+            for way in ('repair', 'rm'):
+                with self.subTest(make.__name__, way=way):
+                    self.broken(make)
+                    code, text = self.sync('--abort')
+                    self.assertEqual(code, 1, text)
+                    said = {'repair': 'To go on with it: ', 'rm': 'says this again: '}[way]
+                    subprocess.run(text.split(said)[1].split(', then ')[0], shell=True, check=True, capture_output=True)
+                    if way == 'repair':
+                        self.assertEqual(self.sync('--abort')[0], 0)
+                    code, text = self.sync()
+                    self.assertEqual(code, 2, text)
+                    self.assertIn('commit: ', text)
 
     def test_a_folder_that_is_gone_says_to_sync_again_and_that_works(self):
         w = self.left(True)

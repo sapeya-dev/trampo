@@ -14,6 +14,7 @@ Local commits are replayed onto origin's branch in a throwaway worktree and push
 itself is never pulled, stashed or rebased: several sessions share it, and each of those would move or hide another
 session's uncommitted files. The checkout moves only by `reset --keep`, which refuses to overwrite a local edit.
 """
+import contextlib
 import fnmatch
 import os
 import re
@@ -169,6 +170,8 @@ class Sync:
         self.state = self.common_dir / NAME
         self.lock = self.common_dir / f'{NAME}.lock'
         self.list = self.common_dir / f'{NAME}-stranded.txt'
+        # the session start hook says both to the person, each once
+        self.left, self.failed = (self.common_dir / f'{NAME}-{kind}.txt' for kind in ('left', 'failed'))
         self.w, self.start, self.local, self.stranded = None, '', [], []
         self.carry, self.keep, self.picking = None, None, False
         self.todo, self.at, self.moved, self.asked, self.stranding = None, '', None, '', False
@@ -255,7 +258,7 @@ class Sync:
             w, self.w, ws = self.w, None, shlex.quote(str(self.ws))
             raise Stop(1, f'{w} is not provably the folder this sync made: its .git file is gone or wrong, or something else is '
                           f'there. Nothing was touched. To go on with it: git -C {ws} worktree repair, then sync.py {ws} --continue. '
-                          f'If that says this again: rm {shlex.quote(str(self.state))}, then sync.py {ws}: it starts over from the '
+                          f'To drop it, or if that says this again: rm {shlex.quote(str(self.state))}, then sync.py {ws}: it starts over from the '
                           'branch and leaves that folder as it is')
 
     def head(self, cwd=None):
@@ -701,6 +704,13 @@ class Sync:
 
     def start_replay(self):
         self.clear_leftovers()
+        if self.strand and self.w and not vacant(self.w) and not self.own(self.w):
+            with self.left.open('a', encoding='utf-8', errors='replace') as f:
+                f.write(f'Trampo sync: {self.w} is not provably the folder a waiting sync made: the workspace was moved, or files there '
+                        'were deleted. It is left as it is, and the local commits are replayed again in a new folder. A conflict '
+                        'settled by hand in the old folder is not in that replay: tell the person to copy what they need from it.\n')
+            self.state.unlink()
+            self.w = None
         if self.w and self.abandoned(self.w):
             gone = self.w
             self.remove_worktree()
@@ -739,6 +749,9 @@ class Sync:
                 if not self.w:
                     raise Stop(1, 'no sync in progress')
                 self.remove_worktree()
+                if self.failed.is_file():
+                    with self.failed.open('a', encoding='utf-8') as f:
+                        f.write('That replay is dropped since, with any conflict settled in it: the next sync starts over.\n')
                 say(f'replay dropped; the branch is left at {self.head()[:10]}')
                 return
             if mode == '--continue':
@@ -775,8 +788,13 @@ class Sync:
             if self.strand:
                 self.report_stranded()
             self.align(self.start)
+            self.failed.unlink(missing_ok=True)
             say(f"{self.branch} = {self.origin} = {self.row('HEAD')}")
         except Stop as e:
+            if self.strand:
+                with contextlib.suppress(OSError):
+                    self.failed.write_text(f'Trampo sync: the last unattended sync did not finish, so local commits may not be '
+                                           f'shared; tell the person. It said: {e}\n', encoding='utf-8', errors='replace')
             # a --strand run is never continued, so a replay it leaves behind would only make the next run report a conflict
             if self.strand and e.code != 2 and self.w:
                 self.remove_worktree()

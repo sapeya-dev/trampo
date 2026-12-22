@@ -139,7 +139,10 @@ for every commit: it then names the first one, and all of them stay on the branc
 asked, `--continue` keeps what a person did in the folder it named: it takes over what they added or committed, and stops
 and names the files when something there is in no commit. What a killed sync left half done, it does again. It resets or
 removes a folder only when that is provably its own replay; otherwise it touches nothing and says what to type.
-`--abort` drops the replay and every conflict settled in it.
+`--abort` drops the replay and every conflict settled in it. The sync at a session start does not wait for a person there:
+when such a folder is no longer provably its own (the workspace was moved, or a cleaner deleted files in it), it leaves
+the folder as it is and replays the local commits in a new one. The next session start names the old folder once, because
+a conflict settled there is not in the new replay. It also says when the last sync did not finish, and why.
 
 The stop hook holds a turn that leaves its own files, its session ledger or a file one of its shell commands wrote
 uncommitted or unshared, and names each. A session start syncs in the background and installs git's hooks in the workspace
