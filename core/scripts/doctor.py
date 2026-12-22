@@ -526,7 +526,9 @@ def check(ws, rebuild=False):
     fails += [p for p in dict.fromkeys(hours.problem(cfg, k) for k in ('people_hours', 'agent_hours', 'release_days')) if p]
     import learning
     fails += [p for p in [learning.problem(cfg)] if p]
-    for key in ('gates', 'approvers'):
+    for key in ('gates', 'approvers', 'strong_gates'):
+        fails += [f'{key}: in workspace.yaml, entry {n}, is not filled in: a person writes it or removes the line'
+                  for n, v in common.entries(cfg, key) if not v]
         if cfg.get(key) is not None and not isinstance(cfg[key], list):
             fails.append(f'{key}: in workspace.yaml must be a list, one "- item" per line; a person fixes it')
     if (cfg.get('gates') or cfg.get('gated_commands')) and not listed(cfg, 'approvers'):
