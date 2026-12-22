@@ -17,6 +17,6 @@ When `run.py confirm <item>` prints that no review by another session is on reco
 
 Type the head the helper read, never the newest one. Recording a review does not say that it was clean: open findings are a separate check of `confirm`.
 
-Never close the run's ledger to record a review. A review by the worker or a helper of it does not count, and neither does one recorded in the item's own ledger. A person can review in a session of their own through the `review` skill.
+Never close the run's ledger to record a review. A review by the worker or a helper of it does not count, and neither does one recorded in the item's own ledger or by a session in the item's record folder or checkout. A person can review in a session of their own through the `review` skill.
 
 Every turn of yours ends with a "Needs you" block, the decisions you wait on or "Needs you: nothing"; the Stop hook sends a turn without one back once.

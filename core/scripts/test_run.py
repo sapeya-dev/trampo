@@ -1502,7 +1502,8 @@ class Confirm(Case):
         self.confirmed(lambda ref, head: {'r1': {'refs': [ref, 'abc1234' + '0' * 33]}}, ': reviewed at abc1234, not at the head {head}')
 
     def test_a_review_by_the_worker_or_a_helper_it_started_does_not_count(self):
-        own = ": the review on record is by the item's own session or a helper of it"
+        own = (": the review on record is by the item's own session, a helper of it, or a session in the item's record folder or checkout: "
+               'review it from another folder')
         for name, given in {'binding': {'bound': 'W-1'}, 'sitting': {'sitting': 'w1-sitting'}, 'parent': {'start': {'parent': 'w1'}},
                             'spawn': {'sitting': 'helper'}, 'short id': {'sitting': '7c5dcf5d-aa'}}.items():
             with self.subTest(name):
