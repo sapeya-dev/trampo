@@ -6,6 +6,8 @@ import os
 import random
 import sys
 import time
+import types
+import subprocess
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -510,7 +512,7 @@ class PersonsSession(RecoveryWorld):
             agent.mark(self.bot, 'card-agent', 'opened', json.dumps({item: old} if old else {}))
             for controller in (f'c{old}', f'c{old}'):
                 notes = self.recover(controller=controller)[1]
-                self.assertTrue(any('let-go command' in n for n in notes), (old, notes))
+                self.assertTrue(any('command in the research line' in n for n in notes), (old, notes))
         self.assertEqual(len(self.sent()), sent)
         self.assertIn(item, agent.load(self.bot, 'card-agent', 'pool'))
         self.raw(worker(9, 'working'))
@@ -573,7 +575,7 @@ class PersonsSession(RecoveryWorld):
     def test_the_let_go_command_settles_a_cleared_session_and_the_items_next_worker_starts(self):
         item = self.start_one()
         self.raw({**worker(1, 'working'), 'sessionId': full(8)})
-        self.assertIn('let-go command', ' '.join(self.recover()[1]))
+        self.assertIn('command in the research line', ' '.join(self.recover()[1]))
         research = ' '.join(n.get('research', '') for f in agent.kept(self.bot).glob('agent-*.notices') for n in json.loads(f.read_text()).values())
         self.assertIn(f'let-go card-agent {item}', research)
         self.raw(person(1))
@@ -601,6 +603,99 @@ class PersonsSession(RecoveryWorld):
             self.assertEqual(outward.free_gone(self.bot, rows)[0], [])
         drop.assert_not_called()
 
+    def records(self, item):
+        return (agent.load(self.bot, 'card-agent', 'opened').get(item),
+                next((r.get('session') for _, r in claims.shared(self.bot) if r.get('kind') == 'worker' and r.get('item') == item), None))
+
+    def test_every_record_of_a_unit_names_its_last_launch_or_nothing(self):
+        cfg = agent.spec(self.bot, 'card-agent')
+        for printed, fails, rows, want in ((full(9), False, [], full(9)), ('launched', False, [], None), ('launched', True, [], None),
+                                           (full(9), True, [worker(1, 'working')], full(1)), (full(9), True, [person(1)], full(1))):
+            with self.subTest(printed=printed, fails=fails):
+                self.opened(self.a)
+                agent.record(self.bot, 'card-agent', self.a, full(1))
+                self.raw(worker(1, 'failed'))
+                seen = []
+
+                def launch(*a, **k):
+                    seen.append(self.records(self.a))
+                    self.raw(*rows)
+                    return subprocess.CompletedProcess([], int(fails), printed, '')
+                fake = types.SimpleNamespace(**{**vars(subprocess), 'run': launch})
+                pool = agent.load(self.bot, 'card-agent', 'pool')
+                with mock.patch.object(agent, 'subprocess', fake), mock.patch.object(agent, 'last_turn', lambda *a: ''), \
+                        mock.patch.object(agent, 'credentials_unproven', lambda ws: []):
+                    agent.resumed(self.bot, 'card-agent', cfg, self.a, full(1), pool, time.time())
+                self.assertEqual(seen[0], ('', None))
+                self.assertEqual(self.records(self.a), (want or '', want))
+
+    def test_a_resume_that_printed_no_id_is_not_resumed_again_beside_a_person(self):
+        self.opened(self.a)
+        (self.top / 'prints').write_text('launched\n')
+        self.raw(worker(1, 'failed'), person(9))
+        self.recover('c1')
+        self.assertEqual(len(self.launched.read_text().splitlines()), 1)
+        self.raw(person(5))
+        self.recover('c2')
+        agent.tick(self.bot, 'card-agent')
+        self.assertEqual(sum(l.startswith(self.a) for l in self.launched.read_text().splitlines()), 1)
+
+    def test_a_worker_held_back_by_a_controller_start_is_resumed_by_a_tick_without_a_controller(self):
+        for blocked in ([worker(1, 'failed'), person(1)], ['unread']):
+            with self.subTest(blocked):
+                for f in agent.kept(self.bot).glob('agent-*'):
+                    f.unlink()
+                self.launched.unlink(missing_ok=True)
+                self.opened(self.a)
+                run.slot_rows(self.lead, 'tracker', 'move', self.a, 'in', 'progress')
+                self.raw(*blocked)
+                self.recover('c1')
+                self.raw(worker(1, 'failed'))
+                agent.tick(self.bot, 'card-agent')
+                self.assertIn(f'{self.a} resume={full(1)}', self.launched.read_text())
+
+    def test_the_command_in_each_notice_settles_what_the_notice_is_about(self):
+        self.stopper()
+        cfg, now, item = agent.spec(self.bot, 'card-agent'), time.time(), self.a
+        cleared = {**worker(1, 'working'), 'sessionId': full(8)}
+        stop = lambda: agent.let_go(self.bot, 'card-agent', cfg, [item], now)
+        for old in ('launched', full(1)):
+            for name, act in (('stop', stop), ('recover', lambda: self.recover('x')),
+                              ('next', lambda: agent.start(self.bot, cfg, {}, item, now)),
+                              ('prompt', lambda: agent.prompts(self.bot, 'card-agent', cfg, {item: 'x'}, {}, now)),
+                              ('ended', lambda: (agent.settle(self.bot, 'card-agent', cfg, {}, now), stop()))):
+                if (name, old) == ('prompt', 'launched'):
+                    continue
+                with self.subTest(act=name, old=old):
+                    for f in agent.kept(self.bot).glob('agent-*'):
+                        f.unlink()
+                    self.opened(item)
+                    agent.mark(self.bot, 'card-agent', 'sessions', json.dumps({item: {'session': old}}))
+                    self.raw(cleared, person(9))
+                    act()
+                    said = [n['research'].split('`')[1] for f in agent.kept(self.bot).glob('agent-*.notices')
+                            for n in json.loads(f.read_text()).values() if 'command in the research line' in n['text']]
+                    self.assertEqual(len(said), 1)
+                    self.assertEqual(agent.main(said[0].replace('<workspace>', str(self.bot)).split()[1:]), 0, said)
+                    self.assertFalse(agent.begun(self.bot, 'card-agent', item))
+
+    def test_a_replaced_session_that_works_again_is_named_with_the_command_that_stops_it(self):
+        self.opened(self.a)
+        (self.top / 'prints').write_text(full(9))
+        self.raw(worker(1, 'failed'))
+        real = runtime.sessions
+
+        def listed(rt='claude'):
+            if self.launched.exists():
+                self.raw(worker(1, 'working'), worker(9, 'working'))
+            return real(rt)
+        with mock.patch.object(runtime, 'sessions', listed):
+            self.recover()
+        said = [n['research'].split('`')[1] for f in agent.kept(self.bot).glob('agent-*.notices') for n in json.loads(f.read_text()).values()]
+        self.assertEqual((said, self.stopped()), ([f'claude stop {full(1)}'], []))
+        subprocess.run(said[0].split(), check=True)
+        self.assertEqual(self.stopped(), [full(1)])
+
     def test_a_claim_is_not_released_while_a_person_has_its_holders_session_open(self):
         rec = {'kind': 'env', 'key': 'staging', 'item': self.a, 'copy': claims.copy_of(self.bot), 'session': full(1)}
         for want, rows in (('unclear', [worker(1, 'failed'), person(1)]), ('unclear', [person(1)]), ('gone', [worker(1, 'failed'), person(9)]),
@@ -616,7 +711,8 @@ class AnyList(StandIn):
     def setUp(self):
         super().setUp()
         self.yaml = self.bot / 'agents/card-agent.yaml'
-        self.yaml.write_text(self.yaml.read_text() + 'stop: agents/launch.sh\n')
+        self.yaml.write_text(self.yaml.read_text() + 'stop: agents/stop.sh\n')
+        (self.bot / 'agents/stop.sh').write_text('')
         self.reads, self.last, self.acts = [], [], []
         self.recorded = {self.items[0]: full(1), self.items[1]: full(2)}
 
@@ -628,19 +724,24 @@ class AnyList(StandIn):
                 self.acts.append(('stop', args[0], self.last))
             return '', ''
 
-        def program(ws, cfg, field, item, env=None):
-            self.acts.append((field, (env or {}).get('TRAMPO_RESUME') or self.recorded[item], self.last))
-            cfg['tail'] = [full(7)]
-            return self.rnd.random() < .7, full(7)
+        def program(cmd, *a, env=None, **k):
+            if not str(cmd[0]).startswith(str(self.bot / 'agents')):
+                return subprocess.run(cmd, *a, env=env, **k)
+            self.acts.append((Path(cmd[0]).stem, (env or {}).get('TRAMPO_RESUME') or self.recorded[cmd[-1]], self.last))
+            code, printed = self.launch(cmd[-1]) if cmd[0].endswith('launch.sh') else (0, '')
+            return subprocess.CompletedProcess(cmd, code, printed, '')
         for where, name, what in (
-                (runtime, 'call', call), (agent, 'program', program), (agent, 'tell', lambda *a, **k: True),
+                (runtime, 'call', call), (agent, 'subprocess', types.SimpleNamespace(**{**vars(subprocess), 'run': program})), (agent, 'tell', lambda *a, **k: True),
                 (agent, 'diary', lambda *a, **k: self.top / 'day'), (agent, 'credentials_unproven', lambda ws: []),
-                (agent, 'bound_tree', lambda *a: None), (agent.records, 'write', lambda *a: []), (claims, 'holding', lambda *a: None),
+                (agent, 'bound_tree', lambda *a: None), (agent.records, 'write', lambda *a: []),
                 (claims, 'update', lambda *a, **k: None), (claims, 'shared', lambda ws: self.held), (outward, 'undelivered', lambda *a: False),
                 (outward, 'unlock', lambda *a: None), (claims, 'drop', self.dropped), (claims, 'copy_of', lambda ws: 'here')):
             patch = mock.patch.object(where, name, what)
             patch.start()
             self.addCleanup(patch.stop)
+
+    def launch(self, item):
+        return int(self.rnd.random() > .7), full(7)
 
     def dropped(self, ws, names, message):
         self.acts += [('release', rec['session'], self.last) for name, rec in self.held if name in names]
@@ -706,6 +807,37 @@ class AnyList(StandIn):
                     self.assertEqual([r['state'] for r in rows if r.get('sessionId') == session], ['waiting'])
         self.assertGreater(done, self.CASES // 5)
         self.assertEqual(acted, set(range(5)))
+
+    def test_no_controller_start_acts_on_a_unit_while_a_person_has_the_session_its_last_launch_opened(self):
+        self.rnd, acts = random.Random(213), 0
+        item = self.items[0]
+        for case in range(self.CASES):
+            opened, self.recorded, self.acts, self.held = [full(1)], {item: full(1)}, [], []
+
+            def launch(unit):
+                nonlocal acts
+                shown = {s['sessionId'] for s in self.last if s['kind'] == 'interactive'}
+                self.assertNotIn(opened[-1], shown, (case, opened, self.last))
+                acts += 1
+                if self.rnd.random() < .7:
+                    opened.append(full(len(opened) + 20))
+                code = int(self.rnd.random() < .3)
+                return code, opened[-1] if self.rnd.random() < .4 else opened[-1][:8] if self.rnd.random() < .3 else 'launched'
+            self.launch = launch
+            for f in agent.kept(self.bot).glob('agent-*'):
+                f.unlink()
+            for suffix, value in (('sessions', {item: {'session': full(1)}}), ('pool', {item: agent.stamp(time.time())})):
+                agent.mark(self.bot, 'card-agent', suffix, json.dumps(value))
+            for controller in self.rnd.choices(('c1', 'c2', 'c3', None), k=4):
+                rows = lambda: [person(int(s[:8], 16)) if self.rnd.random() < .5 else
+                                worker(int(s[:8], 16), self.rnd.choice(('failed', 'failed', 'working', 'done'))) for s in opened[-2:]]
+                self.reads = [rows()] if self.rnd.random() < .9 else [[{}]]
+                if controller or 'recover' in agent.load(self.bot, 'card-agent', 'retry').values():
+                    agent.recover(self.bot, 'card-agent', controller)
+                pool = agent.load(self.bot, 'card-agent', 'pool')
+                if item not in pool and agent.start(self.bot, agent.spec(self.bot, 'card-agent'), pool, item, time.time())[0]:
+                    agent.mark(self.bot, 'card-agent', 'pool', json.dumps(pool))
+        self.assertGreater(acts, self.CASES // 3)
 
     def test_with_no_person_in_the_list_each_reader_answers_as_it_did_before(self):
         self.rnd = random.Random(212)

@@ -256,6 +256,8 @@ def update(ws, kind, key, item, **fields):
     for name in own(ws, kind, str(item), str(key)):
         f = Path(ws) / DIR / name
         rec = parsed(f.read_text(encoding='utf-8')) or {}
+        if all(rec.get(k) == v for k, v in fields.items()):
+            continue
         f.write_text(json.dumps({**rec, **fields}, indent=1, sort_keys=True) + '\n', encoding='utf-8')
         committed(ws, [f'{DIR}/{name}'], f'claim: {kind} {shown(key, 60)} for {shown(item, 60)}: {", ".join(fields)}')
 

@@ -329,6 +329,8 @@ def program(ws, cfg, field, item, env=None):
     prog = Path(ws) / str(cfg.get(field) or '')
     if not cfg.get(field) or not prog.is_file():
         return False, f'the agent definition names no {field} program in the workspace'
+    if field == 'launch':
+        record(ws, cfg['name'], item, None)  # a launch that fails or is cut off may still have opened a session
     r = subprocess.run([str(prog), '--', item], cwd=ws, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL,
                        env=env)
     if r.returncode == 0:
@@ -460,6 +462,9 @@ def begin(ws, name, now, dry=False):
             return cfg, 'paused'
         if not dry:
             release_held(ws, name, now)
+            opened = load(ws, name, 'opened')
+            for unit in set(load(ws, name, 'sessions')) - set(opened):  # started by an earlier version
+                record(ws, name, unit, recorded(ws, name, unit))
         return cfg, None
     if not dry and not told.exists() and notify(ws, name, 'stopped, and acts on nothing until a person repairs or removes the '
                                                           'saved state it cannot read. Removing it forgets what it held.',
@@ -513,21 +518,29 @@ def listed(ws):
 
 
 def recorded(ws, name, unit):
-    """The session of the unit's last recorded start, kept after its place and its claim are gone; '' when none was."""
+    """The session of the unit's last start or resume, kept after its place and its claim are gone; '' when it is not known."""
     opened = load(ws, name, 'opened')
-    return opened[unit] if unit in opened else claimed_session(ws, name, unit)
+    return opened[unit] if unit in opened else (load(ws, name, 'sessions').get(unit) or {}).get('session') or ''
+
+
+def record(ws, name, unit, session):
+    """The one writer of a unit's session, in `opened` and in its worker claim: unknown when it has not the shape of an id."""
+    session = session if runtime.is_id(session) else None
+    claims.update(ws, 'worker', f'item:{unit}', unit, session=session)
+    mark(ws, name, 'opened', json.dumps({**load(ws, name, 'opened'), unit: session or ''}))
 
 
 class Held(str):
     """The note of an act held back, which the next tick tries again."""
 
 
-def left(ws, name, unit, act, why, now, research=''):
+def left(ws, name, unit, act, why, now, research='', command=''):
     """Tell a person, once a day, that the unit's worker was left alone, why, and what settles it."""
     ends = 'Close that session and the agent goes on.' if why == runtime.OPEN else (
-        'Each tick tries again. If that worker is over, the let-go command in the research line settles it.')
+        'If that worker is over, the command in the research line settles it.')
     text = f'{unit}: {why}, so its worker was not {act}. {ends}'
-    tell(ws, name, [f'left:{act}:{unit}'], text, now, research=f'agent.py --ws <workspace> let-go {name} {unit}\n{research or ""}')
+    command = '' if why == runtime.OPEN else f"`{command or f'agent.py --ws <workspace> let-go {name} {unit}'}` "
+    tell(ws, name, [f'left:{act}:{unit}'], text, now, research=f'{command}(session: {research or "unknown"})')
     return Held(text)
 
 
@@ -551,7 +564,7 @@ def held_back(ws, name, unit, act, now, state=None):
 
 def begun(ws, name, unit):
     """Whether a start of the unit is on record, whatever id it left."""
-    return any(unit in load(ws, name, suffix) for suffix in ('opened', 'sessions', 'pool')) or bool(claimed_session(ws, name, unit))
+    return any(unit in load(ws, name, suffix) for suffix in ('opened', 'sessions', 'pool', 'retry'))
 
 
 def restart_held(ws, cfg, unit, now):
@@ -575,10 +588,8 @@ def spawned(ws, cfg, unit, said, now):
     name = cfg['name']
     row = runtime.find(listed(ws)[0], session) if session else None
     session = row['session'] if row else session
-    if runtime.is_id(session):
-        claims.update(ws, 'worker', f'item:{unit}', unit, session=session)
+    record(ws, name, unit, session)
     mark(ws, name, 'sessions', json.dumps({**load(ws, name, 'sessions'), unit: {'session': session, 'at': stamp(now)}}))
-    mark(ws, name, 'opened', json.dumps({**load(ws, name, 'opened'), unit: session if runtime.is_id(session) else ''}))
     diary(ws, name, cfg['kind'], now, 'spawn', refs=[unit], **({'worker': session} if session else {'note': 'session unknown'}))
 
 
@@ -714,8 +725,7 @@ def let_go(ws, name, cfg, units, now, skip=(), released=()):
         why = held_back(ws, name, unit, 'stopped', now)
         if why:
             notes.append(why)
-            if unit not in released:
-                retry[unit] = 'stop'
+            retry[unit] = 'stop'
             continue
         ok, said = program(ws, cfg, 'stop', unit)
         if ok:
@@ -738,21 +748,25 @@ def let_go_held(ws, name, item, now):
     answer, why, _, _ = judged(ws, name, item)
     if answer == 'no':
         return f'{item}: {why}: close it first'
-    if answer == 'unsure' and begun(ws, name, item):
-        measured(ws, name, cfg['kind'], item, now)
-        for suffix in ('opened', 'pool', 'launched', 'retry'):
-            mark(ws, name, suffix, json.dumps({u: v for u, v in load(ws, name, suffix).items() if u != item}))
-        claims.release(ws, item=item, kinds=('worker',))
-        return None, [f'{item}: its earlier worker is let go and was not stopped: if it still runs, stop it by hand']
-    if not any(k in held and not held[k]['cleared'] for k in (f'unread:{item}', f'unshared:{item}')):
+    unsure = answer == 'unsure' and begun(ws, name, item)
+    kept_back = any(k in held and not held[k]['cleared'] for k in (f'unread:{item}', f'unshared:{item}'))
+    if not unsure and not kept_back:
         return f'there is no hold on {shown(item, 60)} to let go'
-    tree = bound_tree(ws, item)
+    tree = bound_tree(ws, item) if kept_back else None
     n = unshared(tree) if tree else 0
     if n:
         return f'{item}: its checkout still holds {plural(n, "commit")} its upstream does not: share or drop them first'
     if n is None:
         return f'{item}: git cannot say what its checkout holds, so it is not let go'
-    wrote, notes = let_go(ws, name, cfg, [], now, released=(item,))
+    if unsure:
+        cfg['stop'] = None
+    wrote, notes = let_go(ws, name, cfg, [], now, released=(item,)) if kept_back else ([], [])
+    if unsure:
+        measured(ws, name, cfg['kind'], item, now)
+        for suffix in ('opened', 'pool', 'launched', 'retry'):
+            mark(ws, name, suffix, json.dumps({u: v for u, v in load(ws, name, suffix).items() if u != item}))
+        claims.release(ws, item=item, kinds=('worker',))
+        notes.append(f'{item}: its earlier worker is let go and was not stopped: if it still runs, stop it by hand')
     return None, notes
 
 
@@ -1470,7 +1484,7 @@ def tick(ws, name, now=None):
     if mine is None:
         return finish(ws, name, 'no-tracker', ['the tracker slot gave no answer: nothing is picked up this tick'])
     controller = os.environ.get('TRAMPO_CONTROLLER') or common.runtime_session_id()
-    start_notes = recover(ws, name, controller, now)[1] if controller else []
+    start_notes = recover(ws, name, controller, now)[1] if controller or 'recover' in load(ws, name, 'retry').values() else []
     pool, waits, notes, wrote, handed_units = load(ws, name, 'pool'), load(ws, name, 'waits'), start_notes, [], []
     for item, entry, said in heard(ws, name, list(pool), now):
         key, handed = str(said.get('key')), False
@@ -1617,8 +1631,7 @@ def prompts(ws, name, cfg, pool, waits, now):
     log and parked on its item, a blocker row of cause `prompt` and a `block` line in one step, and the worker is stopped. The
     item waits until a person fixes its brief. A blocked worker is no such wait: its last turn is read and told, and it is left
     running. A list that cannot be read changes nothing. (the notes, the ledger and record files written)"""
-    held = load(ws, name, 'sessions')
-    watched = {u: (held.get(u) or {}).get('session') for u in sorted(pool) if runtime.is_id((held.get(u) or {}).get('session'))}
+    watched = {u: recorded(ws, name, u) for u in sorted(pool) if runtime.is_id(recorded(ws, name, u))}
     if not watched:
         return [], []
     rt = runtime.of(worker_config(ws))
@@ -1668,12 +1681,6 @@ def run_cell(text):
     return run.cell(shown(text, ASK_CHARS))
 
 
-def claimed_session(ws, name, unit):
-    """The session id recorded for the unit's worker: its claim's, else the agent's own record of the launch."""
-    claim = claims.holding(ws, 'worker', f'item:{unit}', unit) or {}
-    return claim.get('session') or (load(ws, name, 'sessions').get(unit) or {}).get('session')
-
-
 def recovery_plan(ws, name):
     """{unit: (outcome, detail)} for each unit that holds a worker: `live` (its session runs), `finished` (the runtime says it
     is done), `resume` (stopped, or the list no longer names it), `held` (not an agent's to act on, detail why) or `unknown`
@@ -1684,7 +1691,7 @@ def recovery_plan(ws, name):
         return None
     plan = {}
     for unit in sorted(load(ws, name, 'pool')):
-        session = claimed_session(ws, name, unit)
+        session = recorded(ws, name, unit)
         report = Path(ws) / 'sessions' / unit / 'report.md'
         if not runtime.is_id(session):
             plan[unit] = ('unknown', 'finished' if report.is_file() and re.search(r'(?m)^Commit:', report.read_text(
@@ -1723,11 +1730,13 @@ def resumed(ws, name, cfg, unit, old, pool, now):
     if ok:
         spawned(ws, cfg, unit, out, now)
     else:
-        why = not_resumed(ws, name, unit, old, now)
-        if why:
-            return why
+        if any(runtime.named(r, old) and (r['who'] == 'person' or r['state'] in runtime.RUNNING) for r in listed(ws)[0] or []):
+            record(ws, name, unit, old)
+            return not_resumed(ws, name, unit, old, now)
         how = f'its resume failed ({shown(out, 120)}), a new worker started from its records'
         ok, out = start(ws, cfg, pool, unit, now, lane='item')
+        if isinstance(out, Held):
+            return out
         if not ok:
             pool.pop(unit, None)
             return f'{unit}: not resumed and no new worker started ({shown(out, 120)}); the next tick tries again'
@@ -1740,7 +1749,7 @@ def resumed(ws, name, cfg, unit, old, pool, now):
     if answer == 'yes' and replaced and before['state'] == 'working':
         answer, why = 'unsure', 'its old session works again beside the new one, and a person may have started it'
     if answer != 'yes':
-        how += f". {left(ws, name, unit, 'stopped after its resume', why, now, old)}"
+        how += f". {left(ws, name, unit, 'stopped after its resume', why, now, old, f'claude stop {old}')}"
     elif replaced and before['state'] in runtime.LIVE:
         runtime.stop(before['session'], runtime.of(worker_config(ws)))
         how += ', and the replaced session was stopped'
@@ -1755,11 +1764,13 @@ def recover(ws, name, controller, now=None):
     spec(ws, name)
     moved_once(ws)
     done = mark(ws, name, 'recovered')
-    retry, again = load(ws, name, 'retry'), done.exists() and done.read_text(encoding='utf-8') == str(controller)
+    retry, again = load(ws, name, 'retry'), not controller or done.exists() and done.read_text(encoding='utf-8') == str(controller)
     if again and 'recover' not in retry.values():
         return 'already-recovered', []
     plan = recovery_plan(ws, name)
     if plan is None:
+        if not again:
+            mark(ws, name, 'retry', json.dumps({**retry, **dict.fromkeys(load(ws, name, 'pool'), 'recover')}))
         return 'refused', [f'{NO_LIST} ({shown(listed(ws)[1], 120)}): recovery changed nothing']
     cfg, pool, notes = spec(ws, name), load(ws, name, 'pool'), []
     for unit, (outcome, detail) in plan.items():
@@ -1770,7 +1781,7 @@ def recover(ws, name, controller, now=None):
         if why:
             notes.append(why)
         elif outcome == 'held':
-            notes.append(left(ws, name, unit, 'resumed', detail, now, claimed_session(ws, name, unit)))
+            notes.append(left(ws, name, unit, 'resumed', detail, now, recorded(ws, name, unit)))
         elif outcome == 'resume':
             notes.append(resumed(ws, name, cfg, unit, detail, pool, now))
         elif outcome == 'unknown' and detail == 'new':
@@ -1782,7 +1793,8 @@ def recover(ws, name, controller, now=None):
             retry[unit] = 'recover'
     mark(ws, name, 'retry', json.dumps({u: act for u, act in retry.items() if act == 'stop' or u in pool}))
     mark(ws, name, 'pool', json.dumps(pool))
-    mark(ws, name, 'recovered', str(controller))
+    if controller:
+        mark(ws, name, 'recovered', str(controller))
     return 'recovered', notes
 
 
