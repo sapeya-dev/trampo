@@ -327,6 +327,9 @@ def apply(run, batch):
             line = f'{stamp()} {item} {was} -> {to}  {why}'
             if len(line) > LOG_CAP:
                 raise Refused(f'{where}: a phase line is at most {LOG_CAP} characters; the detail belongs in the item\'s record')
+            old = to in LADDER[LADDER.index('Ready'):LADDER.index('Merged')] and outward.old_proof(run.ws, item)
+            if old:
+                raise Refused(f'{where}: {item} does not move to {to}: {old}')
             if to == 'Ready for release' and gated:
                 review = ledger.get(item, {}).get('review')
                 import event
@@ -1380,6 +1383,8 @@ def confirm(run, item):
         lacks.append('the report names no commit id')
     if re.search(r'\bNOT PROVEN\b', said):
         lacks.append('the report holds an acceptance point marked NOT PROVEN')
+    old = outward.old_proof(run.ws, item)
+    lacks += [old] if old else []
     wrote = {e.get('sid') for e in events if e.get('ev') == 'start' and e.get('subject') == item}
     shown = {e.get('sid') for e in events} | {e.get('worker') for e in events if e.get('ev') == 'spawn'}
     for point, rest in SEEN_POINT.findall(said):
@@ -1429,6 +1434,10 @@ def follow(run):
         if rows is None:
             said.append(f'{item}: the tracker slot did not answer; ask a person to set it to "{want}"')
         elif rows and want and rows[0].get('state') != want and rows[0].get('state') != 'done':
+            old = LADDER.index(phase) >= LADDER.index('Ready') and outward.old_proof(run.ws, item)
+            if old:
+                said.append(f'{item}: stays at {rows[0].get("state")}: {old}')
+                continue
             moved = slot_rows(run.ws, 'tracker', 'move', item, *want.split())
             said.append(f'{item}: {rows[0].get("state")} -> {want}' if moved else f'{item}: the tracker refused "{want}"')
     return said

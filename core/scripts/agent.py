@@ -1687,7 +1687,8 @@ def handed_over(ws, name, cfg, item, pool, waits, notes, now, wrote):
             notes += more
             wrote += files
     if word in ('failed', 'nothing'):
-        tell(ws, name, [f'handover:{item}:{said[-1]}'], f'{item}: the worker\'s handover went nowhere, and nothing it left went out.', now,
+        held = f":{sent['held']}" if word == 'nothing' and sent.get('held') else ''
+        tell(ws, name, [f'handover:{item}:{said[-1]}{held}'], f'{item}: the worker\'s handover went nowhere, and nothing it left went out.', now,
              every=float('inf'), research=said[-1])
     else:
         del pool[item]

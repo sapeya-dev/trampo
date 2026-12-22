@@ -261,8 +261,9 @@ def undelivered(ws, item):
     whose digest or name is not yet in the tick's record. Unread when the files or the record cannot be read."""
     files, (_, done) = handed(ws, item), progress(ws)
     mine = done.get(item) or {}
+    final = final_proof(files['proof']) is not None and digest(files['proof'])
     return any((files['ask'] is not None and digest(files['ask']) != mine.get('ask'),
-                final_proof(files['proof']) is not None and digest(files['proof']) != mine.get('proof'),
+                final and final != mine.get('proof') and not proof_gap(mine, final),
                 bool(files['commit']) and files['commit'] != mine.get('commit')))
 
 
@@ -419,6 +420,26 @@ def progress(ws):
     return f, held if isinstance(held, dict) else {}
 
 
+def proof_gap(mine, proof):
+    """Why the proof with this digest does not cover the item's newest shared commit in this round, or None when it does."""
+    proofs = mine.get('proofs') or {}
+    if proof not in proofs:
+        return 'no record says which commit it was posted for' if proof == mine.get('proof') else None
+    if mine.get('commit') not in (None, proofs[proof]):
+        return f"it was first handed over with {proofs[proof] or 'no commit'}, and {mine['commit']} is the newest shared commit"
+    return 'its work area was claimed again after it was posted' if proof == mine.get('proof') and mine.get('claimed') else None
+
+
+def old_proof(ws, item):
+    """Why the item may not count as ready on the proof posted on it, or None. A claim alone changes nothing it proved."""
+    try:
+        mine = progress(ws)[1].get(item) or {}
+    except Unread as e:
+        return str(e)
+    gap = mine.get('proof') and proof_gap({**mine, 'claimed': False}, mine['proof'])
+    return f'the proof on the item does not cover its newest shared commit: {gap}; its worker writes it anew' if gap else None
+
+
 def kept_copy(ws, item, kind, text):
     """The text a slot is given, copied out of the worker's reach first, so it cannot be swapped once checked."""
     import agent
@@ -434,14 +455,15 @@ def deliver(ws, item, holder, tracker, now=None, sent=None, say=lambda line: Non
       asked     its question went to a person (value: the ask key); the item waits and holds no claim
       waiting   its work area, or its commit's test environment, is held by another item (value: that item); try again
                 later
-      ready     its final proof is on the item, posted while the item held the lock with its commit deployed; its claims
-                are released
+      ready     its final proof is on the item and covers its newest shared commit (proof_gap), posted while the item held
+                the lock with that commit deployed; its claims are released
       continue  its work area is claimed and nothing went out, or its commit is shared and deployed now, under the lock
                 (value: the review); its worker goes on
       nothing   it handed nothing new
       failed    an act failed, and the notes say which; nothing after it was done
-    `sent`, when given, is filled with the commit this call validated, for the caller's own steps. `say(line)` hears what
-    goes out and where, before each act that leaves the workspace."""
+    `sent`, when given, is filled for the caller's own steps with the commit this call validated, and with `held`, one value
+    for each proof and reason it was not posted for. `say(line)` hears what goes out and where, before each act that leaves
+    the workspace."""
     import agent
     import run
     try:
@@ -454,6 +476,27 @@ def deliver(ws, item, holder, tracker, now=None, sent=None, say=lambda line: Non
     def save():
         store.parent.mkdir(parents=True, exist_ok=True)
         store.write_text(json.dumps(done, indent=1, sort_keys=True), encoding='utf-8')
+
+    commit, proof = files['commit'], final_proof(files['proof'])
+    text = None if files['proof'] is None else digest(files['proof'])
+    on_item, held, fresh = text is not None and text == mine.get('proof'), [], False
+    if text is not None and not on_item and text not in mine.get('proofs', {}):
+        posted = {d: c for d, c in mine.get('proofs', {}).items() if d == mine.get('proof')}
+        mine['proofs'] = {**posted, text: commit or mine.get('commit')}
+        save()
+
+    def hold(why):
+        """The output says each time why the proof waits. The worker's record says it once for each text and reason."""
+        nonlocal fresh
+        held.append(f'{item}: {why}')
+        notes.append(held[-1])
+        key = digest(text + why)
+        if sent is not None:
+            sent['held'] = key
+        if mine.get('held') != key:
+            fresh, mine['held'] = True, key
+            save()
+            noted(ws, item, why)
 
     if files['ask'] is not None and digest(files['ask']) != mine.get('ask'):
         parked, said = park_check(ws, files['ask'], item, agent.listed(ws)[0])
@@ -502,20 +545,15 @@ def deliver(ws, item, holder, tracker, now=None, sent=None, say=lambda line: Non
             noted(ws, item, f'the work area {where} is yours: edit there and nowhere else')
             notes.append(f'{item}: claimed the work area {where}')
             granted = True
-    commit, cfg = files['commit'], run.worker_config(ws)
+            if mine.get('proof'):
+                mine['claimed'] = True
+                save()
+    cfg = run.worker_config(ws)
     if sent is not None:
         sent['commit'] = commit
-    on_item = files['proof'] is not None and digest(files['proof']) == mine.get('proof')
-    proof, held, fresh = final_proof(files['proof']), [], False
-    if files['proof'] is not None and not on_item and proof is None:
-        why = (f'its proof is not posted: the last line of sessions/{item}/{PROOF} is not `{FINAL}`, which its worker adds '
-               'once nothing in it will change')
-        held, fresh = [f'{item}: {why}'], mine.get('held') != digest(files['proof'])
-        if fresh:
-            mine['held'] = digest(files['proof'])
-            save()
-            noted(ws, item, why)
-    notes += held
+    if text is not None and not on_item and proof is None:
+        hold(f'its proof is not posted: the last line of sessions/{item}/{PROOF} is not `{FINAL}`, which its worker adds '
+             'once nothing in it will change')
     if granted:
         left = [f'its commit {commit}'] if commit and commit != mine.get('commit') else []
         left += ['its final proof'] if proof is not None and not on_item else []
@@ -524,7 +562,6 @@ def deliver(ws, item, holder, tracker, now=None, sent=None, say=lambda line: Non
             noted(ws, item, why)
             notes.append(f'{item}: {why}')
         return 'continue', mine.get('review'), notes
-    posting = on_item or proof is not None
     if commit and mine.get('commit') != commit:
         team, repository = approval.approved_config(ws), ()
         if len(common.listed(team, 'repositories')) > 1:
@@ -550,6 +587,11 @@ def deliver(ws, item, holder, tracker, now=None, sent=None, say=lambda line: Non
         notes.append(f'{item}: shared {commit}' + (f', {said}' if said else '') if ok else
                      f'{item}: run: publish names no program, so {commit} is not shared: a person shares it')
         noted(ws, item, notes[-1].split(': ', 1)[1])
+    posting = on_item or proof is not None
+    gap = posting and proof_gap(mine, text)
+    if gap:
+        posting = False
+        hold(f'its proof does not count for this round: {gap}, so its worker writes it anew, `{FINAL}` as its last line')
     env = str(cfg.get('test_env') or '').strip()
     if str(cfg.get('deploy') or '').strip() and (commit or posting):
         if not NAME.fullmatch(env):
@@ -571,7 +613,7 @@ def deliver(ws, item, holder, tracker, now=None, sent=None, say=lambda line: Non
             noted(ws, item, f'deployed {commit} to {env}, holding its lock; undo: {said or "not given"}')
             notes.append(f'{item}: deployed {commit} to {env}')
             if posting and not on_item:
-                notes.append(f'{item}: its proof is not posted: {commit} was only just deployed, so its worker checks it there first')
+                hold(f'its proof is not posted: {commit} was only just deployed, so its worker checks it there first')
             return 'continue', mine.get('review'), notes
     if posting:
         if not on_item:
@@ -579,9 +621,10 @@ def deliver(ws, item, holder, tracker, now=None, sent=None, say=lambda line: Non
             rows, why = tracker('comment', kept_copy(ws, item, 'proof', proof))
             if why:
                 return 'failed', None, notes + [f'{item}: its proof was not posted: {why}']
-            mine['proof'] = digest(files['proof'])
+            mine['proof'] = text
+            mine.pop('claimed', None)
             save()
             noted(ws, item, 'proof posted on the item')
         release(ws, item=item)
-        return 'ready', mine.get('review'), notes + [f'{item}: proof posted']
+        return 'ready', mine.get('review'), notes + [f"{item}: {'its proof is on the item already' if on_item else 'proof posted'}"]
     return ('continue' if fresh or notes != held else 'nothing'), mine.get('review'), notes or [f'{item}: handed over nothing new']
