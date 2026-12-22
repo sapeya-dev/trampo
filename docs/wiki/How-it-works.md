@@ -131,8 +131,18 @@ flowchart TD
 
 Each person works in their own clone. A session commits only the paths it wrote and shares them through
 `core/scripts/sync.py`, which replays local commits onto the team branch in a throwaway worktree. The checkout
-itself is never pulled, stashed or rebased. A local commit whose every change origin already holds is not sent again.
-One the script cannot check is replayed.
+itself is never pulled, stashed or rebased. Before the push, every local commit has been replayed, or was
+skipped and is named because the team's copy already has it or replaying it changes nothing. A commit that git cannot
+replay stops the sync, which names it, says why and leaves the branch as it was. The sync at a session start runs in the
+background with no time limit. It sets such a commit aside, names it and shares the rest, and stops only when git fails
+for every commit: it then names the first one, and all of them stay on the branch. When a sync stopped and
+asked, `--continue` keeps what a person did in the folder it named: it takes over what they added or committed, and stops
+and names the files when something there is in no commit. What a killed sync left half done, it does again. It resets or
+removes a folder only when that is provably its own replay; otherwise it touches nothing and says what to type.
+`--abort` drops the replay and every conflict settled in it. The sync at a session start does not wait for a person there:
+when such a folder is no longer provably its own (the workspace was moved, or a cleaner deleted files in it), it leaves
+the folder as it is and replays the local commits in a new one. The next session start names the old folder once, because
+a conflict settled there is not in the new replay. It also says when the last sync did not finish, and why.
 
 The stop hook holds a turn that leaves its own files, its session ledger or a file one of its shell commands wrote
 uncommitted or unshared, and names each. A session start syncs in the background and installs git's hooks in the workspace

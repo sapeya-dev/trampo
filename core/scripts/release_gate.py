@@ -311,9 +311,11 @@ def evidence(ws, item, head, review, now=None):
 def decide(ws, item, head, repo=None, now=None):
     """{'release', 'waits', 'warnings', 'colour', 'failed'}: whether the item at `head` may go out, and what a person is
     waiting on when it may not. A failed Green check raises the item to Amber in its release record."""
+    import outward
     rec = load(ws, item)
     colour = colours.effective(colours.load(ws, item))[1]
-    waits, warnings, failed = [], [], []
+    old, warnings, failed = outward.old_proof(ws, item), [], []
+    waits = [f"{old}, and `run.py publish {item}`, or its agent's hand-over, posts it"] if old else []
     if colour == 'green':
         seen = rec['evidence']
         if not seen or seen['head'] != head:

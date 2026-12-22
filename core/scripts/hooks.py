@@ -2150,8 +2150,15 @@ def start(data):
     rows = stranded.read_text(encoding='utf-8', errors='replace').splitlines() if stranded.is_file() else []
     if rows:
         ref = common.git(ws, 'for-each-ref', '--sort=-refname', '--count=1', '--format=%(refname)', 'refs/sync/stranded/')[1]
-        said.append(f"Trampo sync: {len(rows)} local commit(s) conflicted with origin's branch on the last sync and were set "
-                    f'aside, not lost; tell the person. Inspect: git log --oneline {common.team_ref(ws)}..{ref} (list: {stranded})')
+        said.append(f"Trampo sync: {len(rows)} local commit(s) could not be replayed onto origin's branch on the last sync "
+                    f'and were set aside, not lost; tell the person. Inspect: git log --oneline {common.team_ref(ws)}..{ref} (list: {stranded})')
+    for kind in () if spawned(data) else ('left', 'failed'):
+        note = Path(common_dir) / f'trampo-sync-{kind}.txt'
+        try:
+            # moved before it is read, so of two sessions that start at once one says it
+            said.append(note.replace(note.with_suffix('.said')).read_text(encoding='utf-8', errors='replace').strip())
+        except OSError:
+            continue
     # a spawned worker does not sync: whoever spawned it does
     if not spawned(data) and hook_mode(ws, 'session-sync') != 'off':
         detach([sys.executable, '-B', str(SYNC_SCRIPT), str(ws), '--session'], Path(common_dir) / 'trampo-session-sync.log')

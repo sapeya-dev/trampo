@@ -36,7 +36,7 @@ import records
 import severity
 import slot
 from agent import (DAY, KNOWN, NOT_A_PASS, answered, begin, day_file, day_ledger, diary, findings_answer, findings_probe, finish, item_rows,
-                   items_agent, known_issue, load, mark, measured, not_an_approver, OUTSIDE_BRIEF, outside, places, pool_sizes, question, replies, room, shaped, share, stamp, start, tell,
+                   items_agent, known_issue, load, mark, measured, not_an_approver, OUTSIDE_BRIEF, outside, places, pool_sizes, prune, question, replies, room, shaped, share, stamp, start, tell,
                    told_until, unranked, when, settle)
 from run import collides
 from untrusted import read_held, shown, walked
@@ -972,6 +972,7 @@ def tick(ws, name, now=None):
         notes.append(f"{plural(waits, 'listed finding', 'waits', 'wait')}, {plural(max(free, 0), 'place')} free")
     closed = settle(ws, name, cfg, {**asleep['pool'], **pool}, now)
     mark(ws, name, 'pool', json.dumps({**asleep['pool'], **pool}))
+    prune(ws, name, lambda unit: unit not in listed | away)
     mark(ws, name, 'seen', json.dumps({**asleep['seen'], **seen}))
     mark(ws, name, 'proofs', json.dumps({**asleep['proofs'], **done}))
     files, said = outside(ws, name, cfg, sorted(set(done) - before), now)

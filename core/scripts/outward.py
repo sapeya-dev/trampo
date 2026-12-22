@@ -287,7 +287,7 @@ def free_gone(ws, rows, dry=False):
     be read changes nothing. A worker's own place in the pool is the agents' recovery's, not this sweep's."""
     if rows is None:
         return [], []
-    order, lines, unclear, gone = claims.shared(ws), [], [], []
+    order, unclear, gone = claims.shared(ws), [], []
     for name, rec in order:
         if rec.get('kind') == 'worker':
             continue
@@ -300,16 +300,20 @@ def free_gone(ws, rows, dry=False):
             except Unread:
                 state = 'unclear'
         if state == 'gone':
-            gone.append((name, rec))
-            lines.append(f"the claim on {what} for {item} was held by a session that is gone or ended: "
-                         f"{'it would be released' if dry else 'released'}.")
+            gone.append((name, rec, f"the claim on {what} for {item} was held by a session that is gone or ended: "
+                                    f"{'it would be released' if dry else 'released'}."))
         elif state == 'unclear':
-            unclear.append((f'holder:{name}', f"the claim on {what} for {item} has a holder whose session state is unclear. "
-                                              'Nothing breaks it: a person checks the holder and releases it.'))
+            unclear.append((f'holder:{name}', f"the claim on {what} for {item} has a holder whose session a person has open or whose "
+                                              'state is unclear. Nothing breaks it: a person checks the holder and releases it.'))
     if gone and not dry:
-        claims.drop(ws, [n for n, _ in gone], 'claims released: their holders are gone')
+        import agent
+        rows = agent.listed(ws)[0]
+        gone = [g for g in gone if claims.holder_state(ws, g[1], rows, order) == 'gone']
+    lines = [line for *_, line in gone]
+    if gone and not dry:
+        claims.drop(ws, [n for n, *_ in gone], 'claims released: their holders are gone')
         unlock(ws, lambda lock: any(r.get('kind') == 'env' and r.get('key') == lock['env'] and r.get('item') == lock.get('item')
-                                    for _, r in gone))
+                                    for _, r, _ in gone))
     return lines, unclear
 
 
