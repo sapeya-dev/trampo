@@ -930,10 +930,6 @@ def refused_entry(key, n, why):
     return f'run: {key}, entry {n}, {why}: no worker starts until a person fixes it'
 
 
-# the lists under run: that hold a worker back: an item lost from one leaves it less guarded than the team believes
-GUARD_LISTS = ('credential_dirs', 'credential_env', 'denied_env', 'forbidden_domains', 'outward_tools', 'probe_must_fail', 'probe_must_pass')
-
-
 def credential_env(cfg):
     """(the variables every worker starts with, the lines under run: credential_env that are not NAME=value)."""
     env, bad = {}, []
@@ -998,7 +994,7 @@ def team_problems(cfg):
     """What in the team's worker settings no worker may start under. The one check dispatch, an agent's start and the
     health check share."""
     env, bad = credential_env(cfg)
-    for key in GUARD_LISTS:
+    for key in common.GUARD_LISTS:
         bad += [refused_entry(key, n, 'is not filled in') for n, v in common.entries(cfg, key) if not v]
         if cfg.get(key) is not None and not isinstance(cfg[key], list):
             bad.append(f'run: {key} is not a list, one "- item" per line ([] for none): no worker starts until a person fixes it')
@@ -1016,7 +1012,9 @@ def credentials_unproven(ws):
     workspace with the worker's credential environment: a must-pass one exits 0, a must-fail one exits non-zero, and
     one that cannot run proves neither."""
     cfg = worker_config(ws)
-    bad = team_problems(cfg)
+    agreed, here = approval.approved_text(ws, 'workspace.yaml'), Path(ws) / 'workspace.yaml'
+    same = here.is_file() and here.read_text(encoding='utf-8').strip() == agreed.strip()
+    bad = common.unplaced(agreed, '' if same else " as the team's branch holds it (the copy here differs: share the fix)") + team_problems(cfg)
     if bad:
         return bad
     env = {**os.environ, **credential_env(cfg)[0]}

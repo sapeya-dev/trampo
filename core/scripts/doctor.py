@@ -622,6 +622,7 @@ def check(ws, rebuild=False):
     fails += check_reviews(ws, events, files)
     fails += check_improvements(ws, files)
     import run
+    fails += common.unplaced((ws / 'workspace.yaml').read_text(encoding='utf-8'))
     fails += run.team_problems(cfg.get('run') if isinstance(cfg.get('run'), dict) else {})
     try:
         run.worker_model(cfg)

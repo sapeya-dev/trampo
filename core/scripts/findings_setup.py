@@ -149,8 +149,12 @@ def rules_of(text, problems):
 
 def parse(text):
     """(setup, []) when the text passes every check, else (None, every reason it cannot be used)."""
-    head = common.parse_yaml(text)
+    aside = []
+    head = common.parse_yaml(text, aside)
     problems = [f'it has no {k}:' for k in NEEDED if head.get(k) in (None, '')]
+    # entries() reads what is indented under these two, and tells what is wrong there
+    problems += [f'line {n} fits nothing above it or names a setting again' for n, block in aside
+                 if block not in ('rules', 'protect') or not text.splitlines()[n - 1].startswith(' ')]
     problems += [f"{shown(k, 40)!r} is not a key of a setup: one of {', '.join(KEYS)}" for k in head if k not in KEYS]
     rules = rules_of(text, problems)
     protect = [tests(e, 'a protect condition', problems) for e in entries(text, 'protect', problems)]
