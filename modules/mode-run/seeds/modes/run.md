@@ -50,7 +50,9 @@ move to Ready on a proof older than the commit. It writes what it did to `sessio
 List the sessions, and run `run.py state`. A worker that dies writes no event and ends no wait, so never wait on the
 ledger alone: `state` marks an item whose worker the runtime lists as ended with its record left open, and prints the
 command that parks the item, with its open question as a blocker. Run it, then dispatch the item again into the same
-worktree, where the old worker's work still is. When it prints no such command, a worker may still run: do what it
+worktree, where the old worker's work still is. `state` also writes one `spawn` line in the run's ledger for each worker
+that ended, with the model and effort it really used (`unknown` when its transcript does not say), and `confirm` does so
+for an item that passes; a worker continued after that gets no second line. When it prints no such command, a worker may still run: do what it
 names, and put what only a person can do to the person. Read the phase log. Read each worker's report, and `run.py publish` each one that handed something
 over. Read the items from the tracker. Sweep the open review requests in a helper that returns a digest. Update the register and dispatch what is now free. When nothing is free and nothing changed, the tick is over: do not poll by hand, the background wait wakes you.
 

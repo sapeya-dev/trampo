@@ -448,7 +448,7 @@ class Schema(unittest.TestCase):
         for field, want in (('ev', (*event.EVS, *event.OWN_WRITER)), ('cause', event.CAUSES), ('ask', event.ASKS),
                             ('source', event.SOURCES), ('prior', event.PRIORS), ('outcome', event.OUTCOMES),
                             ('prompt_origin', hooks.PROMPT_CLASSES), ('verdict', event.FINDING_VERDICTS),
-                            ('rank', severity.RANKS), ('ask_kind', event.ASK_KINDS)):
+                            ('rank', severity.RANKS), ('ask_kind', event.ASK_KINDS), ('effort', event.EFFORTS)):
             self.assertEqual(props[field]['enum'], list(want), field)
 
 

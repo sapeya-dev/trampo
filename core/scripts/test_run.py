@@ -907,6 +907,9 @@ def sid(n):
     return f'{n:08x}-0000-4000-8000-0000000000a1'
 
 
+OPUS = 'claude-opus-5-6'
+
+
 class DeadWorker(DispatchWorld):
     """An item whose worker is gone is given a new one, and one whose worker may still run never is."""
 
@@ -975,6 +978,85 @@ class DeadWorker(DispatchWorld):
         r = subprocess.run(command, shell=True, capture_output=True, text=True, cwd=self.tmp.name)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(run.Run(self.ws, 'export').phases()['W-1'], 'parked')
+
+    def says(self, n, *replies, **more):
+        """The transcript of session n as the runtime writes it: one assistant line per (model, effort)."""
+        f = Path(self.tmp.name) / f'{sid(n)}.jsonl'
+        f.write_text(''.join(json.dumps({'type': 'assistant', **({'effort': effort} if effort else {}), **more,
+                                         'message': {'id': f'm{i}', 'model': model}}) + '\n' for i, (model, effort) in enumerate(replies)))
+        common.pin_transcript(sid(n), str(f))
+
+    def spawns(self):
+        return [(e['subject'], e['worker'], e['model'], e['effort'], e.get('note')) for e in common.load_events(self.ws)[0] if e['ev'] == 'spawn']
+
+    def test_a_worker_that_ended_gets_one_spawn_line_with_what_it_really_used(self):
+        common.append(self.ws, 'lead', {'kind': 'run', 'ev': 'start', 'subject': 'export'})
+        self.coding(1)
+        self.listed((1, 'busy'))
+        self.says(1, (OPUS, 'high'))
+        self.cmd('state')
+        self.assertEqual(self.spawns(), [])
+        self.listed((1, 'done'))
+        self.assertIn(f'W-1: worker {sid(1)} ran on {OPUS} at high', self.cmd('state'))
+        self.assertEqual(self.spawns(), [('W-1', sid(1), OPUS, 'high', None)])
+        self.says(1, ('claude-sonnet-5-6', 'low'))
+        self.prompt(1)
+        self.cmd('state', 'W-1')
+        self.assertEqual(len(self.spawns()), 1)
+        self.prompt(2)
+        self.says(2, (OPUS, 'medium'))
+        self.listed((1, 'done'), (2, 'stopped'))
+        self.cmd('state')
+        self.assertEqual([s[1] for s in self.spawns()], [sid(1), sid(2)])
+        line = [e for e in common.load_events(self.ws)[0] if e['ev'] == 'spawn'][0]
+        self.assertEqual((line['sid'], line['kind'], line['bound'], 'outcome' in line), ('lead', 'run', '', False))
+        self.assertEqual(common.ledger_kind(common.session_events(self.ws, 'lead')), 'run')
+
+    def test_what_a_transcript_does_not_say_is_unknown_and_never_the_value_asked_for(self):
+        common.append(self.ws, 'lead', {'kind': 'run', 'ev': 'start', 'subject': 'export'})
+        self.coding(1, 2, 3, 4, 5)
+        self.says(1, (OPUS, None))
+        self.says(2, ('<synthetic>', None))
+        self.says(3, (OPUS, 'medium'), isSidechain=True)
+        self.says(4, ('x; rm', 'heroic'))
+        self.listed(*((n, 'done') for n in range(1, 6)))
+        self.cmd('state')
+        self.assertEqual({s[1]: s[2:4] for s in self.spawns()}, {
+            sid(1): (OPUS, 'unknown'), **{sid(n): ('unknown', 'unknown') for n in (2, 3, 4, 5)}})
+
+    def test_a_change_in_the_middle_is_in_the_note_and_the_fields_say_what_most_replies_used(self):
+        common.append(self.ws, 'lead', {'kind': 'run', 'ev': 'start', 'subject': 'export'})
+        self.coding(1)
+        self.says(1, ('claude-opus-5-5', 'medium'), (OPUS, 'medium'), (OPUS, 'medium'), (OPUS, 'high'))
+        self.listed((1, 'done'))
+        self.cmd('state')
+        self.assertEqual(self.spawns(), [('W-1', sid(1), OPUS, 'medium', f'also claude-opus-5-5 at medium, {OPUS} at high')])
+
+    def test_nothing_is_written_while_it_cannot_be_told_that_a_worker_ended(self):
+        self.coding(1)
+        self.says(1, (OPUS, 'medium'))
+        self.listed((1, 'done'))
+        self.assertIn('no ledger is open for the run', self.cmd('state'))
+        common.append(self.ws, 'lead', {'kind': 'run', 'ev': 'start', 'subject': 'export'})
+        self.rows = None
+        self.cmd('state')
+        self.listed(self.row(1, 'done', pid=7))
+        self.cmd('state')
+        self.says(1)
+        self.listed()
+        self.cmd('state')
+        with mock.patch.dict(os.environ, {run.WORKER_ENV: 'W-1'}):
+            self.listed((1, 'done'))
+            self.cmd('state')
+        self.assertEqual(self.spawns(), [])
+
+    def test_a_worker_no_longer_listed_is_recorded_from_its_transcript(self):
+        common.append(self.ws, 'lead', {'kind': 'run', 'ev': 'start', 'subject': 'export'})
+        self.coding(1)
+        self.says(1, (OPUS, 'medium'))
+        self.listed()
+        self.cmd('state')
+        self.assertEqual(self.spawns(), [('W-1', sid(1), OPUS, 'medium', None)])
 
     def test_a_planted_workspace_file_neither_takes_nor_hides_the_mark_of_a_worker(self):
         self.go()
@@ -1715,6 +1797,23 @@ class Confirm(Case):
             out = self.cmd('confirm', 'W-1', status=1 if said else 0)
             self.assertNotIn('only by the session that wrote it', out)
             self.assertTrue(said is None or said in out, out)
+
+    def test_confirm_records_the_worker_and_its_spawn_line_never_makes_it_a_second_pair_of_eyes(self):
+        point = 'Acceptance 2: PROVEN, the button shows. Evidence: screenshot a.png. Console errors: 0. Seen by: {}.\n'
+        ref = self.reviewed('Committed 3f9c2ab on w-1-export.\n')
+        self.slot('code-host', 'sim-check', ref, 'build', 'passed')
+        self.review_finished(ref)
+        common.append(self.ws, 'lead', {'kind': 'run', 'ev': 'start', 'subject': 'export'})
+        for item in ('W-1', 'W-2'):
+            common.write_record(run.worker_marks(self.ws, item) / f'{item}-worker', '{}')
+        self.assertIn('W-1: worker W-1-worker ran on unknown at unknown', self.cmd('confirm', 'W-1'))
+        self.cmd('confirm', 'W-1')
+        self.assertEqual([e['worker'] for e in common.load_events(self.ws)[0] if e['ev'] == 'spawn' and e['kind'] == 'run'], ['W-1-worker'])
+        common.append(self.ws, 'lead', {'kind': 'run', 'ev': 'spawn', 'subject': 'W-2', 'worker': 'W-2-worker'})
+        report = self.ws / 'sessions/W-1/report.md'
+        for seer, said in (('W-1-worker', 'proven only by the session that wrote it'), ('W-2-worker', 'a session the records do not show')):
+            report.write_text('Committed 3f9c2ab on w-1-export.\n' + point.format(seer))
+            self.assertIn(said, self.cmd('confirm', 'W-1', status=1))
 
     def test_once_qa_passed_confirm_promotes_the_system_facts_the_worker_staged(self):
         (self.ws / 'runbooks/systems').mkdir(parents=True)
