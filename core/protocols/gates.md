@@ -199,6 +199,12 @@ name does not say its effect is made strong by listing its name under `strong_ga
   Two merges are asked about although git makes them without a conflict: one that combines both sides' lines into a text
   neither had, and one that would drop a change of the team's that git does not see. Git compares the files at the split
   and now, so it misses a change the team made and took back, made on both sides, or chose in a merge with a yes.
+
+  A merge yes is used once for each review it names, by the message's hash or the reply's id, whatever time its record
+  carries: a merge does not read the transcript, so the time proves nothing there. The same words typed again are no new
+  yes for that review, whoever types them: the approver types it in other words, such as with the full head commit. A
+  record made by hand still opens a merge: one with an invented hash or none, or a copy under the id of the line that
+  records the use, which hides that use.
 - **storage: files.** The file changes only through `event.py journal --approval proposals/<file>.md`, after an
   approver said yes to that proposal by name; the proposal lists the file under `target:`. The health check fails a
   control file written any other way.
