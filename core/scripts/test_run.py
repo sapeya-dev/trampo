@@ -22,6 +22,7 @@ import event  # noqa: E402
 import hooks  # noqa: E402
 import release_gate  # noqa: E402
 import run  # noqa: E402
+import slot  # noqa: E402
 from test_slots import mocked  # noqa: E402
 from test_card_check import record  # noqa: E402
 
@@ -1177,6 +1178,31 @@ class OwnerValidation(Case):
                 self.assertIn('needs a yes for R99 from', self.says(base + rest, yes) or '')
         self.assertIn('needs a yes for R99 from', self.says(f'{base}{self.ref}; {base}R99', yes) or '')
         self.assertEqual(self.given(), [self.ref])
+
+    def test_a_validate_is_found_behind_a_comment_a_heredoc_and_inside_another_command(self):
+        self.move('Ready')
+        base = 'python3 core/scripts/run.py --ws . --run export validate '
+        yes = ('human', f'Yes, I validate {self.ref} as the owner.')
+        self.assertIsNone(self.yes(yes))
+        for command in (f"# don't wait\n{base}R99", f"cat > n.md <<'EOF'\nit's\nEOF\n{base}R99 > {self.ref}", f'X="$({base}R99)"', f"bash -c '{base}R99'",
+                        f'eval "{base}{self.ref}; {base}R99"', f"{base}{self.ref} # it's ok\n{base}R99", f'{base}R99 > $(date +%F)-{self.ref}'):
+            with self.subTest(command):
+                self.assertIn('needs a yes for R99 from', self.says(command, yes) or '')
+        for command in (f"cat > n.md <<'EOF'\nit's\nEOF\n{base}{self.ref} 2>&1", f'X="$({base}{self.ref} 2>&1)"', f"# it's\n{base}{self.ref} > $(date +%F).log",
+                        f"cat > n.md <<'EOF'\nit's {base}R99\nEOF", 'cat core/scripts/run.py validate R99', f'gh pr create --body "$(cat <<\'EOF\'\n{base}R99\nEOF\n)"'.replace('gh pr', 'tool')):
+            with self.subTest(command):
+                self.assertIsNone(self.says(command, yes))
+        self.assertIn('names no single review request', self.says(f'echo R99 | xargs {base}', yes) or '')
+        self.assertIn('needs a yes for R99 from', self.says(f'echo {base}R99 > do.sh', yes) or '')
+
+    def test_a_merge_is_read_behind_a_heredoc_with_an_apostrophe(self):
+        self.at_ready_for_release()
+        merge = 'python3 core/scripts/slot.py . code-host merge '
+        yes = ('human', f'Yes, merge {self.ref} at {slot.head_of(self.ws, self.ref)}')
+        for before in ("cat > n.md <<'EOF'\nit's\nEOF\n", "# don't wait\n"):
+            with self.subTest(before):
+                self.assertIsNone(self.says(f'{before}{merge}{self.ref} 2>&1', yes))
+                self.assertIsNotNone(self.says(f'{before}{merge}R99 > {self.ref}', yes))
 
     def test_a_run_named_like_the_verb_is_not_a_validate(self):
         self.assertIsNone(self.says('python3 core/scripts/run.py --ws . --run validate plan W-1'))
