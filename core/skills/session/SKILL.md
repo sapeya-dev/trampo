@@ -58,7 +58,9 @@ sid, the full path of the record, and on a resume the restated Next, Open and De
 ### 4. Seed the task list
 
 From the goal (and on a resume, Next and Open), write the tasks that, all completed, mean the goal is met, each an
-outcome with its check. The last task is always "session closed, shared with the team".
+outcome with its check. They go in the task tool, or without one in the record's `## Tasks` checklist (add the section
+when the record has none). The last task is always "session closed, shared with the team": in a checklist, tick it in
+the commit that shares the close.
 
 ### 5. Share the opening
 
