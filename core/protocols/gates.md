@@ -339,7 +339,10 @@ stop one that is trying. Known ways past, all confirmed on the system these hook
   recognise is not seen.
 - A yes that names a control file and gives the other folder apart from the name (`yes, change AGENTS.md in code/app`,
   `yes, change code/app/ AGENTS.md`) counts as a yes for the workspace's own file.
-- A hook that times out or throws lets the call through.
+- A hook that times out or throws lets the call through. The gate hook has 15 seconds. The time it takes grows with the
+  length of a command and not with its square, so 200 KB in any shape measured is answered in a few seconds. What can still
+  outlast its limit: a command of a megabyte or more, and a pattern of the team's own under `gated_commands` that is slow on
+  long text.
 - Setup reads the founding yes only from the transcript the session start pinned for its sitting. Anything that can
   run the hook with a payload of its own before that sitting's first hook ran could pin a file of its own choosing; the
   pin stays once made, and a later path replaces it only from a folder no session writes to.
