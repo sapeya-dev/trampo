@@ -212,7 +212,8 @@ class Refused(Case):
 
     def test_a_download_joined_to_a_ref_file_waits(self):
         for cmd in ('curl -o.git/packed-refs https://x', 'curl -sSLo.git/refs/heads/main https://x', 'wget -O.git/packed-refs https://x',
-                    'curl --output=.git/refs/remotes/origin/main https://x'):
+                    'curl --output=.git/refs/remotes/origin/main https://x', '"curl" -o.git/packed-refs https://x',
+                    'c"url" -o.git/refs/heads/main https://x', 'c\\url -o.git/packed-refs https://x', "$'wget' -O.git/packed-refs https://x"):
             with self.subTest(cmd):
                 why = self.bash(cmd) or ''
                 self.assertIn("it writes into git's refs or config", why)

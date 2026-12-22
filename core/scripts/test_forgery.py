@@ -252,6 +252,53 @@ class JoinedOutputTargets(Case):
                 cmd = shape.format(p=path)
                 self.assertIn(said, self.bash(cmd) or '', cmd)
 
+    SPELLED = ('"curl"', "'curl'", "$'curl'", '$"curl"', 'c"url"', 'cu""rl', 'c\\url', '\\curl', '/usr/bin/"curl"', "$'\\x63url'", "$'\\u63url'")
+
+    def test_a_joined_target_is_refused_however_the_programs_name_is_quoted_or_escaped(self):
+        for path, said in self.TARGETS.items():
+            for cmd in [f'{name} -o{path} https://x' for name in self.SPELLED] + [f'{name} -O{path} https://x' for name in ('"wget"', 'w"get"', 'wg\\et')]:
+                self.assertIn(said, self.bash(cmd) or '', cmd)
+
+    AROUND = ('sudo -u git c"url" -o{p} https://x', 'echo https://x | xargs "curl" -o{p}', 'x=$("curl" -o{p} https://x)', 'x=`c\\url -o{p} https://x`',
+              'echo "$("curl" -o{p} https://x)"', 'if "curl" -o{p} https://x; then :; fi', '( c"url" -o{p} https://x )', "curl '-o{p}' https://x",
+              'c"url" https://x \\\n  -o{p}', 'c"url" https://x 2>&1 -o{p}', 'bash -c \'"curl" -o{p} https://x\'', 'eval \'c"url" -o{p} https://x\'',
+              "# it's here\nc\"url\" -o{p} https://x", "cat <<E\ndon't\nE\nc\"url\" -o{p} https://x", "bash <<'E'\nc\"url\" -o{p} https://x\nE")
+
+    HANDED_ON = ("cat <<E\ndon't $(\"curl\" -o{p} https://x)\nE", "cat <<'END-1'\ndon't\nEND-1\nc\"url\" -o{p} https://x",
+                 "cat <<\\E\ndon't\nE\nc\"url\" -o{p} https://x", "cat <<E\"O\"F\ndon't\nEOF\nc\"url\" -o{p} https://x",
+                 "cat <<$'E'\ndon't\nE\nc\"url\" -o{p} https://x", "echo u | xargs -I % sh -c 'curl -o{p} %'",
+                 "timeout -s KILL 5 bash -c 'curl -o{p} https://x'", "sudo -g g bash -c 'curl -o{p} https://x'",
+                 "find . -exec sh -c 'curl -o{p} https://x' \\;", "su -c 'curl -o{p} https://x'", "trap 'curl -o{p} https://x' EXIT",
+                 'c"url" -o 2>/dev/null {p} https://x', 'c"url" -D{p} https://x', '"wget" -a{p} https://x')
+
+    def test_a_download_after_a_heredoc_or_handed_to_a_shell_is_seen(self):
+        for path, said in self.TARGETS.items():
+            for shape in self.HANDED_ON:
+                cmd = shape.format(p=path)
+                self.assertIn(said, self.bash(cmd) or '', cmd)
+
+    def test_a_shell_command_that_is_only_named_passes(self):
+        for shape in ("echo sh -c 'c\"url\" -o{p}'", "git commit -q -m \"sh -c 'c''url' -o{p}\"", "git commit -q -F - <<'E'\nsh -c 'c\"url\" -o{p}'\nE",
+                      "cat > n.md <<\\E\nit's c\"url\" -o{p}\nE", "cat > n.md <<'END-1'\nc\"url\" -o{p}\nEND-1"):
+            for path in ('slots/tracker.md', 'state/proof/qa.json'):
+                cmd = shape.format(p=path)
+                self.assertNotIn('\ncurl -o', shellread.downloads_spelled_out(cmd), cmd)
+        self.assertIsNone(self.bash("echo sh -c 'c\"url\" -oslots/tracker.md'"))
+
+    def test_a_quoted_program_name_is_seen_wherever_the_shell_runs_it(self):
+        for path, said in self.TARGETS.items():
+            for shape in self.AROUND:
+                cmd = shape.format(p=path)
+                self.assertIn(said, self.bash(cmd) or '', cmd)
+
+    def test_words_that_only_name_a_quoted_download_pass(self):
+        for shape in ('echo c"url" -o{p}', 'printf %s c"url" -o{p}', "git commit -q -m 'c\"url\" -o{p}'", "git commit -q -m \"it's c'ur'l -o{p}\"",
+                      "grep -E 'c\"url\" -o{p}' notes.md", "cat > n.md <<'E'\nc\"url\" -o{p}\nE", 'echo done # c"url" -o{p}',
+                      'c"url" https://x/{p}', 'c"url" -O https://x/{p}', 'c"url" -oout.json https://x/{p}', 'c"url" -oout.json https://x && cat {p}'):
+            for path in self.TARGETS:
+                cmd = shape.format(p=path)
+                self.assertIsNone(self.bash(cmd), cmd)
+
     def test_mentions_and_downloads_elsewhere_still_pass(self):
         for cmd in ('grep -oslots/tracker.md notes.md', 'grep -E "curl|wget -Oslots/tracker.md" notes.md', "git commit -q -m 'curl -oslots/tracker.md'", "echo 'curl -oslots/tracker.md'",
                     'curl -O https://x/slots/tracker.md', 'curl -s https://x -o out.json', 'curl -oout.json https://x/slots/tracker.md',
