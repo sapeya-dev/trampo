@@ -79,12 +79,16 @@ A flow a card staged is read by the same check before it is promoted, and one th
 | Staged under `sessions/<item>/runbooks/` | At the card's close |
 | --- | --- |
 | `<system>.md`, the system has a runbook | its text is added to `runbooks/systems/<system>.md` |
-| `<system>.md`, no runbook yet, named on the record's `runbook:` line | creates `runbooks/systems/<system>.md` |
-| `<system>.md`, no runbook yet, not named there | stays staged as a note; the close gives the line to write |
+| `<system>.md`, no runbook yet, named in the record's `runbook:` entry, or with a system's `basis:` in its front matter | creates `runbooks/systems/<system>.md` |
+| `<system>.md`, no runbook yet, neither of the two | stays staged as a note; the close gives the line to write |
 | `flows/<flow>.md`, no runbook yet | creates `runbooks/flows/<flow>.md` when it passes the health check |
 | `flows/<flow>.md`, the flow has a runbook | stays staged: a promotion never changes a flow |
-| `systems/<system>.md`, or front matter of the other kind (`status:` is a flow's, `basis:` a system's) | stays staged; the close names the place to move it to |
+| `systems/<system>.md`, or a flow outside `flows/` (its `status:` is `not-yet-replayed` or `verified` and it has numbered steps) | stays staged; the close names the place to move it to |
 | another folder or name, a file with no text, front matter that is not closed, a file that is not text, a link | stays staged; the close says why |
+
+The `runbook:` entry may be bold, a bullet, indented or in backticks, and may run on over wrapped or bulleted lines up to a blank
+line, a heading or the next `word:` entry. It names a file by its path, by `runbooks/<system>.md` or `systems/<system>.md`, or by
+its name alone. `none learned` names nothing, and neither does a mention elsewhere in the record.
 
 ## With the other parts
 

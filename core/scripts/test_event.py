@@ -6,6 +6,7 @@ import io
 import json
 import os
 import random
+import re
 import shutil
 import sys
 import time
@@ -866,7 +867,7 @@ class CardClose(Case):
         told = self.notices()
         self.assertEqual(len(told), 1)
         self.assertIn(said, told[0]['research'])
-        self.assertIn('its flow sign-in fails the runbooks health check: see the close output', told[0]['text'])
+        self.assertIn('its flow sign-in fails the runbooks health check', told[0]['text'])
         staged.write_text(self.FLOW)
         self.assertEqual(event.promote_runbooks(self.ws, 'item-12'), (['runbooks/flows/sign-in.md'], {}, []))
 
@@ -895,7 +896,7 @@ class CardClose(Case):
         texts = [n['text'] for n in self.notices()]
         self.assertEqual(len(texts), 2)
         for text, flow in zip(sorted(texts), ('empty', 'evil-example-com')):
-            self.assertIn(f'its flow {flow} fails the runbooks health check: see the close output', text)
+            self.assertIn(f'its flow {flow} fails the runbooks health check', text)
             for word in ('secret-word', 'example.com', 'quoted in the record'):
                 self.assertNotIn(word, text)
 
@@ -1058,45 +1059,117 @@ class CardClose(Case):
         self.record('runbook: none learned', line)
         self.assertIn('promoted runbooks/systems/CHANGES.md', self.close_again())
 
-    def test_a_draft_in_the_teams_folder_name_is_told_its_place_and_the_line_and_then_promoted(self):
-        self.card(f'runbook: {self.ITEM}systems/ledger.md')
-        for name in ('systems/ledger.md', 'systems/billing.md'):
-            self.stage(name, self.FACT)
-        out = self.run_cmd(*self.DONE)
-        self.assertIn(f'move it to {self.ITEM}ledger.md and write "runbook: {self.ITEM}ledger.md"', self.said(out, 'systems/ledger.md'))
-        billing = self.said(out, 'systems/billing.md')
-        self.assertIn(f'move it to {self.ITEM}billing.md', billing)
-        self.assertNotIn('runbook: ', billing)
-        self.assertEqual(self.team(), {'systems/billing.md': b'# billing\n'})
-        staged = Path(self.ws) / self.ITEM
-        for name in ('ledger.md', 'billing.md'):
-            (staged / 'systems' / name).rename(staged / name)
-        self.record(f'runbook: {self.ITEM}ledger.md')
-        out = self.close_again()
-        for name in ('ledger', 'billing'):
-            self.assertIn(f'promoted runbooks/systems/{name}.md', out)
+    def follow(self, line):
+        """Do what a refusal prints, word for word; the staged name the file then has, or None when it prints no step."""
+        ws, home = Path(self.ws), None
+        for gone in re.findall(r'delete (\S+\.md), whose', line):
+            (ws / gone).unlink()
+        for place in re.findall(r'move it to (\S+)', line):
+            (ws / place).parent.mkdir(exist_ok=True)
+            self.assertFalse((ws / place).exists(), line)
+            (ws / line.removeprefix('not promoted: ').split(' ')[0]).rename(ws / place)
+            home = place
+        for entry, record in re.findall(r'write "(runbook: \S+)" in (\S+\.md)', line):
+            with open(ws / record, 'a') as f:
+                f.write(entry + '\n')
+            home = entry.split(' ')[1]
+        return home and home.removeprefix(self.ITEM)
 
-    def test_a_move_never_tells_a_person_to_write_over_a_file_staged_there(self):
+    def test_a_draft_in_the_teams_folder_name_is_told_its_step_and_the_step_promotes_it_whatever_the_line_says(self):
+        for line in ('none learned', f'{self.ITEM}systems/ledger.md', 'systems/ledger.md', 'runbooks/systems/ledger.md', 'runbooks/ledger.md'):
+            with self.subTest(line=line):
+                self.tearDown()
+                self.setUp()
+                self.card(f'runbook: {line}')
+                for name in ('systems/ledger.md', 'systems/billing.md'):
+                    self.stage(name, self.FACT)
+                out = self.run_cmd(*self.DONE)
+                self.assertEqual(self.team(), {'systems/billing.md': b'# billing\n'})
+                for name in ('ledger.md', 'billing.md'):
+                    self.assertEqual(self.follow(self.said(out, f'systems/{name}')), name)
+                out = self.close_again()
+                for name in ('ledger', 'billing'):
+                    self.assertIn(f'promoted runbooks/systems/{name}.md', out)
+
+    def test_two_files_for_one_runbook_are_each_promoted_once_and_neither_is_written_over(self):
         self.card('runbook: none learned')
-        self.stage('billing.md', self.FACT)
-        self.stage('systems/billing.md', '- another fact\n')
-        self.assertIn(f'add its text to {self.ITEM}billing.md', self.said(self.run_cmd(*self.DONE), 'systems/billing.md'))
+        self.stage('billing.md', '- first\n')
+        self.stage('systems/billing.md', '- second\n')
+        self.stage('pay.md', self.FLOW_FRONT + '\nfrom the top\n')
+        self.stage('systems/pay.md', self.FLOW_FRONT + '\nfrom systems\n')
+        out = self.run_cmd(*self.DONE)
+        self.assertIn(f'waits for {self.ITEM}flows/pay.md', self.said(out, 'systems/pay.md'))
+        for name in ('systems/billing.md', 'pay.md'):
+            self.follow(self.said(out, name))
+        self.close_again()
+        billing = self.team()['systems/billing.md']
+        self.assertEqual((billing.count(b'- first'), billing.count(b'- second')), (1, 1))
+        self.assertIn(b'from the top', self.team()['flows/pay.md'])
+        self.assertTrue((Path(self.ws) / self.ITEM / 'systems/pay.md').is_file())
 
-    def test_front_matter_of_the_other_kind_is_refused_and_sent_to_its_own_folder(self):
-        self.card(f'runbook: {self.ITEM}refund.md')
-        flow, system = '---\nstatus: not-yet-replayed\n---\n' + self.FLOW, '---\nbasis: code\n---\n' + self.FLOW
-        for name, text in (('refund.md', flow), ('systems/pay.md', flow), ('flows/billing.md', system)):
+    ENTRIES = {
+        'full, comma': 'runbook: {A}, {B}', 'backticks': 'runbook: `{A}`, `{B}`', 'and': 'runbook: {A} and {B}.', 'links': 'runbook: [ledger]({A}), [audit]({B})',
+        'wrapped after comma': 'runbook: {A},\n  {B}', 'bullets below': 'runbook:\n- {A}\n- {B}', 'bullet line': '- runbook: {A}, {B}', 'bold': '**runbook:** {A}, {B}',
+        'code line': '`runbook: {A}, {B}`', 'indented': '  runbook: {A}, {B}', 'bare names': 'runbook: ledger.md, audit.md',
+        'from item folder': 'runbook: runbooks/ledger.md, runbooks/audit.md', 'dot': 'runbook: ./{A}, ./{B}', 'abs': 'runbook: {WS}/{A}, {WS}/{B}',
+        'names after path': 'runbook: {A}, audit.md', 'two lines': 'runbook: {A}\nrunbook: {B}', 'team home': 'runbook: runbooks/systems/ledger.md, runbooks/systems/audit.md',
+        'angle': 'runbook: <{A}>, <{B}>', 'crlf': 'runbook: {A}, {B}\r', 'Runbooks:': 'runbooks: {A}, {B}', 'team folder': 'runbook: systems/ledger.md, systems/audit.md',
+        'bold outside the colon': '- **Runbook**: {A}\n  and {B}'}
+    NAMES_NOTHING = {
+        'folder only': 'runbook: sessions/item-12/runbooks/', 'braces': 'runbook: sessions/item-12/runbooks/{{ledger,audit}}.md', 'none learned': 'runbook: none learned',
+        'none learned, a note': 'runbook: none learned, ledger.md and audit.md are notes', 'no line': 'nothing', 'placeholder': 'runbook: <the staged paths>',
+        'left in': 'runbook: left in the close-out', 'elsewhere': 'See {A} and audit.md.\n\nrunbook: none learned', 'after a blank line': 'runbook: none learned\n\n{A}, {B}',
+        'the next entry': 'runbook: billing.md\nlesson: {A}, {B}', 'under a heading': 'runbook: billing.md\n### Notes {A}\n{B}',
+        'another item': 'runbook: sessions/item-9/runbooks/ledger.md, sessions/item-9/runbooks/audit.md', 'a flow of the name': 'runbook: flows/ledger.md, flows/audit.md'}
+
+    def test_any_ordinary_form_of_the_entry_names_the_drafts_and_a_mention_elsewhere_does_not(self):
+        self.card('runbook: none learned')
+        self.run_cmd(*self.DONE)
+        ws, sid = Path(self.ws), event.card_sid(self.ws, 'item-12')
+        for forms, taken in ((self.ENTRIES, True), (self.NAMES_NOTHING, False)):
+            for n, (form, entry) in enumerate(forms.items()):
+                with self.subTest(form=form):
+                    for name in ('ledger', 'audit'):
+                        (ws / f'runbooks/systems/{name}.md').unlink(missing_ok=True)
+                        self.stage(f'{name}.md', f'- fact {taken} {n}\n')
+                    self.record(entry.format(A=f'{self.ITEM}ledger.md', B=f'{self.ITEM}audit.md', WS=self.ws))
+                    if taken:
+                        self.assertEqual(event.runbook_line(self.ws, sid), (None, None))
+                    promoted, _, refused = event.promote_runbooks(self.ws, 'item-12')
+                    self.assertEqual((len(promoted), len(refused)), (2, 0) if taken else (0, 2), refused)
+
+    def test_a_path_that_is_no_file_and_was_never_staged_still_refuses_the_close(self):
+        self.card(f'runbook: {self.ITEM}gone.md')
+        self.stage('ledger.md', self.FACT)
+        self.refused()
+
+    FLOW_FRONT = '---\nstatus: not-yet-replayed\n---\n' + FLOW
+
+    def test_a_file_with_a_systems_basis_needs_no_line(self):
+        self.card('runbook: none learned')
+        self.stage('ledger.md', '---\nbasis: observed\n---\n' + self.FACT)
+        self.assertIn('promoted runbooks/systems/ledger.md', self.run_cmd(*self.DONE))
+
+    def test_only_a_flows_status_with_numbered_steps_makes_a_flow_outside_its_folder(self):
+        self.card('runbook: ledger.md, refund.md')
+        draft = '---\nstatus: draft\n---\n'
+        for name, text in (('billing.md', draft + self.FACT), ('ledger.md', '---\nstatus: verified\n---\n' + self.FACT), ('refund.md', self.FLOW_FRONT),
+                           ('systems/pay.md', self.FLOW_FRONT), ('systems/bad.md', self.FLOW_FRONT.replace('(observed)', '')), ('flows/sign-in.md', '---\nbasis: code\n---\n' + self.FLOW)):
             self.stage(name, text)
         out = self.run_cmd(*self.DONE)
-        for name, home in (('refund.md', 'flows/refund.md'), ('systems/pay.md', 'flows/pay.md'), ('flows/billing.md', 'billing.md')):
-            self.assertIn(f'move it to {self.ITEM}{home}', self.said(out, name))
-        self.assertEqual(set(self.team()), {'systems/billing.md'})
+        self.assertEqual(set(self.team()), {'systems/billing.md', 'systems/ledger.md', 'flows/sign-in.md'}, out)
+        self.assertIn('is not labelled', self.said(out, 'systems/bad.md'))
+        for name in ('refund.md', 'systems/pay.md'):
+            self.follow(self.said(out, name))
+        out = self.close_again()
+        for name in ('refund', 'pay'):
+            self.assertIn(f'promoted runbooks/flows/{name}.md', out)
 
     def test_a_flow_in_the_wrong_folder_whose_runbook_exists_is_not_sent_where_it_would_be_refused(self):
         self.card('runbook: none learned')
         (Path(self.ws) / 'runbooks/flows').mkdir()
         (Path(self.ws) / 'runbooks/flows/refund.md').write_text('mine\n')
-        self.stage('refund.md', '---\nstatus: verified\n---\n' + self.FLOW)
+        self.stage('refund.md', self.FLOW_FRONT)
         self.assertIn('runbooks/flows/refund.md, which exists', self.said(self.run_cmd(*self.DONE), 'refund.md'))
 
     def test_what_holds_no_whole_text_is_refused_and_named(self):
@@ -1104,9 +1177,9 @@ class CardClose(Case):
         for name, text in (('empty', ' \n'), ('head', '---\nbasis: code\n---\n'), ('half', '---\nbasis: observed\n' + self.FACT),
                            ('nul', 'a\0b\n'), ('raw', '')):
             self.stage(f'{name}.md', text)
-        (Path(self.ws) / self.ITEM / 'raw.md').write_bytes(b'\x89PNG\xff\xfe')
+        (Path(self.ws) / self.ITEM / 'raw.md').write_bytes('- caf\u00e9\n'.encode('latin-1'))
         out = self.run_cmd(*self.DONE)
-        for name, words in (('empty', 'no text'), ('head', 'no text'), ('half', 'closing ---'), ('raw', 'not plain text'), ('nul', 'not plain text')):
+        for name, words in (('empty', 'no text'), ('head', 'no text'), ('half', 'closing ---'), ('raw', 'save it as UTF-8'), ('nul', 'save it as UTF-8')):
             self.assertIn(words, self.said(out, f'{name}.md'))
         self.assertEqual(set(self.team()), {'systems/billing.md'})
 
@@ -1120,18 +1193,27 @@ class CardClose(Case):
             for place in ('<system>.md', 'flows/<flow>.md'):
                 self.assertIn(self.ITEM + place, self.said(out, name))
 
-    def test_the_notice_says_the_step_is_in_the_close_output_and_quotes_no_name(self):
+    def test_the_notice_holds_the_step_and_the_command_that_shows_the_full_text(self):
+        import agent
         self.fill_ask()
         self.card('runbook: none learned')
-        for name in ('CHANGES.md', 'systems/billing.md'):
-            self.stage(name, self.FACT)
+        for name, text in (('CHANGES.md', self.FACT), ('systems/billing.md', self.FACT), ('systems/pay.md', self.FLOW_FRONT), ('empty.md', ''), ('notes.txt', 'x')):
+            self.stage(name, text)
         self.run_cmd(*self.DONE)
         self.close_again()
-        told = self.notices()
-        self.assertEqual(len(told), 2, told)
-        for n in told:
-            self.assertIn('see the close output', n['text'])
-            self.assertNotIn('CHANGES', n['text'])
+        told = [agent.masked(f"runbooks: {n['text']}") for n in self.notices()]
+        self.assertEqual(len(told), 5, told)
+        for words in ('CHANGES needs a step: if it is a runbook and not a note, name it on the "runbook:" line', 'billing needs a step: move it to the top of',
+                      'pay needs a step: move it to the flows folder', 'empty holds no text', 'notes is not in a folder or under a name'):
+            self.assertEqual(len([t for t in told if words in t]), 1, (words, told))
+        for text in told:
+            self.assertIn('"questions runbooks" shows the full text', text)
+            self.assertLessEqual(len(text), agent.NOTICE_CHARS)
+            self.assertNotIn('a file', text.replace('a file ', ''))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            agent.main(['--ws', self.ws, 'questions', 'runbooks'])
+        self.assertIn(f'write "runbook: {self.ITEM}CHANGES.md"', out.getvalue())
 
     def test_a_record_that_is_a_pipe_or_missing_names_nothing_and_never_blocks(self):
         self.card('runbook: none learned')
@@ -1147,53 +1229,63 @@ class CardClose(Case):
         return {p.relative_to(self.ws).as_posix(): p.read_bytes() for p in Path(self.ws).rglob('*')
                 if p.is_file() and not p.is_symlink() and p.relative_to(self.ws).parts[0] not in ('.git', '.trampo', 'telemetry')}
 
-    def test_every_generated_file_is_promoted_to_its_place_or_left_and_named_and_a_second_run_changes_nothing(self):
+    def test_every_generated_file_is_promoted_or_named_and_every_printed_step_leads_to_its_promotion(self):
         rnd = random.Random(235)
-        heads = {'': None, '---\nbasis: code\n---\n': 'systems', '---\nstatus: verified\n---\n': 'flows'}
+        basis, status, draft = ('---\n%s\n---\n' % k for k in ('basis: code', 'status: verified', 'status: draft'))
         bodies = (self.FACT, self.FACT, self.FLOW, self.FLOW, self.FLOW, '', '---\nbasis: code\n- half\n', 'run: sh\n')
-        folders = ('', '', 'flows/', 'flows/', 'systems/', 'system/', 'flows/old/')
+        folders = ('', '', '', 'flows/', 'flows/', 'systems/', 'systems/', 'system/', 'flows/old/')
         names = ('billing.md', 'ledger.md', 'refund.md', 'CHANGES.md', 'README.md', 'a.txt')
         self.card('runbook: none learned')
         self.run_cmd(*self.DONE)
-        ws, staged, taken, left = Path(self.ws), Path(self.ws) / self.ITEM, 0, 0
-        for n in range(300):
+        ws, staged, sid = Path(self.ws), Path(self.ws) / self.ITEM, event.card_sid(self.ws, 'item-12')
+        taken, left, steps = 0, 0, 0
+        for n in range(400):
             shutil.rmtree(staged, ignore_errors=True)
             shutil.rmtree(ws / 'runbooks')
-            for rel in ('systems/billing.md', 'flows/refund.md')[:rnd.randrange(3)]:
-                f = ws / 'runbooks' / rel
-                f.parent.mkdir(parents=True, exist_ok=True)
-                f.write_text('# mine\n')
-            (ws / 'runbooks').mkdir(exist_ok=True)
+            (ws / 'runbooks').mkdir()
+            for rel in rnd.sample(('systems/billing.md', 'flows/refund.md', 'systems/refund.md', 'flows/billing.md'), rnd.randrange(4)):
+                (ws / 'runbooks' / rel).parent.mkdir(exist_ok=True)
+                (ws / 'runbooks' / rel).write_text('# mine\n')
             made = {}
             for _ in range(rnd.randrange(1, 6)):
-                name, head, body = rnd.choice(folders) + rnd.choice(names), rnd.choice(list(heads)), rnd.choice(bodies)
-                made[name] = (heads[head], head + (body and f'{body}\nround {n} {name}\n'))
-            for name, (_, text) in made.items():
-                self.stage(name, text)
-            named = {name for name in made if rnd.random() < .5}
-            self.record('runbook: ' + ', '.join(self.ITEM + name for name in named))
+                name, head, body = rnd.choice(folders) + rnd.choice(names), rnd.choice(('', '', basis, status, draft)), rnd.choice(bodies)
+                made[name] = head, body
+                self.stage(name, head + (body and f'{body}\nround {n} {name}\n'))
+            listed = {name for name in made if rnd.random() < .5}
+            named = {name.split('/')[-1] for name in listed if name.rpartition('/')[0] in ('', 'systems')}
+            self.record('runbook: ' + ', '.join(self.ITEM + name for name in listed))
             before = self.files()
+            self.assertIsNone(event.runbook_line(self.ws, sid)[0])
             promoted, _, refused = event.promote_runbooks(self.ws, 'item-12')
             after = self.files()
-            with self.subTest(n=n, made=made, named=named):
+            with self.subTest(n=n, made=made, listed=listed):
                 self.assertEqual({p for p in after if after[p] != before.get(p)}, set(promoted))
                 self.assertLessEqual(set(before), set(after))
-                for name, (kind, _) in made.items():
+                for name, (head, body) in made.items():
                     top, _, base = name.rpartition('/')
                     dest = f'runbooks/{"flows" if top == "flows" else "systems"}/{base}'
                     said = [r for r in refused if any(r.startswith(f'{self.ITEM}{p} ') for p in (name, top) if p)]
-                    if dest in promoted and top in ('', 'flows'):
-                        taken += 1
-                        self.assertEqual(said, [])
-                        self.assertIn(kind, (None, dest.split('/')[1]))
-                        self.assertTrue(dest in before or top == 'flows' or name in named)
-                        self.assertTrue(after[dest].startswith(before.get(dest, b'')))
-                    else:
-                        left += 1
-                        self.assertEqual(len(said), 1, (name, refused))
+                    flow = top == 'flows' or head == status and body == self.FLOW
+                    whole = body == self.FLOW or body == self.FACT and not flow
+                    fits = top == ('flows' if flow else '') and (base != 'README.md' or flow) and base.endswith('.md')
+                    known = dest not in before if flow else dest in before or base in named or head == basis
+                    self.assertEqual(len(said), 0 if whole and fits and known else 1, (name, refused))
+                    self.assertTrue(said or after[dest].startswith(before.get(dest, b'')) and dest in promoted, name)
+                    taken, left = taken + (not said), left + bool(said)
                 self.assertEqual(event.promote_runbooks(self.ws, 'item-12'), ([], {}, refused))
                 self.assertEqual(self.files(), after)
-        self.assertGreater(min(taken, left), 50)
+                for _ in range(6):
+                    homes = [h for h in map(self.follow, refused) if h]
+                    if not homes:
+                        break
+                    steps += len(homes)
+                    self.assertIsNone(event.runbook_line(self.ws, sid)[0])
+                    promoted, _, refused = event.promote_runbooks(self.ws, 'item-12')
+                    self.assertEqual(sorted(promoted), sorted(f'runbooks/{"" if "/" in h else "systems/"}{h}' for h in homes), refused)
+                self.assertFalse([r for r in refused if 'waits for' in r and not any(w in ' '.join(refused) for w in ('holds', 'fails', 'closing ---'))], refused)
+                text = b''.join(v for p, v in self.files().items() if p.startswith('runbooks/')).decode()
+                self.assertFalse([name for name in made if text.count(f'round {n} {name}\n') > 1])
+        self.assertGreater(min(taken, left, steps), 100)
 
 
 class QaBeforeDone(Case):
