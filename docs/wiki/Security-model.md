@@ -256,11 +256,23 @@ These are stated in `core/protocols/gates.md` as known ways past the hooks.
   refuse. The skip is logged by name in the workspace's `.trampo/state/hook-log.jsonl` when the call is in a workspace
   the hook can find; outside one, nothing is logged.
   The one check that refuses when unsure is git's pre-push hook.
+- A call answers to every folder with a `workspace.yaml` above the session's folder or the file it writes, each with its
+  own settings and records, so a second file adds refusals and removes none. What stays open:
+  - A session that moves to an unrelated folder with a `workspace.yaml` answers to that file, as between two workspaces
+    side by side. The gated commands of the workspace it left are not asked there.
+  - The gate is off once the workspace's own `workspace.yaml` is gone, and removing it by a shell command is not refused.
+  - A check that needs more than its share of the time beside other files is stopped, as a hook that times out is. A
+    read of a file of several GB cannot be stopped midway, so a few of them can use up the hook's whole time.
+  - Beside another file, a `workspace.yaml` over 64 KB is passed over. The health check warns of it.
 - The transcript and the records a yes is read from are ordinary files on the machine, and so is git's hook file.
   The guard on them is a hook that reads commands, so it can be passed the same way.
 - A no typed while a call is running is seen only once the runtime delivers it, when that call ends. It does not stop
   a gated call already let through: interrupt the turn for that.
 - A machine where no session has run has no pre-push hook, and a person can skip it.
+- The pre-push check asks every workspace of the repository that a session started in. One besides the last stops
+  counting once its `workspace.yaml` is gone, from the team branch too if it was there, or once its folder is gone or
+  renamed. With the file gone from disk the check takes the team branch to be `main`, so a team on another branch has no
+  check from that workspace until the file is back.
 - Identity is declared, never proven. There are no signatures and no cryptography.
 - The QA verdict a card needs before it closes as done is one line in `sessions/<card>/qa-report.md`, a file the
   assistant writes. The close reads the line. Nothing checks that QA ran, that a separate helper ran it, or that

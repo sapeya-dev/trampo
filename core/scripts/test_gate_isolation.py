@@ -86,12 +86,12 @@ class ThroughTheEntry(Case):
 
 class TheTestListsEveryCheck(unittest.TestCase):
     def test_every_named_check_before_the_gated_action_is_in_the_list(self):
-        names = re.findall(r"\(\s*'(\w+)',\s*lambda", inspect.getsource(hooks.gate_why))
-        names += re.findall(r"guarded\([^,]+,\s*'(\w+)'", inspect.getsource(hooks.gate_why))
-        order = inspect.getsource(hooks.gate_why)
+        order = inspect.getsource(hooks.gate_why) + inspect.getsource(hooks.answer_of)
+        names = re.findall(r"\(\s*'(\w+)',\s*lambda", order)
+        names += re.findall(r"guarded\([^,]+,\s*'(\w+)'", order)
         before = {n for n in names if order.index(f"'{n}'") < order.index("'gated_why'")}
         # these give no verdict that a raise could hide, or are the gate's own inputs
-        before -= {'unreadable'}
+        before -= {'unreadable', 'above', 'lookup'}
         self.assertEqual(before - set(BEFORE_GATED) - set(SHELLREAD), set())
 
 
