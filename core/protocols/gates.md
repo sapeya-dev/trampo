@@ -23,8 +23,8 @@ does not stop. The code is `scripts/hooks.py` (the gate hook), `scripts/approval
   asked about by its own name.
 - **Removing a control file or moving it away waits for the same yes as writing it.** The gate hook reads the paths of
   `rm`, `rmdir`, `unlink`, `git rm` and `git mv`, and what `mv` moves, in the folder each command runs in. It asks when a
-  path is a control file, a folder that holds one (`rm -r slots`, `rm -r memory`), or a pattern that matches one of these
-  now (`rm *.md`). A path that isn't there asks nothing. When several would go, each needs a command and a yes of its own,
+  path is a control file, a folder that holds one (`rm -r slots`, `rm -r memory`, `cd slots && git rm -r .`), or a pattern
+  that matches one of these now (`rm *.md`). A control folder that is a link to a place outside the workspace counts too. A path that isn't there asks nothing. When several would go, each needs a command and a yes of its own,
   so renaming a skill takes a copy and then a removal. Files of the same names in a code repository or outside the
   workspace pass. "Known ways past" below lists what this misses.
 - **Outside the workspace, when the team turns it on.** With `outside: ask-first`, a file tool's write outside the
@@ -356,18 +356,22 @@ stop one that is trying. Known ways past, all confirmed on the system these hook
   and none of the second.
 - A control file can still be removed, or moved away, without a yes (issue #215). The pre-push check refuses the commit that
   shares it. For the first and the last two of these there is no such commit:
-  - the workspace folder itself, or one above it, renamed or removed (`mv ../ws ../old`, `rm -rf .`), and another checkout
-    of the workspace removed whole;
+  - the workspace folder itself, or one above it, renamed or removed by its name (`mv ../ws ../old`, `rm -rf ../ws`), and
+    another checkout of the workspace removed whole;
   - `git clean`, and a `git checkout`, `git restore`, `git switch`, `git reset` or `git stash` that removes it;
   - `git rm --cached`, which leaves the file on the disk;
   - `find -delete`, `find -exec rm`, `shred -u`, `rsync --delete`, and a removal in a script or another language;
   - a name spelled with braces (`rm {constitution,x}.md`), a variable (`rm "$PWD/slots/x"`, `for f in slots/*; do rm "$f"`),
-    a shell's extended pattern (`!(x)`), or git's own pathspec (`:/constitution.md`, or a `*` that crosses folders);
+    a shell's extended pattern (`!(x)`) or named class (`[[:alpha:]]*`), or git's own pathspec (`:/constitution.md`, or a `*` that crosses folders);
+  - names another program prints for the removal (`ls slots/* | xargs rm`);
+  - a control file by the real path of a folder that a link in the workspace leads to (`rm ../shared/slots/x`);
+  - a skills folder that can't be read, moved as a whole, and a pattern followed by more `..` than it has parts;
   - a removal after more than one `git -C`, or in a folder the text doesn't tell (`cd "$X" && rm constitution.md`);
   - the hooks' memory in the machine's config folder (`cd ~/.config/trampo && rm -rf sittings`);
   - a file under `.trampo/state/` damaged so that the gate can't read it, which lets the call through.
 
-  A pattern in quotes, which the shell would take as a plain name, is read as a pattern. The lines of a heredoc given to a
+  A pattern in quotes, which the shell would take as a plain name, is read as a pattern. One with a part of more than 255
+  characters counts as matching every name in its folder. The lines of a heredoc given to a
   program other than `cat`, `tee` or a commit are read as commands, as for a write: pass such a text as a file.
 - The stop hook sees files written with a file tool, the session's own ledger, and changed files that one of the
   session's shell commands, as the hook reads it, wrote onto. A file written in a way the reader does not

@@ -78,8 +78,8 @@ unanswered ask is a no.
   `agents/`, `findings/`, `.claude/hooks/`, `.claude/agents/`) or by the path of the file being changed. The folder's word alone
   does not count. A skill is named as `skills/<name>`.
 - **Removing a control file or moving it away** waits for the same yes as writing it: with `rm`, `rmdir`, `unlink`, `mv`,
-  `git rm` or `git mv`, by its name, with the folder that holds it or by a pattern that matches it. Several need one
-  command and one yes each.
+  `git rm` or `git mv`, by its name, with the folder that holds it (also as `.` inside it) or by a pattern that matches
+  it. Several need one command and one yes each.
 - **Outside the workspace, when the team turns it on.** With `outside: ask-first`, a file tool's write outside the
   workspace, the temp folder and the declared working areas waits for a yes. Off by default.
 - **The team copy.** On git the hooks read the team's rules from `refs/remotes/origin/<branch>`, named in full and
@@ -336,7 +336,8 @@ These are stated in `core/protocols/gates.md` as known ways past the hooks.
   one of them imports or links to, other than `constitution.md`, and the other files the runtime loads (`CLAUDE.local.md`,
   `.claude/CLAUDE.md`, `.claude/rules/`) change with no yes: a reviewer reads those.
 - A control file can still be removed without a yes by `git clean`, a `git checkout` or `git restore` that removes it,
-  `git rm --cached`, `find -delete`, a script, a name spelled with braces or a variable, or with the whole workspace folder.
+  `git rm --cached`, `find -delete`, `ls slots/* | xargs rm`, a script, a name spelled with braces or a variable, or with the whole
+  workspace folder by its name.
   The pre-push check refuses the commit that shares the removal. Two gaps have no such backstop: removing the hooks' own
   memory in the machine's config folder, and damaging a file under `.trampo/state/`.
 - A hook that times out or throws lets the call through. Every hook lets the call through when it cannot tell.
