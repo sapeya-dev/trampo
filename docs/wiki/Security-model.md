@@ -301,6 +301,29 @@ These are stated in `core/protocols/gates.md` as known ways past the hooks.
   the evidence above the line is true. A person who needs to know reads the report.
 - A worker loads the hooks only if the plugin is enabled for its session, and sub-agents a worker starts are not
   known to load them.
+- A dispatched worker's shell writes its checkout and that checkout's git paths, its own record, `telemetry/events/`, this
+  copy's `.trampo/state/` without the folders a yes, an item or a proof is read from, the team's `run: writable_dirs` and
+  the runtime's temporary folder. The rest of the workspace is refused, names that do not exist yet included: control
+  files, instruction files, runbooks, `.trampo/agents/` and other items' records (new). The runtime lets a session's shell
+  write the whole folder it starts in, whatever its settings say, so this rests on the worker starting in its record
+  folder. It was checked with a script in one print-mode session on macOS, and on Linux in a container, where the
+  runtime's own sandbox package ran the same rules. What stays open:
+  - Not tested: a background worker with a login, and whether the rules are still there after a resume or a compaction.
+  - The start check compares the command as it was typed with the line dispatch printed. A card agent's worker is started by the team's own program, which
+    no check reads: start it in the record folder too, as the example in `docs/agents.md` does.
+  - A folder built elsewhere and then moved into the record brings its `CLAUDE.md` or `.claude/` along, since the sandbox
+    judges only the folder that is moved. On Linux, which takes no pattern, a script can also write such a file below the top of
+    the record, and a `workspace.yaml` anywhere in it. Workers, read workers and every session under the team's `claudeMdExcludes` line load no instructions
+    from there. A skill in such a folder is not covered by that setting: a session with no sandbox that reads a file
+    beside it is shown the skill. So the health check fails on any such file, and dispatch, publish and confirm stop
+    until a person has read it and removed it.
+  - That line also leaves out the instruction files of any other folder named `sessions` a person's session reads, a code
+    repository's included. A workspace kept under a folder of that name would lose its own rules, and the health check
+    warns.
+  - The runtime itself refuses a shell write to some files of a checkout, such as `.claude/skills/`,
+    `.claude/settings.json`, `.mcp.json` and a new `.claude/`. A merge or a rebase that changes one stops half-way, as it
+    did before: the worker parks, and a person does that step. The checkout's `CLAUDE.md` and `AGENTS.md` are the
+    worker's to change.
 - A worker's session does not start from the environment of the shell that typed its start: the runtime's background
   service gives it its own, which may hold a person's credentials. A worker's and a read worker's sandbox takes a
   fixed list of credential variables from every shell command, by name (`DENIED_ENV` in `core/scripts/common.py`: code

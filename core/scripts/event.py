@@ -195,7 +195,8 @@ def bound_item():
         return os.environ[run.WORKER_ENV]
     try:
         here = Path(os.path.realpath(os.getcwd()))
-        trees = [(Path(os.path.realpath(str(b.get('worktree')))), str(b.get('item'))) for b in common.bindings()]
+        trees = [(Path(os.path.realpath(folder)), str(b.get('item'))) for b in common.bindings()
+                 for folder in (str(b.get('worktree')), Path(str(b.get('workspace')), 'sessions', str(b.get('item'))))]
         return next((item for tree, item in trees if tree in (here, *here.parents)), None if common.unread_bindings() else '')
     except (OSError, ValueError):
         return None

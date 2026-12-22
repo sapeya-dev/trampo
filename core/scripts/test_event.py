@@ -71,6 +71,20 @@ class Emit(Case):
             self.assertEqual([(e['sitting'], e['bound']) for e in (start, end)], [(f's{n}', item)] * 2)
             self.assertEqual(end['refs'], [f'R-{n}', 'abc1234'])
 
+    def test_an_items_worker_is_known_by_its_variable_and_else_by_its_checkout_or_record_folder(self):
+        tree, own, link = Path(self.tmp.name) / 'tree', Path(self.ws) / 'sessions' / 'W-2', Path(self.tmp.name) / 'link'
+        for folder in (tree, own / 'evidence', own.parent / 'W-3', own.parent / 'W-20'):
+            folder.mkdir(parents=True)
+        link.symlink_to(self.ws)
+        bound = [{'worktree': str(tree), 'workspace': str(self.ws), 'item': 'W-2'}]
+        worker = {'TRAMPO_WORKER': 'W-2'}
+        for env, cwd, item in ((worker, own, 'W-2'), (worker, tree, 'W-2'), (worker, self.ws, 'W-2'), ({}, own, 'W-2'), ({}, own / 'evidence', 'W-2'),
+                               ({}, link / 'sessions' / 'W-2', 'W-2'), ({}, tree, 'W-2'), ({}, self.ws, ''), ({}, own.parent / 'W-3', ''),
+                               ({}, own.parent / 'W-20', '')):
+            with self.subTest(env=env, cwd=str(cwd)[-20:]), mock.patch.dict(os.environ, env), \
+                    mock.patch.object(common, 'bindings', return_value=bound), contextlib.chdir(cwd):
+                self.assertEqual(event.bound_item(), item)
+
     def test_a_session_that_cannot_tell_whose_worker_writes_still_opens_and_leaves_the_field_out(self):
         gone = Path(self.tmp.name) / 'gone'
         gone.mkdir()

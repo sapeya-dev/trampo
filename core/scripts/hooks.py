@@ -837,53 +837,18 @@ def gated_why(ws, cfg, data, cmd):
 
 
 
-def spawn_why(cmd, ws, cwd):
-    """Why a command that starts a background worker lacks a rail, or None. The command typed from a template drops
-    rails the template had; this reads the command as typed, behind the few wrappers a start is commonly put in."""
-    for toks in shellread.words(cmd):
-        toks = shellread.unwrapped(toks)
-        if not toks or toks[0].rsplit('/', 1)[-1] != 'claude' or '--bg' not in toks and '--background' not in toks:
-            continue
-        lacks = [] if '--permission-mode' in toks else ['--permission-mode']
-        at = toks.index('--disallowed-tools') if '--disallowed-tools' in toks else None
-        if at is None or 'AskUserQuestion' not in ' '.join(toks[at + 1:at + 4]):
-            lacks.append('--disallowed-tools AskUserQuestion (nobody is there to answer a worker)')
-        named = [toks[i + 1] if t == '--settings' else t.split('=', 1)[1] for i, t in enumerate(toks)
-                 if (t == '--settings' and i + 1 < len(toks)) or t.startswith('--settings=')]
-        lacks += [w for w in [settings_why(named[0] if named else '', ws, cwd, cmd) if len(named) < 2
-                              else 'one --settings flag and no more: a later one would be read over the one dispatch wrote'] if w]
-        if lacks:
-            return ('this starts a background worker without ' + '; '.join(lacks) + '. Start a worker with the command '
-                    '`run.py dispatch` prints, unchanged')
-    return None
-
-
-def settings_why(value, ws, cwd, cmd=''):
-    """Why the settings a background start names are not the ones dispatch wrote for a bound item, or None."""
-    wrote = '--settings naming the one dispatch wrote under sessions/<run>/workers/, with a sandbox that is on'
-    if not value or value.lstrip().startswith('{'):
-        return wrote
-    f = Path(os.path.realpath(os.path.join(cwd, value)))
-    top = Path(os.path.realpath(ws))
-    try:
-        run_name, folder, name = f.relative_to(top / 'sessions').parts
-        have = json.loads(f.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        return wrote
-    item = name.removesuffix('.settings.json')
-    bound = next((b for b in common.bindings() if Path(os.path.realpath(str(b.get('workspace')))) == top
-                  and b.get('run') == run_name and b.get('item') == item), {})
-    tree = bound.get('worktree')
-    if folder != 'workers' or item == name or not tree:
-        return wrote
+def spawn_why(cmd, ws):
+    """Why a command that starts a background worker is not the start dispatch prepared, or None."""
+    # a split line is found joined and compared as written, so its first reading names the line to type
+    typed = (toks for form in {cmd, shellread.joined(cmd)} for toks in shellread.words(form))
+    starts = (toks for toks in map(shellread.unwrapped, typed) if toks and toks[0].rsplit('/', 1)[-1] == 'claude')
+    if not any('--bg' in toks or '--background' in toks for toks in starts):
+        return None
     import run
-    git = bound.get('git') if isinstance(bound.get('git'), list) else None
-    if have != run.settings(top, item, tree, bound.get('hosts') or [], bound.get('ports') or [], bound.get('controller'), git):
-        return f'settings that are the ones dispatch wrote: {value} differs from what dispatch writes for {item}'
-    # ponytail: a command-reading check; the file can still change between this read and the runtime's own
-    if shellread.shell_write(cmd, [name]) or re.search(rf'(?<![\w-])(?:rm|touch|chmod|unlink)\b[^;&|\n]*{re.escape(name)}', cmd):
-        return f'a command that leaves the settings alone: this one also writes the settings file {name}'
-    return None
+    try:
+        return run.start_why(ws, cmd)
+    except Exception as e:
+        return f'whether this is the start dispatch prepared cannot be worked out ({str(e) or type(e).__name__}): dispatch the item again'
 
 
 areas = common.areas
@@ -1794,7 +1759,7 @@ def answer_of(ws, data, cmd, path, cwd, unreadable, away):
         ('ledger_why', lambda: ledger_why(ws, cmd, path)),
         runtime,
         ('stub_why', lambda: stub_why(ws, cmd, path, cwd)),
-        ('spawn_why', lambda: cmd and spawn_why(cmd, ws, cwd)),
+        ('spawn_why', lambda: cmd and spawn_why(cmd, ws)),
         ('push_bypass', lambda: cmd and shellread.push_bypass(cmd) and PUSH_BYPASS),
         ('piped_push', lambda: cmd and shellread.piped_push(cmd) and PIPED_PUSH),
         ('control_why', lambda: control_why(ws, data, cmd, path)),

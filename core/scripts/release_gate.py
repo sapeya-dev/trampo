@@ -241,7 +241,8 @@ def other_review(ws, item, review, head):
         # a helper's free name may be the name of another session's helper too
         ids = {done['sid'], helper if SESSION.fullmatch(str(helper)) else None, *(e.get(k) for e in (*ledger, done) for k in ('sitting', 'parent'))}
         if item in {e.get('bound') for e in (*ledger, done)} or any(same_session(a, b) for a in ids - {None} for b in own):
-            why = why or "the review on record is by the item's own session or a helper of it"
+            why = why or ("the review on record is by the item's own session, a helper of it, or a session in the item's record "
+                          'folder or checkout: review it from another folder')
         elif not opened or not opened[-1].get('sitting'):
             why = why or (f'no start line says which assistant session did {item} last (one from before the upgrade cannot): do the item '
                           'again in a new session, then have it reviewed again')

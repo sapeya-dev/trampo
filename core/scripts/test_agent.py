@@ -3872,7 +3872,7 @@ class ProofWorker2(ProofWorkerWorld):
         self.assertEqual(words[words.index('--permission-mode') + 1], 'dontAsk')
         self.assertNotIn('bypassPermissions', self.line(f))
         settings = json.loads(Path(words[words.index('--settings') + 1]).read_text())
-        self.assertEqual(set(settings), {'sandbox', 'permissions', 'env', 'autoMemoryEnabled'})
+        self.assertEqual(set(settings), {'sandbox', 'permissions', 'env', 'autoMemoryEnabled', 'claudeMdExcludes'})
         self.assertEqual(set(settings['permissions']), {'allow', 'deny'})
         self.assertEqual(sorted(settings['permissions']['allow']), ['Bash', 'Glob', 'Grep', 'Read'])
         self.assertIs(settings['sandbox']['autoAllowBashIfSandboxed'], True)
