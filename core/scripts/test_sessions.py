@@ -84,6 +84,18 @@ class Adapter(StandIn):
                          [(full(1), 'worker-a', 'busy'), (full(2), 'worker-b', 'waiting')])
         self.assertEqual(why, '')
 
+    def test_the_whole_list_is_read_for_a_runs_dispatch_alone_and_the_agents_reading_of_it_stays(self):
+        (self.fake / 'list.json').write_text(json.dumps([
+            {'pid': 7, 'sessionId': full(9), 'name': 'me', 'status': 'busy', 'kind': 'interactive', 'cwd': '/x', 'startedAt': 1000},
+            {'pid': 8, 'id': full(1)[:8], 'sessionId': full(1), 'name': 'w', 'status': 'busy', 'state': 'working', 'kind': 'background',
+             'cwd': '/x', 'startedAt': 2000},
+            {'id': full(2)[:8], 'sessionId': full(2), 'state': 'failed', 'kind': 'background', 'cwd': '/x'}]))
+        self.assertEqual([(r['session'], r['kind'], r['state'], r['process'], r['started'], r['name'], r['cwd']) for r in runtime.listing()[0]],
+                         [(full(9), 'interactive', '', True, 1, 'me', '/x'), (full(1), 'background', 'working', True, 2, 'w', '/x'),
+                          (full(2), 'background', 'failed', False, float('inf'), '', '/x')])
+        self.assertIsNone(runtime.sessions()[0])
+        self.assertNotIn('working', runtime.LIVE)
+
     def test_a_list_that_cannot_be_read_is_none_with_a_reason_and_not_an_empty_list(self):
         (self.fake / 'unreadable').write_text('')
         rows, why = runtime.sessions()

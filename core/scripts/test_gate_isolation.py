@@ -20,8 +20,8 @@ import shellread  # noqa: E402
 from test_approval import GATES, SEND, Case  # noqa: E402
 
 # every check gate_why runs before the gated-action check, in its order
-BEFORE_GATED = ('secret_why', 'read_only_why', 'declared_why', 'filed', 'gated', 'worker_reach_why', 'agent_launch_why',
-                'records_why', 'ledger_why', 'transcripts_why', 'stub_why', 'spawn_why', 'control_why', 'team_copy_why',
+BEFORE_GATED = ('secret_why', 'read_only_why', 'declared_why', 'filed', 'gated', 'mark_worker', 'worker_reach_why',
+                'agent_launch_why', 'records_why', 'ledger_why', 'transcripts_why', 'stub_why', 'spawn_why', 'control_why', 'team_copy_why',
                 'journal_why', 'adopt_why', 'skip_close_why', 'review_yes_why')
 SHELLREAD = ('push_bypass', 'piped_push')
 
