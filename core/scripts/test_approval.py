@@ -712,6 +712,12 @@ class Reader(Case):
         for key, action, text in self.STILL_NO:
             self.assertNotEqual(approval.verdict(text, key, action=action), 'yes', (action, text))
 
+    def test_the_line_in_the_name_of_a_gate_given_twice_is_no_word_for_the_action(self):
+        [first, last] = common.parse_yaml('gated_commands:\n  send to a client: a\n  send to a client: b\n')['gated_commands']
+        self.assertNotEqual(first, last)
+        self.assertEqual(approval.action_words(first), ('send', 'client'))
+        self.assertEqual(approval.action_words(last), ('send', 'client'))
+
     def test_the_gate_hands_the_reader_the_words_of_the_gated_action(self):
         said = ("No, leave the price list. That one is separate work for next week.\n\nYes, send refund-letter to the client. "
                 "Don't put the invoice number in the subject line.")

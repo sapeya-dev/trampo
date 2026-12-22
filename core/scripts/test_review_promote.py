@@ -8,6 +8,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import testenv  # noqa: E402
 import agent  # noqa: E402
 import common  # noqa: E402
 import event  # noqa: E402
@@ -51,6 +52,16 @@ class Promote(ReviewAgentWorld):
         self.promote()
         self.assertEqual(self.lessons().count('Kind: '), 0)
         self.label('correctness', fixed=1)
+        self.promote()
+        self.assertEqual(len(self.entries('check')), 1)
+
+    def test_nothing_is_proposed_while_a_ledger_file_is_skipped_and_the_day_is_not_used_up(self):
+        self.label('correctness', fixed=10)
+        mend = testenv.spoil(self.bot / 'telemetry/events/other.jsonl', 'folder')
+        self.assertEqual(self.promote(), [])
+        self.assertEqual(self.lessons(), '')
+        mend()
+        self.day -= 1
         self.promote()
         self.assertEqual(len(self.entries('check')), 1)
 

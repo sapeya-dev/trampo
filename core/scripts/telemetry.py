@@ -46,7 +46,7 @@ FAULT_CLASSES = (
     ('telemetry', r'^telemetry'),
     ('core-version', r'core version mismatch'),
     ('symbolic-link', r'is a symbolic link'),
-    ('ledger', r'unreadable ledger line'),
+    ('ledger', r'unreadable ledger line|^ledger file skipped'),
     ('journal', r'journal|concurrent edit'),
     ('secret', r'looks like (?:a cloud access key|a private key|a code-host token|an api key|a password)'),
     ('personal-data', r'looks like|look sensitive'),
