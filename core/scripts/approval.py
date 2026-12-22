@@ -174,8 +174,8 @@ def described(text, also):
 
 
 def beside(text, key):
-    """The text without the subject's whole name, or as it is when the name is all it says or is itself a refusal word."""
-    if not key or key.endswith('/') or NO.fullmatch(key) or CONDITION.fullmatch(key):
+    """The text without the subject's whole name, if the name holds a refusal or condition word among others and the text says more."""
+    if key.endswith('/') or not (NO.search(key) or CONDITION.search(key)) or NO.fullmatch(key) or CONDITION.fullmatch(key):
         return text
     rest = re.sub(rf'(?<![\w-]){re.escape(key)}(?![\w-])', '_', text, flags=re.I)
     return rest if re.search(r'[^\W_]', rest) else text

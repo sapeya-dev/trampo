@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import os
+import random
 import re
 import sys
 import tempfile
@@ -862,6 +863,16 @@ class Bridge(Case):
             self.asks(self.ASK, self.reply(text))
             self.assertIn('is not a yes', self.cited(), text)
 
+    def test_a_name_is_left_out_of_a_reply_only_when_it_holds_a_refusal_word(self):
+        def why(key, text, cite='', *lines):
+            self.asks({**self.ASK, 'subject': key}, self.reply(text))
+            with mock.patch.object(common, 'identity', return_value='Robin Vale'):
+                return approval.decide(self.ws, key, '\n'.join(map(json.dumps, lines)), cite)[0]
+        self.assertIsNone(why('stop-loss', 'yes stop-loss', '# ask-yes 17'))
+        self.assertIn('is a no', why('stop-loss', 'please stop stop-loss', '', person('Yes, send stop-loss', 0)) or 'opened')
+        for key in PIECES:
+            self.assertIn('is a no', why(key, "please don't", '', person(f'Yes, send {key}', 0)) or 'opened', key)
+
     def test_who_answered_must_be_an_approver(self):
         self.asks(self.ASK, self.reply('yes', by='Sam Okoro'))
         self.assertIn('not an approver', self.cited())
@@ -1235,6 +1246,9 @@ class TheYesARefusalSuggests(Case):
                     self.assertIsNone(self.gate(*call(name), before, (person, midturn)[(n + m) % 2](shown[0], 5)))
 
 
+PIECES = ('t', 'T', 'don', 'as', 'long')
+
+
 class ANameThatHoldsARefusalWord(unittest.TestCase):
     def test_every_other_word_is_read_as_before(self):
         for said, key in (('no, stop-loss', 'stop-loss'), ('stop stop-loss', 'stop-loss'), ('Yes, go ahead with stop-loss. No, stop.', 'stop-loss'),
@@ -1245,6 +1259,25 @@ class ANameThatHoldsARefusalWord(unittest.TestCase):
             self.assertNotEqual(approval.verdict(said, key), 'yes', said)
         for said in ('no, stop-loss', 'stop stop-loss', "don't send stop-loss", 'Stop-loss.', 'Yes, go ahead with stop-loss. No, stop.'):
             self.assertEqual(approval.verdict(said, 'stop-loss'), 'no', said)
+
+    def test_a_name_that_is_a_piece_of_a_refusal_or_condition_does_not_cut_it_up(self):
+        for key in PIECES:
+            for said in (f"Yes for {key}, don't send it", f'Yes for {key}, as long as the total is right'):
+                self.assertEqual(approval.verdict(said, key), 'no', said)
+
+    def test_in_any_sentence_only_a_name_that_holds_such_a_word_is_left_out(self):
+        draw = random.Random(217)
+        words = ['yes', 'approved', 'go ahead with', 'send', 'no', "don't", 'wait', 'stop', 'if', 'only', 'as long as', 'the total', 'it', 'other-item']
+        for _ in range(3000):
+            key, neutral = draw.choice([('stop-loss', 'loss'), ('no-reply-fix', 'reply-fix'), ('first-invoice', 'new-invoice'),
+                                        *((plain, None) for plain in (*PIECES, 'refund-letter'))])
+            sentences = [[*draw.choices(words, k=draw.randint(1, 4)), '{0}'] for _ in range(draw.randint(1, 3))]
+            for s in sentences:
+                draw.shuffle(s)
+            said = draw.choice(('. ', ', ', '\n')).join(' '.join(s) for s in sentences)
+            read = approval.verdict(said.format(key), key)
+            with mock.patch.object(approval, 'beside', lambda text, key: text):
+                self.assertEqual(read, approval.verdict(said.format(neutral or key), neutral or key), said.format(key))
 
     def test_a_name_that_is_only_such_a_word_stays_a_no(self):
         for key in ('stop', 'no', 'Wait', 'first'):

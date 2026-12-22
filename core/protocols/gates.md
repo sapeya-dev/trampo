@@ -53,11 +53,12 @@ Three things open a gate, and the assistant can write none of them.
    followed on the same line by the sentence that names it. It is a no when the sentence naming the subject, or the
    next sentence on its line, holds a refusal word (no, not, don't, wait, hold, stop) or a condition (if, unless,
    until, once, after, when, before, only, first, but, yet), or when the message holds a refusal of fewer than four
-   other words. The subject's own whole name is not read for these words, so a yes to `stop-loss` can stand, unless the
-   name is only such a word or is all the message says. A refusal about another point, in a sentence that does not name
-   the subject, is not read. A message that is neither is ignored, and the latest message that is one or the other decides, so a later no wins. When in
-   doubt it is a no. It counts only when the person at the keyboard, as the machine names them, is an approver.
-   Otherwise the assistant hands over the exact draft, says who can approve, and parks.
+   other words. A subject's own whole name that holds one of these words is not read for them, so a yes to
+   `stop-loss` can stand, unless the name is only such a word or is all the message says. A refusal about another
+   point, in a sentence that does not name the subject, is not read. A message that is neither is ignored, and the
+   latest message that is one or the other decides, so a later no wins. When in doubt it is a no. It counts only when
+   the person at the keyboard, as the machine names them, is an approver. Otherwise the assistant hands over the
+   exact draft, says who can approve, and parks.
 
    A message typed while the assistant is working counts too, from the moment the runtime delivers it, and each message
    counts once. The order is by when it was typed: a yes that waited in the queue does not outrank a no typed after it.
