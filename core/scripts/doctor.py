@@ -17,7 +17,10 @@ from pathlib import Path
 import checks
 import common
 import hours
+import handover
+import instructions
 from common import config, listed, load_events, path_problem
+from instructions import TEAM_RULES
 from slot import team_names, team_slot, used
 from untrusted import shown, suggest
 
@@ -96,28 +99,9 @@ def check_sensitive(ws, files, patterns):
     return hits[:SENSITIVE_SHOWN] + ([f'... and {len(hits) - SENSITIVE_SHOWN} more lines that look sensitive'] if len(hits) > SENSITIVE_SHOWN else [])
 
 
-TEAM_RULES = 'constitution.md'
-IMPORT = re.compile(r'(?<!\S)@((?:\\ |[^\s\\])+)')
-CODE_SPAN = re.compile(r'(`+)(?!`).+?(?<!`)\1(?!`)')
-SCOPED_RULE = re.compile(r'(?ms)\A---\n(?:(?!^---).)*^paths:')
-# the runtime's own limit on imports of imports
-IMPORT_HOPS = 4
-
-
 def loaded_at_start(ws, files):
     """The workspace files the runtime loads at a session's start: its instruction files and what they import."""
-    def text(f):
-        return f.read_text(encoding='utf-8', errors='ignore')
-    known, rules = set(files), ws / '.claude' / 'rules'
-    # the runtime reads AGENTS.md by itself only where there is no CLAUDE.md
-    level = known & {ws / 'CLAUDE.md', ws / '.claude' / 'CLAUDE.md'} or known & {ws / 'AGENTS.md'}
-    level |= {f for f in files if rules in f.parents and f.suffix == '.md' and not SCOPED_RULE.match(text(f))}
-    found = set(level)
-    for _ in range(IMPORT_HOPS):
-        level = {Path(os.path.normpath(f.parent / name.replace('\\ ', ' '))) for f in level
-                 for name in IMPORT.findall(CODE_SPAN.sub('', checks.plain(text(f))))} & known - found
-        found |= level
-    return found
+    return instructions.imported(ws, instructions.loaded_by_itself(ws, files)) & set(files)
 
 
 def start_hook_names(ws, files, name):
@@ -135,6 +119,27 @@ def check_team_rules(ws, files):
     fix = (f'Add the line `@{TEAM_RULES}` at the end of CLAUDE.md' if ws / 'CLAUDE.md' in files else
            f'Create CLAUDE.md with the lines `@AGENTS.md` and `@{TEAM_RULES}`')
     return [f"the team's own rules in {TEAM_RULES} are not in force: nothing a session loads at its start brings them in. {fix}"]
+
+
+def check_planted(ws):
+    """What would steer a session, where workers write: one that takes it follows a worker's words as the team's."""
+    return [f'{folder}/{shown(rel)} is {instructions.STEERS}, in a folder workers write: a person reads it and removes it'
+            for folder in instructions.WORKERS_WRITE for rel in instructions.planted(ws / folder)]
+
+
+def check_excludes(ws):
+    """Whether the team's settings keep a session from loading instructions out of the folders workers write."""
+    line = f'"claudeMdExcludes": {json.dumps(instructions.SHARED_EXCLUDES)}'
+    try:
+        has = handover.value(handover.team_settings(ws), 'claudeMdExcludes')
+    except (OSError, ValueError) as e:
+        return [f'{handover.SETTINGS} cannot be read ({shown(str(e))}): no worker starts until a person fixes it, and it needs the line {line}']
+    if not set(instructions.SHARED_EXCLUDES) <= set(has):
+        return [f'a session that reads a record would load an instruction file left there: add the line {line} to {handover.SETTINGS}']
+    if 'sessions' in ws.parent.parts:
+        return [f'{ws} is under a folder named sessions, so the claudeMdExcludes line in {handover.SETTINGS} hides the workspace\'s own rules '
+                'too: move the workspace']
+    return []
 
 
 def check_journal(ws, events, rebuild):
@@ -594,6 +599,8 @@ def check(ws, rebuild=False):
     warns += check_sensitive(ws, files, PERSONAL_PATTERNS)
     warns += check_stale_paths(ws, files)
     warns += check_team_rules(ws, files)
+    fails += check_planted(ws)
+    warns += check_excludes(ws)
     if storage == 'git':
         warns += check_unshared(ws)
         warns += check_file_types(ws)
