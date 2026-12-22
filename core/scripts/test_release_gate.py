@@ -272,6 +272,16 @@ class Verdict(unittest.TestCase):
             store.write_text(json.dumps({'W-1': {'commit': self.head, 'proof': 'q', 'proofs': {'q': self.head}}}))
             self.assertTrue(self.verdict()['release'], out)
 
+    def test_a_damaged_hand_over_record_holds_a_signed_item_and_names_no_command(self):
+        self.colour('amber')
+        self.sign()
+        self.assertTrue(self.verdict()['release'])
+        for what, text in test_outward.DAMAGED.items():
+            with self.subTest(what):
+                f = test_outward.damage(self.ws, text)
+                self.assertEqual(self.verdict()['waits'], [f'{f} {test_outward.UNREAD}'])
+                self.assertIn(str(f), release_gate.proof_check(self.ws, 'W-1', self.head)['why'])
+
     def test_a_green_item_whose_checks_were_never_recorded_waits_and_is_not_raised(self):
         self.colour('green')
         self.sign()
