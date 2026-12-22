@@ -71,6 +71,25 @@ class Emit(Case):
             self.assertEqual([(e['sitting'], e['bound']) for e in (start, end)], [(f's{n}', item)] * 2)
             self.assertEqual(end['refs'], [f'R-{n}', 'abc1234'])
 
+    def test_a_session_that_cannot_tell_whose_worker_writes_still_opens_and_leaves_the_field_out(self):
+        gone = Path(self.tmp.name) / 'gone'
+        gone.mkdir()
+        with contextlib.chdir(gone):
+            gone.rmdir()
+            self.run_cmd('open', '--kind', 'adhoc', '--subject', 'gone', '--session', 'g1')
+            os.chdir(self.ws)
+        with mock.patch.object(common, 'binding_files', side_effect=PermissionError('bound')):
+            self.run_cmd('open', '--kind', 'adhoc', '--subject', 'shut', '--session', 'g2')
+        starts = [e for e in common.load_events(self.ws)[0] if e['ev'] == 'start']
+        self.assertEqual([(e['subject'], 'bound' in e) for e in starts], [('gone', False), ('shut', False)])
+
+    def test_only_a_review_session_closes_with_refs(self):
+        self.run_cmd('open', '--kind', 'run', '--subject', 'export', '--session', 'c1')
+        with self.assertRaises(SystemExit) as cm:
+            self.run_cmd('close', '--session', 'c1', '--outcome', 'done', '--goal-met', 'read whole', '--refs', 'R-1,abc1234')
+        self.assertIn('--ev spawn --kind review', str(cm.exception.code))
+        self.assertEqual([e['ev'] for e in common.load_events(self.ws)[0]], ['start'])
+
     def test_an_end_needs_a_start_and_an_outcome_from_the_list(self):
         self.assertIn('no start', self.refused('--ev', 'end', '--outcome', 'abandoned'))
         self.emit('--ev', 'start')

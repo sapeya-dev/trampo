@@ -43,6 +43,8 @@ it by file and line until a person removes it.
 
 - `event.py open` starts a ledger or picks up the one left open; `close --park` writes a block and no end;
   `close --outcome` ends it. A `done` end needs `--goal-met`, and a review's names what it read: `--refs <review>,<head>`.
+  No other session closes with `--refs`: a helper's review is one `spawn` line, kind `review`, in the ledger of the session
+  that started it, with `--worker`, `--outcome done` and the same `--refs`.
 - The prompt hook writes one `touch` per prompt, `cause: untagged`, with `prompt_origin` (`human`, `loop`, `peer`,
   `notification`). At close the session emits one tagged touch per prompt from a person that changed the work.
 - `--fp <system>:<failure-class>` and `--prior found|missed|none` type a failure so a repeat is found by its class.

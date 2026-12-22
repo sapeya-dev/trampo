@@ -189,11 +189,16 @@ def emit_problem(ws, a):
 
 
 def bound_item():
-    """The item whose worker, or a helper of it, is writing, or '' when none is."""
+    """The item whose worker, or a helper of it, is writing, '' when none is, None when it cannot be told."""
     import run
-    here = Path(os.path.realpath(os.getcwd()))
-    trees = ((Path(os.path.realpath(str(b.get('worktree')))), str(b.get('item'))) for b in common.bindings())
-    return os.environ.get(run.WORKER_ENV) or next((item for tree, item in trees if tree in (here, *here.parents)), '')
+    if os.environ.get(run.WORKER_ENV):
+        return os.environ[run.WORKER_ENV]
+    try:
+        here = Path(os.path.realpath(os.getcwd()))
+        trees = [(Path(os.path.realpath(str(b.get('worktree')))), str(b.get('item'))) for b in common.bindings()]
+        return next((item for tree, item in trees if tree in (here, *here.parents)), None if common.unread_bindings() else '')
+    except (OSError, ValueError):
+        return None
 
 
 def emit(ws, a):
@@ -203,7 +208,7 @@ def emit(ws, a):
     ev = {'kind': a.kind, 'ev': a.ev, **{k: getattr(a, k) for k in FIELDS}, 'who': identity(ws) or None}
     if a.goal_met:
         ev['goal_met'] = a.goal_met.strip()
-    if a.ev in ('start', 'end'):
+    if a.ev in ('start', 'end', 'spawn'):
         ev.update(sitting=getattr(a, 'session', None) or common.runtime_session_id() or None, bound=bound_item())
     if a.ev == 'start':
         ev.update(core_version=common.core_version(), modes_sha=modes_sha(ws))
@@ -974,6 +979,10 @@ def close_session(ws, a):
         return ('nothing to close: this assistant session files under no open ledger. Either it was closed already, or it never '
                 'opened one: ask the person once whether to backfill it (event.py open --note backfilled)')
     sid, kind = now[0], now[1] or 'adhoc'
+    if a.refs and (a.park or kind != 'review'):
+        sys.exit(f'nothing was closed: --refs names what a review read, so it goes on the end of a review session, and {sid} is '
+                 f'{"parked, not ended" if kind == "review" else "a " + kind + " ledger"}. A review by a helper is one line in the '
+                 'ledger of the session that started it: event.py emit --ev spawn --kind review --worker <id> --outcome done --refs <review>,<head>')
     left = untagged(session_events(ws, sid))
     tags = f' {left} untagged touches: tag each prompt that changed the work (emit --ev touch --cause <cause> --by agent).' if left else ''
     if a.park:

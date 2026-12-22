@@ -7,6 +7,7 @@ import json
 import shutil
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -1261,11 +1262,12 @@ class Confirm(Case):
     def test_a_review_by_the_worker_or_a_helper_it_started_does_not_count(self):
         own = ": the review on record is by the item's own session or a helper of it"
         for name, given in {'binding': {'bound': 'W-1'}, 'sitting': {'sitting': 'w1-sitting'}, 'parent': {'start': {'parent': 'w1'}},
-                            'spawn': {'sitting': 'helper'}}.items():
+                            'spawn': {'sitting': 'helper'}, 'short id': {'sitting': '7c5dcf5d-aa'}}.items():
             with self.subTest(name):
                 self.tearDown()
                 self.setUp()
-                common.append(self.ws, 'w1', {'kind': 'card', 'ev': 'spawn', 'worker': 'helper'})
+                for helper in ('helper', '7c5dcf5d'):
+                    common.append(self.ws, 'w1', {'kind': 'card', 'ev': 'spawn', 'worker': helper})
                 self.confirmed(lambda ref, head: {'r1': {'refs': [ref, head], **given}}, own)
 
     def test_a_review_by_another_session_at_the_head_counts(self):
@@ -1278,6 +1280,61 @@ class Confirm(Case):
                 self.tearDown()
                 self.setUp()
                 self.confirmed(lambda ref, head: {'r1': {'refs': [ref, head], **given}}, why)
+
+    def test_an_item_done_again_since_the_upgrade_is_judged_by_its_newest_start(self):
+        ref = self.reviewed()
+        head = self.slot('code-host', 'status', ref)[0]['head']
+        self.session('r1', ref, refs=[ref, head])
+        shown, why = release_gate.other_review(self.ws, 'W-1', ref, head)
+        self.assertFalse(shown)
+        self.assertIn('no start line says which assistant session did W-1 last', why)
+        self.assertIn('do the item again in a new session', why)
+        self.session('w2', 'W-1', kind='card', bound='W-1')
+        self.assertEqual(release_gate.other_review(self.ws, 'W-1', ref, head), (True, ''))
+
+    def test_a_helpers_review_counts_only_from_a_ledger_that_is_not_the_items(self):
+        ref = self.reviewed(sitting='w1-sitting', bound='W-1')
+        head = self.slot('code-host', 'status', ref)[0]['head']
+        common.append(self.ws, 'lead', {'kind': 'run', 'ev': 'start', 'subject': 'export'})
+        common.append(self.ws, 'w1', {'kind': 'card', 'ev': 'spawn', 'worker': 'reviewer'})
+        line = {'kind': 'review', 'ev': 'spawn', 'worker': 'reviewer', 'outcome': 'done', 'refs': [ref, head], 'sitting': 'c1', 'bound': ''}
+        for sid, change, counts in (('w1', {}, False), ('lead', {'bound': 'W-1'}, False), ('lead', {'sitting': 'w1-sitting'}, False),
+                                    ('lead', {'worker': None}, False), ('lead', {'outcome': None}, False), ('lead', {}, True)):
+            with self.subTest(sid=sid, change=change):
+                common.append(self.ws, sid, {**line, **change})
+                self.assertEqual(release_gate.other_review(self.ws, 'W-1', ref, head)[0], counts)
+
+    def typed(self, skill, verb, given, session):
+        """Run the one event.py command a skill gives for `verb`, word for word, in this assistant session."""
+        text = (HERE.parent.parent / 'modules' / skill / 'SKILL.md').read_text()
+        found = re.findall(rf'`python3 \$\{{CLAUDE_PLUGIN_ROOT\}}/core/scripts/event\.py ({verb} [^`]*)`', text)
+        self.assertEqual(len(found), 1, f'{skill} gives one {verb} command')
+        words = shlex.split(re.sub(r'<([^>]*)>', lambda m: given[m[1]], found[0]))
+        with contextlib.chdir(self.ws), mock.patch.dict(os.environ, {'CLAUDE_CODE_SESSION_ID': session}), contextlib.redirect_stdout(io.StringIO()) as out:
+            event.main(words)
+        return out.getvalue()
+
+    def test_what_the_skills_say_to_type_records_a_review_that_confirm_accepts(self):
+        for who in ('person', 'helper'):
+            with self.subTest(who):
+                self.tearDown()
+                self.setUp()
+                ref = self.reviewed(sitting='w1-sitting', bound='W-1')
+                self.slot('code-host', 'sim-check', ref, 'build', 'passed')
+                head = self.slot('code-host', 'status', ref)[0]['head']
+                with contextlib.redirect_stdout(io.StringIO()):
+                    event.main(['open', '--ws', str(self.ws), '--kind', 'run', '--subject', 'export', '--session', 'c1'])
+                lead = common.active(self.ws, 'c1')[0]
+                self.assertIn('no review by another session', self.cmd('confirm', 'W-1'))
+                given = {"the review's id, with - for # and /": ref, 'review': ref, 'full head commit': head, 'how it was checked': 'read whole',
+                         "the run's sid": lead, "the helper's id": '9a8b7c6d'}
+                if who == 'person':
+                    self.typed('mode-review/skills/review', 'open', given, 'p1')
+                    self.typed('mode-review/skills/review', 'close', given, 'p1')
+                else:
+                    self.typed('mode-run/skills/controller', 'emit', given, 'c1')
+                self.assertNotIn('no review by another session', self.cmd('confirm', 'W-1'))
+                self.assertEqual(common.active(self.ws, 'c1')[0], lead)
 
     def test_the_requirement_is_read_from_run_in_the_teams_settings(self):
         ref = self.reviewed()
