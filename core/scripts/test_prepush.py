@@ -1090,7 +1090,7 @@ class HonestMerges(HistoryWorld):
 class TwoSpellings(HistoryWorld):
     """Two spellings of a control file are one file: a clone on a disk that ignores letter case holds only one of them."""
 
-    PAIRS = ('slots/x', 'SLOTS/x'), ('slots/\u00e9', 'slots/\u00c9'), ('slots/\u00e9', 'slots/e\u0301'), ('slots/ma\u00dfe', 'Slots/MASSE')
+    PAIRS = ('slots/x', 'SLOTS/x'), ('slots/\u00e9a', 'Slots/\u00e9A')
 
     def setUp(self):
         super().setUp()
@@ -1115,6 +1115,19 @@ class TwoSpellings(HistoryWorld):
                 both = self.made([self.team], {one: 'x\n', other: 'mine\n'}, self.slots)
                 versions = prepush.Versions(self.ws, both, team=self.team)
                 self.assertEqual(set(versions.read([one])[one].text[both]), {one, other})
+
+    def test_a_name_with_another_look_alike_letter_is_a_file_of_its_own(self):
+        for other in ('\u017flots/x', 'slots/\u212a', 'SLOTS/x'):
+            one = 'slots/k' if other.startswith('slots') else 'slots/x'
+            with self.subTest(ascii(other)):
+                theirs = self.made([self.team], {other: 'theirs\n'}, self.slots)
+                mine = self.made([self.team], {one: 'mine\n'}, self.slots)
+                self.assertTrue(self.problems(theirs, mine))
+                held = self.made([self.team], {other: 'old\n'}, self.slots)
+                newer = self.made([held], {other: 'theirs\n'}, self.slots)
+                work = self.made([newer, self.made([newer], {one: 'mine\n'}, self.slots)], {one: 'mine\n'})
+                back = self.made([work, self.made([held], {one: 'mine\n'}, self.slots)], {other: 'old\n'})
+                self.asked(newer, back, back, other)
 
     def test_honest_changes_to_a_spelling_pass(self):
         renamed = {'slots/x': None, 'Slots/x': 'slots/x\n'}
@@ -1611,7 +1624,7 @@ class Boundary(Case):
         self.commit('add an approver', 'workspace.yaml', self.more_approvers())
         tip = testenv.sh(self.ws, 'git', 'rev-parse', 'HEAD')
         for branch, ref in (('main', 'refs/heads/Main'), ('main', 'refs/Heads/main'), ('\u00e9quipe', 'refs/heads/\u00c9quipe'),
-                            ('\u00e9quipe', 'refs/heads/e\u0301quipe'), ('stra\u00dfe', 'refs/heads/STRASSE')):
+                            ('\u00e9quipe', 'refs/heads/e\u0301quipe'), ('\u1fb4', 'refs/heads/\u03b1\u0345\u0301'), ('stra\u00dfe', 'refs/heads/STRASSE')):
             with self.subTest(ascii(ref)):
                 said = self.refs(('x', tip, ref, none), branch=branch)
                 self.assertEqual(len(said), 1)
@@ -1637,8 +1650,12 @@ class Boundary(Case):
         line = 'x', testenv.sh(self.ws, 'git', 'rev-parse', 'HEAD'), 'refs/heads/Main', old
         self.assertEqual(self.refs(line), [])
         testenv.sh(self.ws, 'git', 'update-ref', '-d', 'refs/remotes/origin/main')
-        with self.assertRaisesRegex(prepush.CannotTell, 'run git fetch origin'):
+        with self.assertRaisesRegex(prepush.CannotTell, 'run git fetch origin') as refused:
             self.refs(line)
+        step = re.search(r'run git (fetch \S+ \S+),', str(refused.exception))[1].split()
+        testenv.sh(self.ws, 'git', 'config', 'remote.origin.fetch', '+refs/heads/Main:refs/remotes/origin/Main')
+        testenv.sh(self.ws, 'git', *step)
+        self.assertEqual(self.refs(line), [])
 
     def test_a_push_to_another_spelling_never_moves_the_packed_team_branch(self):
         team = testenv.sh(self.origin, 'git', 'rev-parse', 'main')
