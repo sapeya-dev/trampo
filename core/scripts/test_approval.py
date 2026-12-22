@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -21,6 +22,7 @@ import common  # noqa: E402
 import doctor  # noqa: E402
 import event  # noqa: E402
 import hooks  # noqa: E402
+import slot  # noqa: E402
 
 GATES = 'gated_commands:\n  send to client: deliver\\.sh\n  deploy to production: deploy\\.sh\n'
 SEND = './deliver.sh sessions/refund-letter/reply.txt'
@@ -1010,7 +1012,7 @@ class Pending(Case):
         return [e for e in common.session_events(self.ws, self.sid) if e['ev'] == 'approve'][-1]
 
     def test_the_one_pending_item_is_approved_by_its_description(self):
-        self.assertIn('"offsets"', self.write(self.table, self.SHOWN))
+        self.assertIn('"Yes, go ahead with offsets.csv"', self.write(self.table, self.SHOWN))
         agreed = ('human', 'I checked it myself.\n\n1. Yes. Change the P-12 row in the offsets table from +0.20 to -0.20, as shown.\n'
                            '2. Leave the other job as it is. Nothing there needs to change.')
         self.assertIsNone(self.write(self.table, self.SHOWN, agreed))
@@ -1050,6 +1052,67 @@ class Pending(Case):
         self.assertEqual(self.last()['gate'], 'send to client')
         self.assertIsNone(self.write(self.table, self.SHOWN, ('human', 'yes, change offsets.csv')))
         self.assertEqual(self.last()['gate'], 'outside the workspace')
+
+
+REFUSING = ('no', 'not', "don't", 'dont', 'wait', 'hold', 'stop', 'if', 'unless', 'until', 'once', 'after', 'when', 'provided', 'only',
+            'first', 'before', 'but', 'yet', 'as long as')
+
+
+class TheYesARefusalSuggests(Case):
+    """Whatever yes a refusal shows the person opens that gate when they type it, also for a name that holds a refusal word."""
+    extra = GATES + 'outside: ask-first\n'
+
+    def setUp(self):
+        super().setUp()
+        away = Path(self.tmp.name) / 'elsewhere'
+        for patch in (mock.patch.object(hooks, 'temp_dirs', return_value=[]), mock.patch.object(slot, 'head_of', return_value='0123456789abcdef' * 2),
+                      mock.patch.object(event, 'qa_verdict', return_value=('', 'SKIPPED', True))):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.calls = {
+            'command': lambda name: ('Bash', {'command': f'./deliver.sh sessions/{name}/reply.txt'}),
+            'close': lambda name: ('Bash', {'command': f'python3 event.py close --ws . --sid {self.sid} --outcome done'}),
+            'merge': lambda name: ('Bash', {'command': f'python3 slot.py . code-host merge {name}#12'}),
+            'outside': lambda name: ('Write', {'file_path': str(away / f'{name}.md'), 'content': 'x'}),
+            'skill': lambda name: ('Write', {'file_path': str(self.ws / f'.claude/skills/{name}/SKILL.md'), 'content': 'x'})}
+
+    def test_it_opens_the_gate_during_a_turn_and_between_turns(self):
+        for n, word in enumerate(REFUSING):
+            name = re.sub(r'\W', '-', word) + '-item'
+            (common.state_dir(self.ws) / 'active-sid.c1').unlink()
+            with contextlib.redirect_stdout(io.StringIO()):
+                event.main(['open', '--ws', str(self.ws), '--kind', 'card', '--subject', name, '--session', 'c1'])
+            self.sid = common.active(self.ws, 'c1')[0]
+            for m, (gate, call) in enumerate(self.calls.items()):
+                with self.subTest(gate=gate, name=name):
+                    (common.state_dir(self.ws) / 'waiting.c1.json').unlink(missing_ok=True)
+                    before = person(f'Yes, merge {name}#12' if gate == 'merge' else 'get it ready', 0)
+                    why = self.gate(*call(name), before) or 'opened with no yes'
+                    shown = re.findall(r'"((?:Yes,|Approved) [^"]*)"', why)
+                    self.assertEqual(len(shown), 1, why)
+                    self.assertIsNone(self.gate(*call(name), before, (person, midturn)[(n + m) % 2](shown[0], 5)))
+
+
+class ANameThatHoldsARefusalWord(unittest.TestCase):
+    def test_every_other_word_is_read_as_before(self):
+        for said, key in (('no, stop-loss', 'stop-loss'), ('stop stop-loss', 'stop-loss'), ('Yes, go ahead with stop-loss. No, stop.', 'stop-loss'),
+                          ("don't send stop-loss", 'stop-loss'), ('Yes, go ahead with stop-loss and no-reply-fix', 'stop-loss'),
+                          ('Yes, go ahead with stop-loss-first', 'stop-loss'), ('Yes, stop-loss if the total is right', 'stop-loss'),
+                          ('Yes, stop-loss: only the first page', 'stop-loss'), ('Yes. Stop-loss: wait', 'stop-loss'),
+                          ('stop-loss', 'stop-loss'), ('Stop-loss.', 'stop-loss'), ('Yes, change slots/no-reply', 'slots/')):
+            self.assertNotEqual(approval.verdict(said, key), 'yes', said)
+        for said in ('no, stop-loss', 'stop stop-loss', "don't send stop-loss", 'Stop-loss.', 'Yes, go ahead with stop-loss. No, stop.'):
+            self.assertEqual(approval.verdict(said, 'stop-loss'), 'no', said)
+
+    def test_a_name_that_is_only_such_a_word_stays_a_no(self):
+        for key in ('stop', 'no', 'Wait', 'first'):
+            for said in (key, f'{key}.', f'{key} it', f'Yes, {key}', f'Yes, go ahead with {key}'):
+                self.assertEqual(approval.verdict(said, key), 'no', said)
+
+    def test_the_refusal_then_offers_no_yes_that_would_be_a_no(self):
+        self.assertIn('"Yes, go ahead with stop-loss"', hooks.opener('stop-loss', ['send']))
+        self.assertNotIn('Yes, go ahead', hooks.opener('stop', ['send']))
+        self.assertIn('send', hooks.opener('stop', ['send']))
 
 
 class Tripwire(Case):

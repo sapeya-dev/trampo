@@ -53,8 +53,9 @@ Three things open a gate, and the assistant can write none of them.
    followed on the same line by the sentence that names it. It is a no when the sentence naming the subject, or the
    next sentence on its line, holds a refusal word (no, not, don't, wait, hold, stop) or a condition (if, unless,
    until, once, after, when, before, only, first, but, yet), or when the message holds a refusal of fewer than four
-   other words. A refusal about another point, in a sentence that does not name the subject, is not read. A message
-   that is neither is ignored, and the latest message that is one or the other decides, so a later no wins. When in
+   other words. The subject's own whole name is not read for these words, so a yes to `stop-loss` can stand, unless the
+   name is only such a word or is all the message says. A refusal about another point, in a sentence that does not name
+   the subject, is not read. A message that is neither is ignored, and the latest message that is one or the other decides, so a later no wins. When in
    doubt it is a no. It counts only when the person at the keyboard, as the machine names them, is an approver.
    Otherwise the assistant hands over the exact draft, says who can approve, and parks.
 
@@ -67,8 +68,8 @@ Three things open a gate, and the assistant can write none of them.
    command, and a message from another agent or a notification, never counts.
 
    For a file change that waits outside the workspace the subject is the file's name. While that write is the only
-   one waiting in the sitting, a yes typed after it was refused may also name it by the words of its file name the
-   hook printed (a code such as `acct-77` whole, a word of five letters or more by its start). With two or more
+   one waiting in the sitting, a yes typed after it was refused may also name it by the words of its file name
+   (a code such as `acct-77` whole, a word of five letters or more by its start). With two or more
    waiting, the yes names the file. When the file's path matches one of the team's `gated_commands` patterns, the
    approval is recorded under that gate's name.
 2. **A bare yes through the ask-a-person slot.** The command ends with `# ask-yes <reply id>`. The reply must be the

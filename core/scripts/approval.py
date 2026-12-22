@@ -173,6 +173,14 @@ def described(text, also):
     return any(re.search(rf'(?<![\w-]){re.escape(a)}' + (r'(?![\w-])' if re.search(r'\d', a) else ''), text, re.I) for a in also)
 
 
+def beside(text, key):
+    """The text without the subject's whole name, or as it is when the name is all it says or is itself a refusal word."""
+    if not key or key.endswith('/') or NO.fullmatch(key) or CONDITION.fullmatch(key):
+        return text
+    rest = re.sub(rf'(?<![\w-]){re.escape(key)}(?![\w-])', '_', text, flags=re.I)
+    return rest if re.search(r'[^\W_]', rest) else text
+
+
 # a refusal that points back at the thing just agreed to: "don't send it", "not that one", "hold this"
 POINTS_BACK = re.compile(r"\b(?:no|not|don'?t|wait|hold|stop)\b(?:\W+[\w']+){0,2}?\W+(?:it|that|this)\b", re.I)
 
@@ -200,7 +208,7 @@ def verdict(text, key, also=(), action=()):
         return (head, terms) if colon and YES.search(head) and named(head) else (s, '')
 
     def refuses(s):
-        head, terms = parts(s)
+        head, terms = (beside(p, key) for p in parts(s))
         return bool(NO.search(head) or CONDITION.search(head) or NO.search(terms) or OPENS_CONDITION.search(terms))
 
     def agrees(s, after):
@@ -219,9 +227,9 @@ def verdict(text, key, also=(), action=()):
         return None
     ours = max((i for i, (s, after) in enumerate(pairs) if action and agrees(s, after) and described(s, action)), default=-1)
     for i, (s, after) in enumerate(pairs):
-        if named(s) and (refuses(s) or ((NO.search(after) or OPENS_CONDITION.search(after)) and not elsewhere(s, after))):
+        if named(s) and (refuses(s) or ((NO.search(beside(after, key)) or OPENS_CONDITION.search(beside(after, key))) and not elsewhere(s, after))):
             return 'no'
-        if NO.search(s) and length(s) < ABOUT_SOMETHING and not (i < ours and not described(s, action)):
+        if NO.search(beside(s, key)) and length(s) < ABOUT_SOMETHING and not (i < ours and not described(s, action)):
             return 'no'
     if any(agrees(s, after) for s, after in pairs):
         return 'yes'
@@ -384,7 +392,7 @@ def decide(ws, key, transcript, text='', cfg=None, also=(), since=0, action=(), 
         for es in threads:
             asked = {e.get('key') for e in es if e.get('ev') == 'ask' and same(e.get('subject', ''), key)}
             said += [{'text': e.get('text'), 'at': when(e), 'yes': False, 'who': e.get('by')} for e in es
-                     if e.get('ev') in REPLIES and e.get('key') in asked and NO.search(str(e.get('text', '')))
+                     if e.get('ev') in REPLIES and e.get('key') in asked and NO.search(beside(str(e.get('text', '')), key))
                      and any(same(e.get('by', ''), a) for a in approvers)]
     except (OSError, ValueError, StopIteration):
         why = f'reply {rid} could not be read from the bridge records'
