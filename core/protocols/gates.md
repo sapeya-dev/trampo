@@ -328,12 +328,14 @@ stop one that is trying. Known ways past, all confirmed on the system these hook
 - A hook that reads a command is passed by rewording it: quoting, a variable, a wrapper script, a function, command
   substitution, a tool the wiring does not list.
 - A shell write to the workspace's own `AGENTS.md` or `CLAUDE.md` passes the gate hook when the text can't tell which
-  file it is: a folder in a variable the line does not set to plain text (`"$DIR/CLAUDE.md"`), after any `cd` to a variable,
-  after `cd -` or a `cd` that may not have run (`cd x || ...`, `false && cd x; ...`), a name spelled by a pattern
-  (`[C]LAUDE.md`, `~+/CLAUDE.md`), a redirect after a `{ }` group that changed folder, or in another language that
-  changes folder first. A write to another file one of them imports or links to is not asked about either, except
-  `constitution.md`, nor is one to the other files the runtime loads (`CLAUDE.local.md`, `.claude/CLAUDE.md`,
-  `.claude/rules/`). The pre-push check reads the commit, so it refuses every one of the first kind and none of the second.
+  file it is: a folder in a variable the line does not set to plain text (`"$DIR/CLAUDE.md"`), after any `cd` to a
+  variable, after `cd -` or a `cd` that may not have run (`cd x || ...`, `false && cd x; ...`), a name spelled by a
+  pattern (`[C]LAUDE.md`, `~+/CLAUDE.md`), a redirect after a `{ }` group that changed folder, or in another language
+  that changes folder first. After a `cd` whose path has 4,096 characters or more and stays long without its `./` and
+  `sub/..`, such a write is refused by the file's name. A write to another file one of them imports or links to is not
+  asked about either, except `constitution.md`, nor is one to the other files the runtime loads (`CLAUDE.local.md`,
+  `.claude/CLAUDE.md`, `.claude/rules/`). The pre-push check reads the commit, so it refuses every one of the first kind
+  and none of the second.
 - The stop hook sees files written with a file tool, the session's own ledger, and changed files that one of the
   session's shell commands, as the hook reads it, wrote onto. A file written in a way the reader does not
   recognise is not seen.

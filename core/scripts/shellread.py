@@ -470,7 +470,8 @@ VALUE = re.compile(r"""["']?[^\s;&|<>"']*+""")
 CLASS = r'\[(?:\\.|[^\]\\])*\]'
 # what a group that only looks around holds, or a piece of an expression that can match a character
 PIECES = re.compile(rf'\(\?<?[=!]((?:{CLASS}|\\.|[^()\[\]\\])*)\)|({CLASS}|\(\?>|\\.|.)', re.S)
-KEEPS_THE_RUN = re.compile(r"""\[(?!\^)(?:\\[wd]|\\?[^\w\s;&|<>"'\\]|\w)*\]|\\(?:[wd]|[^\w\s;&|<>"'])|\(\?>|[^\s;&<>"'\\.\[]""")
+# a - inside a class is a range, and one between other signs may span a quote
+KEEPS_THE_RUN = re.compile(r"""\[(?!\^)-?(?:\\[wd-]|[a-zA-Z]-[a-zA-Z]|[0-9]-[0-9]|\\?[^\w\s;&|<>"'\\-]|\w)*-?\]|\\(?:[wd]|[^\w\s;&|<>"'])|\(\?>|[^\s;&<>"'\\.\[]""")
 OPTION_WORD = re.compile(r'-[\w-]*=?')
 WRITERS = {'tee': 'tee', 'truncate': 'truncate', 'in place': 'sed|perl', 'copy': 'cp|mv|install|rsync|ln|dd', 'curl': 'curl', 'wget': 'wget'}
 IN_PLACE = re.compile(r'\s-\w*i')
@@ -1048,11 +1049,33 @@ def commands(text):
 LONGEST_PATH = 4096
 
 
+def too_long(folder):
+    """Whether the system opens no folder of this text, so that a relative `cd` from it says no more."""
+    return folder is not None and len(folder) >= LONGEST_PATH
+
+
+def step(here, to):
+    """The folder `to` leads to, spelled as typed until that is too long and then without the names that lead nowhere."""
+    path = here if too_long(here) and not os.path.isabs(to) else os.path.join(here, to)
+    if path is here or not too_long(path):
+        return path
+    names = []
+    for name in path.split('/'):
+        if name == '..' and names[-1:] != ['..'] and not os.path.islink('/' + '/'.join(names)):
+            del names[-1:]
+        elif name not in ('', '.'):
+            names.append(name)
+        if len(names) > 200:
+            return path
+    # the /. since a group that comes back here has still moved; half the limit, so the next time waits for as much text again
+    short = '/' + '/'.join([*names, '.'])
+    return short if len(short) < LONGEST_PATH / 2 else path
+
+
 def moved_to(here, args):
-    """The folder `cd` leads to, spelled as typed."""
+    """The folder `cd` leads to, or None when the text can't tell."""
     to = os.path.expanduser(next((a for a in args if not re.fullmatch(r'-[LPe@]+|--', a)), '~'))
-    known = os.path.isabs(to) or here is not None and len(here) < LONGEST_PATH
-    return os.path.join(here or '', to) if known else None
+    return None if here is None and not os.path.isabs(to) else step(here or '', to)
 
 
 def take(toks, count, levels, header):
@@ -1067,7 +1090,7 @@ def take(toks, count, levels, header):
             levels.append(Level(level.here, level.function or body, body, word == 'case'))
         elif change < 0 and len(levels) > 1:
             around, ended = levels[-2], levels.pop().end()
-            around.here, around.moved = ended, around.moved or ended != around.here
+            around.here, around.moved = ended, around.moved or ended != around.here or too_long(ended)
         elif word == 'then':
             level.begin(level.here)
         elif word in ('elif', 'else'):

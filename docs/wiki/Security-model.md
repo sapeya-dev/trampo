@@ -316,8 +316,9 @@ These are stated in `core/protocols/gates.md` as known ways past the hooks.
 - A hook that reads a command is passed by rewording it: quoting, a variable, a wrapper script, a function,
   command substitution, a tool the wiring does not list.
 - A shell write to the workspace's own `AGENTS.md` or `CLAUDE.md` passes the gate hook when the text can't tell which
-  file it is, such as `echo x > "$DIR/CLAUDE.md"`; the pre-push check still refuses its commit. A file one of them imports
-  or links to, other than `constitution.md`, and the other files the runtime loads (`CLAUDE.local.md`,
+  file it is, such as `echo x > "$DIR/CLAUDE.md"`; the pre-push check still refuses its commit. After a `cd` whose path has
+  4,096 characters or more and stays long without its `./` and `sub/..`, such a write is refused by the file's name. A file
+  one of them imports or links to, other than `constitution.md`, and the other files the runtime loads (`CLAUDE.local.md`,
   `.claude/CLAUDE.md`, `.claude/rules/`) change with no yes: a reviewer reads those.
 - A hook that times out or throws lets the call through. Every hook lets the call through when it cannot tell.
   The gate hook has 15 seconds. The time it takes grows with the
