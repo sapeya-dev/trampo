@@ -604,11 +604,11 @@ def last_word(run, item):
 
 
 def claimed_away(run, item):
-    """{digest: (file, what it says)} of the claims other copies of the workspace hold for the item. The digest is of the whole
+    """{digest: (file, claim, what it says)} of the claims other copies of the workspace hold for the item. The digest is of the whole
     claim, so a renewed one is a new one: two machines' clocks say no order."""
     here = claims.copy_of(run.ws)
     return {hashlib.sha256(f'{n} {json.dumps(r, sort_keys=True)}'.encode()).hexdigest()[:8]:
-            (n, '{} {}, by {} in copy {} at {}'.format(*(shown(r.get(k), 60).replace('`', "'") for k in ('kind', 'key', 'holder', 'copy', 'at'))))
+            (n, r, '{} {}, by {} in copy {} at {}'.format(*(shown(r.get(k), 60).replace('`', "'") for k in ('kind', 'key', 'holder', 'copy', 'at'))))
             for n, r in run.shared if r.get('item') == item and r.get('copy') != here}
 
 
@@ -689,7 +689,7 @@ def worker_fate(run, item, listing):
             return 'unsure', f'{says}, a word not known here. End it with `claude stop {session}` and ask again', session
         if max(r['started'], marks.get(session, (0,))[0]) >= since and (not shared or session in marks or fits(r)):
             ended.append((r['started'], says, session))
-    unchecked = [f'another copy of the workspace holds a claim for it ({what})' for digest, (_, what) in claimed_away(run, item).items()
+    unchecked = [f'another copy of the workspace holds a claim for it ({what})' for digest, (*_, what) in claimed_away(run, item).items()
                  if not gone or digest not in seen]
     if gone and not unchecked:
         return 'gone', f'{who} said so at {datetime.fromtimestamp(said, timezone.utc).strftime(common.TS)}', None
@@ -1485,13 +1485,26 @@ def unplanted(ws, item):
                       f'{instructions.STEERS}, in a folder a worker writes: a person reads it and removes it first')
 
 
+def not_level(ws, item):
+    """Why this copy could not be brought level with the team's and what to do, or None. A replay this sync could not finish is
+    dropped; one that waited before it may hold what a person settled."""
+    waits = Path(common.git(ws, 'rev-parse', '--path-format=absolute', '--git-common-dir')[1]) / 'trampo-sync'
+    before = waits.exists()
+    if claims.level(ws):
+        return None
+    sync = [sys.executable, '-B', str(Path(__file__).resolve().with_name('sync.py')), str(Path(ws).resolve())]
+    if waits.exists() and not before:
+        subprocess.run([*sync, '--abort'], capture_output=True)
+    return (f"this copy could not be brought level with the team's, so what other copies claim for {item} may be out of date: run "
+            f'`{shlex.join(["python3", *sync[1:]])}` and settle what it names')
+
+
 def dispatch(run, item, brief, worktree):
+    stale = not_level(run.ws, item)
     apart(run, item)
     why = linked(run.ws.resolve() / 'sessions' / item)
     if why:
         raise Refused(why)
-    unplanted(run.ws, item)
-    level = claims.level(run.ws)
     ledger = run.ledger()
     if item not in ledger:
         raise Refused(f'{item} is not in the run ledger: plan it first')
@@ -1525,11 +1538,19 @@ def dispatch(run, item, brief, worktree):
     unproven = credentials_unproven(run.ws)
     if unproven:
         raise Refused('; '.join(unproven))
-    if fate == 'gone' and level:
-        claims.drop(run.ws, [name for name, _ in claimed_away(run, item).values()], f'claims released: the worker of {item} is gone')
-    ports = claims.ports(run.ws, item, f'run {run.name}') if claims.port_range(worker_config(run.ws)) else ()
+    away, ranged = {n: r for n, r, _ in claimed_away(run, item).values()}, claims.port_range(worker_config(run.ws))
+    if stale and (away or ranged):
+        raise Refused(f'{stale}, then dispatch {item} again')
+    if stale:
+        print(f'{item}: {stale}', file=sys.stderr)
+    elif not claims.withdraw(run.ws, item, away):
+        raise Refused(f"what other copies of the workspace claim for {item} changed while it was checked, or the team's copy could not be "
+                      f'reached: no worker is started. Dispatch {item} again, which asks about what is there then')
+    ports = claims.ports(run.ws, item, f'run {run.name}') if ranged else ()
     if ports is None:
         raise Refused(f'no block of ports under run: ports is free and shared for {item} yet: dispatch it again once one is')
+    # after the last sync, which can bring such a file
+    unplanted(run.ws, item)
     controller, (model, effort) = dispatcher(), worker_model(approval.approved_config(run.ws))
     # worked out before the binding, which replaces the item's running one, so a refusal here leaves that one as it was
     start, rules = settings(run.ws, item, tree, hosts, ports, controller), handover.rules(run.ws)

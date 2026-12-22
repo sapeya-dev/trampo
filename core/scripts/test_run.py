@@ -2015,6 +2015,10 @@ class DeadWorker(DispatchWorld):
         self.coding()
         self.to('parked')
         self.listed()
+        clock = itertools.count(10)
+        stamps = mock.patch.object(claims, 'stamp', lambda: f'2026-01-05T10:00:{next(clock)}Z')
+        stamps.start()
+        self.addCleanup(stamps.stop)
         rename, far = Path.rename, lambda: mock.patch.object(claims, 'copy_of', lambda ws: 'another-copy')
 
         def at_the_removal(change):
@@ -2033,7 +2037,7 @@ class DeadWorker(DispatchWorld):
                     with far():
                         self.changes(self.ws)['retaken']()
                     self.printed(self.refused('cannot be told'), 'gone')
-                    with when(there), mock.patch.object(claims, 'stamp', lambda: '2099-01-05T10:00:00Z'):
+                    with when(there):
                         self.refused('changed while it was checked')
                     self.assertIn('late' if name == 'added' else 'app', [r['key'] for _, r in claims.shared(self.ws)])
                     self.refused('cannot be told', 'holds a claim')
@@ -2056,16 +2060,20 @@ class DeadWorker(DispatchWorld):
             self.tearDown()
             self.setUp()
 
-    def test_a_copy_that_cannot_be_brought_level_is_named_and_dispatch_leaves_no_replay_of_its_own(self):
-        other = self.clones()
+    def diverged(self, ports=''):
+        other = self.clones(ports)
         self.cell('gone')
         self.commit(other, 'plan.md', 'theirs\n')
         self.assertTrue(claims.level(other))
         self.commit(self.ws, 'plan.md', 'ours\n')
+
+    def test_a_copy_that_cannot_be_brought_level_is_named_and_leaves_no_replay(self):
+        self.diverged()
         self.assertIn('could not be brought level', self.go())
         self.assertFalse(self.replay().exists())
-        self.to('parked')
-        self.team('run:\n  ports: 20000-20009\n')
+
+    def test_with_ports_a_copy_that_cannot_be_brought_level_starts_nothing_and_a_waiting_replay_is_kept(self):
+        self.diverged('20000-20009')
         said = self.refused('could not be brought level')
         self.assertFalse(self.replay().exists())
         command = next(c for c in re.findall(r'`([^`]+)`', said) if 'sync.py' in c)
