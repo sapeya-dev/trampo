@@ -24,6 +24,8 @@ from untrusted import state_note  # noqa: E402
 Refused = colours.Refused
 CHECKS = ('tests', 'review', 'proof')
 REMOTE = 'origin'
+SESSION = re.compile(r'[0-9a-f]{8}[0-9a-f-]*')
+COMMIT = re.compile(r'[0-9a-f]{7,64}')
 BASE = re.compile(r'[\w][\w./-]{0,99}')
 HUNK = re.compile(rb'(?m)^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@')
 INDEX = re.compile(rb'(?m)^index [0-9a-f]+\.\.[0-9a-f]+(?: \d+)?\n')
@@ -216,6 +218,42 @@ def reviewed_at(ws, review, head):
         if rec.get('state') == 'reviewed' and head and rec.get('head') == head:
             return True
     return False
+
+
+def same_session(a, b):
+    """Whether two ids name one session: the runtime prints a short id and stamps the full one."""
+    short, full = sorted((str(a), str(b)), key=len)
+    return short == full or bool(SESSION.fullmatch(short)) and full.startswith(short)
+
+
+def other_review(ws, item, review, head):
+    """(whether a session other than the item's own finished a review of `review` at `head`, what the records say if none did)."""
+    events, earlier, why = common.load_events(ws)[0], '', ''
+    opened = [e for e in events if e.get('ev') == 'start' and e.get('subject') == item and e.get('kind') != 'review']
+    wrote = {e['sid'] for e in opened}
+    own = {x for e in events if e['sid'] in wrote for x in (e['sid'], e.get('worker' if e.get('ev') == 'spawn' else 'sitting')) if x}
+    for done in reversed([e for e in events if e.get('kind') == 'review' and e.get('ev') in ('end', 'spawn') and e.get('outcome') == 'done']):
+        ledger = [e for e in events if e['sid'] == done['sid'] and e.get('ev') in ('start', 'end')]
+        helper, said = done.get('worker'), ledger if done['ev'] == 'end' else [done]
+        ref, at = [*(done.get('refs') or [said[0].get('subject')]), ''][:2]
+        if ref != str(review):
+            continue
+        # a helper's free name may be the name of another session's helper too
+        ids = {done['sid'], helper if SESSION.fullmatch(str(helper)) else None, *(e.get(k) for e in (*ledger, done) for k in ('sitting', 'parent'))}
+        if item in {e.get('bound') for e in (*ledger, done)} or any(same_session(a, b) for a in ids - {None} for b in own):
+            why = why or "the review on record is by the item's own session or a helper of it"
+        elif not opened or not opened[-1].get('sitting'):
+            why = why or (f'no start line says which assistant session did {item} last (one from before the upgrade cannot): do the item '
+                          'again in a new session, then have it reviewed again')
+        elif any(e.get('bound') is None or not e.get('sitting') for e in said) or done['ev'] == 'spawn' and not helper:
+            why = why or 'the records do not show which session reviewed it'
+        elif not COMMIT.fullmatch(str(at)):
+            why = why or 'a review of it ended without naming the head it read'
+        elif head and head.startswith(at):
+            return True, ''
+        else:
+            earlier = earlier or f"reviewed at {at[:7]}, not at the head {(head or 'unknown')[:7]}"
+    return False, earlier or why
 
 
 def review_agents(ws):

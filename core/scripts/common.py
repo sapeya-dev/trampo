@@ -577,6 +577,21 @@ def session_ledger(ws, sid):
     return [e for e in events if e.get('sid') == sid], bad
 
 
+def ledger_kind(events):
+    """The kind one ledger was opened with, from all its events in time order: its first start's, or with no start its first
+    line's that is not a spawn, whose kind is the helper's. None when neither says."""
+    said = [(e.get('ev'), e['kind']) for e in events if e.get('kind') and e.get('ev') != 'spawn']
+    return next((kind for ev, kind in said if ev == 'start'), said[0][1] if said else None)
+
+
+def ledger_kinds(events):
+    """{sid: ledger_kind} of the events of many ledgers, which must not be cut to a window first."""
+    by_sid = {}
+    for e in events:
+        by_sid.setdefault(e.get('sid'), []).append(e)
+    return {sid: ledger_kind(es) for sid, es in by_sid.items()}
+
+
 def session_events(ws, sid):
     return session_ledger(ws, sid)[0]
 
