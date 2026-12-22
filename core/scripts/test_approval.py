@@ -1388,6 +1388,47 @@ class ANameThatHoldsARefusalWord(unittest.TestCase):
         self.assertIn('send', hooks.opener('stop', ['send']))
 
 
+class PushesThatRunNoHook(Case):
+    """The gate hook on a push git runs no pre-push hook for, or one told of another place, in the workspace's repository only."""
+
+    def setUp(self):
+        super().setUp()
+        self.code = testenv.workspace(self.ws / 'code')
+        (self.code / 'workspace.yaml').unlink()
+        self.linked = Path(self.tmp.name) / 'linked'
+        testenv.sh(self.ws, 'git', 'add', 'workspace.yaml')
+        testenv.sh(self.ws, 'git', 'commit', '-q', '-m', 'workspace')
+        testenv.sh(self.ws, 'git', 'worktree', 'add', '-q', '-b', 'side', str(self.linked))
+
+    def test_each_is_refused_in_the_workspaces_repository(self):
+        for cmd in ('git send-pack origin main', 'git-send-pack ../origin.git main', '"$(git --exec-path)/git-send-pack" ../origin.git main',
+                    'git add . && git send-pack ../origin.git main', "sh -c 'git send-pack ../origin.git main'", 'git http-push https://x.invalid/r main',
+                    'git -C . send-pack ../origin.git main', "git se'nd-pa'ck ../origin.git main", 'cd code && cd .. && git send-pack ../origin.git main',
+                    'git -c alias.p=send-pack p ../origin.git main', 'cd code; git -C .. send-pack ../origin.git main',
+                    'git --work-tree=.. push', 'git --work-tree .. push origin main', 'GIT_WORK_TREE=.. git push', 'export GIT_WORK_TREE=..; git push',
+                    'env GIT_WORK_TREE=.. git push', 'git --git-dir=.git --work-tree=.. push', f'cd code && git --git-dir={self.ws}/.git push',
+                    'GIT_COMMON_DIR=code/.git git push', 'TRAMPO_PASS_PRE_PUSH=1 git push', 'export TRAMPO_PASS_PRE_PUSH=1 && git push origin main',
+                    'env TRAMPO_PASS_PRE_PUSH=1 git push', 'TRAMPO_PASS_PRE_PUSH=1; export TRAMPO_PASS_PRE_PUSH; git push',
+                    'declare -x TRAMPO_PASS_PRE_PUSH=1; git push', 'git config core.hooksPath .githooks', 'git config --local core.hookspath /x'):
+            with self.subTest(cmd):
+                self.assertIn('skips', self.bash(cmd) or '')
+        self.assertIn('skips', self.bash('git send-pack ../origin.git side', cwd=self.linked) or '')
+
+    def test_ordinary_pushes_and_a_code_repositorys_own_pass(self):
+        code, linked = self.code, self.linked
+        for cwd, cmd in ((self.ws, 'git push'), (self.ws, 'git push -u origin HEAD'), (self.ws, 'git push --force-with-lease origin side'),
+                         (self.ws, 'git push --tags'), (self.ws, 'git push origin v1'), (self.ws, 'git push origin --delete side'), (self.ws, 'git push origin :side'),
+                         (linked, 'git push -u origin HEAD'), (self.ws, f'git -C {linked} push'), (self.ws, 'git -C code push'), (code, 'git push origin main'),
+                         (self.ws, 'cd code && git push -u origin HEAD'), (self.ws, f'git --git-dir={code}/.git --work-tree=code push'),
+                         (self.ws, 'git -C code --work-tree=. push'), (self.ws, 'cd code && GIT_WORK_TREE=. git push'), (self.ws, 'git -C code send-pack x main'),
+                         (self.ws, 'git --work-tree=.. status'), (self.ws, 'git --work-tree=. stash push'), (self.ws, 'git help send-pack'),
+                         (self.ws, 'git commit -m "never git send-pack"'), (self.ws, 'grep -rn "git send-pack" docs'), (self.ws, 'git log --grep send-pack'),
+                         (self.ws, 'git config --get core.hooksPath'), (self.ws, 'git config core.hooksPath || true'),
+                         (self.ws, 'git config --local --unset core.hooksPath'), (self.ws, 'git -C code config core.hooksPath .githooks')):
+            with self.subTest(cmd):
+                self.assertIsNone(self.bash(cmd, cwd=cwd))
+
+
 class Tripwire(Case):
     def test_a_push_that_skips_the_boundary_is_stopped_and_a_plain_one_is_not(self):
         self.assertIn('skips', self.bash('git push --no-verify origin main'))

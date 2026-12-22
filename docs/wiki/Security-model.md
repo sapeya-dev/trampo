@@ -296,6 +296,20 @@ These are stated in `core/protocols/gates.md` as known ways past the hooks.
 - A no typed while a call is running is seen only once the runtime delivers it, when that call ends. It does not stop
   a gated call already let through: interrupt the turn for that.
 - A machine where no session has run has no pre-push hook, and a person can skip it.
+- The pre-push hook runs in git's own push from a repository where a session start installed it, and nowhere else. The
+  gate hook refuses the ways around it that an honest session could type. These get past both:
+  - an alias stored earlier that runs `git send-pack`, a program name built at run time, and a script or another
+    language that pushes;
+  - a push from another clone of the workspace, where no session has run, and a call from outside the workspace
+    that names it with `git -C`;
+  - a hook file made not executable;
+  - a change on the remote's side: a remote that is a folder on this machine or a host the account can log in to
+    (a fetch or a ref written there, `git receive-pack` run by hand), a bundle fetched there, and the code host's own page
+    or interface;
+  - a remote helper (`git remote-https`) driven by hand, and a program with its own git that runs no hooks.
+
+  `git svn dcommit` and `git p4 submit` run no pre-push hook either. They send to another system and don't move the
+  team branch. The backstop for all of these is the branch rule on the code host.
 - The pre-push check asks every workspace of the repository that a session started in. One besides the last stops
   counting once its `workspace.yaml` is gone, from the team branch too if it was there, or once its folder is gone or
   renamed. With the file gone from disk the check takes the team branch to be `main`, so a team on another branch has no

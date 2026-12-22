@@ -1657,8 +1657,40 @@ def first(ws, checks):
     return None
 
 
-PUSH_BYPASS = ('this push skips git\'s own hooks, where the team\'s boundary check runs, or sets a variable that moves the runtime\'s or git\'s own configuration. '
+PUSH_BYPASS = ('this skips git\'s own hooks, where the team\'s boundary check runs, names another git folder or work tree, or sets a variable that moves the runtime\'s or git\'s own configuration. '
                'Push plainly; if the check refuses, fix what it names or hand it to an approver')
+# git runs no pre-push hook for these two
+SENDS = re.compile(r'(?<![\w-])(?:git-)?(?:send-pack|http-push)(?![\w-])')
+MOVES_PUSH = re.compile(r'(?<!\w)(?:GIT_WORK_TREE|GIT_COMMON_DIR|TRAMPO_PASS_PRE_PUSH)=')
+MOVES_HOOKS = re.compile(r'(?i)^config .*(?<!\S)core\.hookspath (?!-)')
+
+
+def push_skips(cmd, ws, cwd):
+    """Whether the line sends this workspace's commits with no pre-push hook, or tells git or the hook of another place."""
+    import prepush
+    told = False
+    for text, toks in shellread.calls(cmd):
+        told = told or bool(MOVES_PUSH.search(text))
+        rest = shellread.unwrapped(toks) or ['']
+        if rest[0] == 'cd' and len(rest) == 2:
+            cwd = os.path.join(cwd, os.path.expanduser(rest[1]))
+        program, at, place, aliases = os.path.basename(rest[0]), 1, [], []
+        if not re.match(r'git(-|$)', program):
+            continue
+        while program == 'git' and at < len(rest) and rest[at].startswith('-'):
+            option = rest[at:at + (2 if rest[at] in shellread.GIT_VALUE_OPTIONS else 1)]
+            place += option if option[0].partition('=')[0] in ('-C', '--git-dir', '--work-tree') else []
+            aliases += option[1:] if option[0] == '-c' else []
+            at += len(option)
+        verb = ''.join(rest[at:at + 1]) if program == 'git' else program[4:]
+        moved = told or any(o.startswith(('--git-dir', '--work-tree')) for o in place)
+        if any(map(SENDS.search, [verb, *aliases])) or verb == 'push' and moved or MOVES_HOOKS.search(' '.join(rest[at:])):
+            ok, here = common.git(cwd, *place, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+            if ok and os.path.samefile(here, prepush.common_git_dir(ws)):
+                return True
+    return False
+
+
 PIPED_PUSH = ('this push, or the pre-push check run by hand, is piped into another program, and the shell then reports that program\'s exit status, '
               'so a refusal does not stop the line. Redirect the output to a file and read it in a second call, or run `set -o pipefail` first')
 
@@ -1761,6 +1793,7 @@ def answer_of(ws, data, cmd, path, cwd, unreadable, away):
         ('stub_why', lambda: stub_why(ws, cmd, path, cwd)),
         ('spawn_why', lambda: cmd and spawn_why(cmd, ws)),
         ('push_bypass', lambda: cmd and shellread.push_bypass(cmd) and PUSH_BYPASS),
+        ('push_skips', lambda: cmd and push_skips(cmd, ws, cwd) and PUSH_BYPASS),
         ('piped_push', lambda: cmd and shellread.piped_push(cmd) and PIPED_PUSH),
         ('control_why', lambda: control_why(ws, data, cmd, path)),
         team_copy,
