@@ -308,8 +308,9 @@ stop one that is trying. Known ways past, all confirmed on the system these hook
   gate hook refuses the ways around it that an honest session could type. These get past both:
   - an alias stored earlier that runs `git send-pack`, a program name built at run time, and a script or another
     language that pushes;
-  - a push from another clone of the workspace, where no session has run, and a call from outside the workspace
-    that names it with `git -C`;
+  - a push from another clone of the workspace, where no session has run, or one told of a copy of its git folder from
+    anywhere but the workspace's top folder;
+  - a call from outside the workspace that names it with `git -C`;
   - a hook file made not executable;
   - a change on the remote's side: a remote that is a folder on this machine or a host the account can log in to
     (a fetch or a ref written there, `git receive-pack` run by hand), a bundle fetched there, and the code host's own page

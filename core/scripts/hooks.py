@@ -1660,31 +1660,37 @@ def first(ws, checks):
 PUSH_BYPASS = ('this skips git\'s own hooks, where the team\'s boundary check runs, names another git folder or work tree, or sets a variable that moves the runtime\'s or git\'s own configuration. '
                'Push plainly; if the check refuses, fix what it names or hand it to an approver')
 # git runs no pre-push hook for these two
-SENDS = re.compile(r'(?<![\w-])(?:git-)?(?:send-pack|http-push)(?![\w-])')
-MOVES_PUSH = re.compile(r'(?<!\w)(?:GIT_WORK_TREE|GIT_COMMON_DIR|TRAMPO_PASS_PRE_PUSH)=')
-MOVES_HOOKS = re.compile(r'(?i)^config .*(?<!\S)core\.hookspath (?!-)')
+SENDS = re.compile(r'(?<![\w-])(?:git-)?(?:send-pack|http-push)(?![\w.-])')
+MOVES_PUSH = {'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'TRAMPO_PASS_PRE_PUSH'}
+MOVES_HOOKS = re.compile(r'(?i)^config (?!(?:get|list) |(?:.* )?(?:--get\S*|--list|-l) ).*(?<!\S)core\.hookspath (?!-)')
 
 
 def push_skips(cmd, ws, cwd):
     """Whether the line sends this workspace's commits with no pre-push hook, or tells git or the hook of another place."""
     import prepush
-    told = False
-    for text, toks in shellread.calls(cmd):
-        told = told or bool(MOVES_PUSH.search(text))
-        rest = shellread.unwrapped(toks) or ['']
+    kept, names = set(), lambda words: {w.partition('=')[0] for w in words if '=' in w} & MOVES_PUSH
+    for _, toks in shellread.calls(cmd):
+        start, rest = shellread.program_at(toks), shellread.unwrapped(toks) or ['']
+        if toks[start:start + 1] in ([], ['export'], ['declare'], ['typeset'], ['readonly']) or shellread.texts_to_run(toks):
+            kept |= names(toks)
+        if rest[0] == 'unset':
+            kept -= set(rest)
         if rest[0] == 'cd' and len(rest) == 2:
             cwd = os.path.join(cwd, os.path.expanduser(rest[1]))
-        program, at, place, aliases = os.path.basename(rest[0]), 1, [], []
-        if not re.match(r'git(-|$)', program):
-            continue
+        program, at, place, aliases = os.path.basename(rest[0]), 1, [], {}
         while program == 'git' and at < len(rest) and rest[at].startswith('-'):
             option = rest[at:at + (2 if rest[at] in shellread.GIT_VALUE_OPTIONS else 1)]
             place += option if option[0].partition('=')[0] in ('-C', '--git-dir', '--work-tree') else []
-            aliases += option[1:] if option[0] == '-c' else []
+            if option[0] == '-c' and option[-1].lower().startswith('alias.'):
+                key, _, value = option[-1].partition('=')
+                aliases[key.lower().split('.')[1]] = value
             at += len(option)
-        verb = ''.join(rest[at:at + 1]) if program == 'git' else program[4:]
-        moved = told or any(o.startswith(('--git-dir', '--work-tree')) for o in place)
-        if any(map(SENDS.search, [verb, *aliases])) or verb == 'push' and moved or MOVES_HOOKS.search(' '.join(rest[at:])):
+        call = rest[at:] if program == 'git' else [program[4:], *rest[1:]] if program.startswith('git-') else []
+        if not call or call[1:2] in (['--help'], ['-h']):
+            continue
+        sends = call[0] in ('send-pack', 'http-push') or call[0].lower() in aliases and any(map(SENDS.search, aliases.values()))
+        moved = kept | names(toks[:start]) or any(o.startswith(('--git-dir', '--work-tree')) for o in place)
+        if sends or call[0] == 'push' and moved or MOVES_HOOKS.search(' '.join(call)):
             ok, here = common.git(cwd, *place, 'rev-parse', '--path-format=absolute', '--git-common-dir')
             if ok and os.path.samefile(here, prepush.common_git_dir(ws)):
                 return True

@@ -171,7 +171,11 @@ A standing grant is a written entry in `memory/shared/grants.md` that opens a ga
   no say in them. A hook installed by an earlier version is replaced at the next session start.
 - Before it runs a chained hook, the pre-push hook sets `TRAMPO_PASS_PRE_PUSH`. A pre-push hook that finds it set does the
   whole check and runs no chained hook, so nothing calls itself without end and setting it by hand skips no check. It does
-  skip the chained hooks.
+  skip the chained hooks. A chained hook may call back from a folder that is in no repository: the push is then judged as
+  the workspace's own. One that closed its input hands over no refs, so that second run has nothing to judge. Git itself
+  always hands them over, and the first run judged them.
+- A push is the workspace's own when git's answer says so or when the hook runs in the workspace's top folder. So a push
+  told of a copy of the git folder is checked from there too. From a linked worktree or any other folder it is not.
 - Where the machine's git config names one hooks folder for every repository, that folder is left as it is. The
   install sets the repository's own local hooks-path setting to its `.git/hooks` folder and writes pass-through
   stubs there, so the machine's hooks still run for the workspace.
@@ -310,8 +314,9 @@ These are stated in `core/protocols/gates.md` as known ways past the hooks.
   gate hook refuses the ways around it that an honest session could type. These get past both:
   - an alias stored earlier that runs `git send-pack`, a program name built at run time, and a script or another
     language that pushes;
-  - a push from another clone of the workspace, where no session has run, and a call from outside the workspace
-    that names it with `git -C`;
+  - a push from another clone of the workspace, where no session has run, or one told of a copy of its git folder from
+    anywhere but the workspace's top folder;
+  - a call from outside the workspace that names it with `git -C`;
   - a hook file made not executable;
   - a change on the remote's side: a remote that is a folder on this machine or a host the account can log in to
     (a fetch or a ref written there, `git receive-pack` run by hand), a bundle fetched there, and the code host's own page

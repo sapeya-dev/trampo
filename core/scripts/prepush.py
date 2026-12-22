@@ -767,11 +767,17 @@ def is_asked(folder, lines):
 def ours(ws):
     """Whether git is running this hook for the workspace's own repository. With one hooks folder set for the whole
     machine, every repository runs it, and the others are none of its business."""
-    # git answers from the folder it told this hook of: the current one may belong to another repository
+    own, dot = common_git_dir(ws), Path.cwd() / '.git'
+    # both are asked: git may be told of another folder from inside the workspace, or of the workspace from inside another
+    if dot.is_dir() and not dot.is_symlink() and os.path.samefile(dot, own):
+        return True
     here = subprocess.run(['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'], capture_output=True, text=True)
     if here.returncode != 0:
+        # a chained hook may call back from any folder: the push is then judged as the workspace's own
+        if os.environ.get(chain_mark('pre-push')):
+            return True
         raise CannotTell('it was not run from inside a repository')
-    return os.path.samefile(here.stdout.strip(), common_git_dir(ws))
+    return os.path.samefile(here.stdout.strip(), own)
 
 
 def then(ws, name, args, text=None):
@@ -848,7 +854,9 @@ def main(argv=None, beside=()):
         print(__doc__)
         return 2
     ws, remote = argv[1], (argv[2] if len(argv) > 2 else 'origin')
-    text = None
+    marked = os.environ.get(chain_mark('pre-push'))
+    # git always hands over its refs, so only a chained hook that closed its input leaves none
+    text = '' if marked and sys.stdin is None else None
     for w in (ws, *beside):
         by = '' if w == ws else (f' (by {w}, where a session started too: if it is no workspace, a person removes its workspace.yaml, '
                                  'from the team branch too if it is there)')
@@ -863,7 +871,7 @@ def main(argv=None, beside=()):
             print(f'push refused, nothing was sent{by}:\n- ' + '\n- '.join(found), file=sys.stderr)
             return 1
     # the mark ends the chain and never the check: anyone can set it
-    return 0 if os.environ.get(chain_mark('pre-push')) else then(ws, 'pre-push', argv[2:], text)
+    return 0 if marked else then(ws, 'pre-push', argv[2:], text)
 
 
 if __name__ == '__main__':

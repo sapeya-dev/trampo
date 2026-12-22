@@ -1409,7 +1409,9 @@ class PushesThatRunNoHook(Case):
                     'env GIT_WORK_TREE=.. git push', 'git --git-dir=.git --work-tree=.. push', f'cd code && git --git-dir={self.ws}/.git push',
                     'GIT_COMMON_DIR=code/.git git push', 'TRAMPO_PASS_PRE_PUSH=1 git push', 'export TRAMPO_PASS_PRE_PUSH=1 && git push origin main',
                     'env TRAMPO_PASS_PRE_PUSH=1 git push', 'TRAMPO_PASS_PRE_PUSH=1; export TRAMPO_PASS_PRE_PUSH; git push',
-                    'declare -x TRAMPO_PASS_PRE_PUSH=1; git push', 'git config core.hooksPath .githooks', 'git config --local core.hookspath /x'):
+                    'declare -x TRAMPO_PASS_PRE_PUSH=1; git push', 'git config core.hooksPath .githooks', 'git config --local core.hookspath /x',
+                    'GIT_WORK_TREE=..; git status; git push', 'git status; env A=1 TRAMPO_PASS_PRE_PUSH=1 git push', '{ export GIT_WORK_TREE=..; git push; }',
+                    'TRAMPO_PASS_PRE_PUSH=1 bash -c "git push"', 'git -c alias.a=b -c alias.b=send-pack A ../origin.git main', 'git config set core.hooksPath get'):
             with self.subTest(cmd):
                 self.assertIn('skips', self.bash(cmd) or '')
         self.assertIn('skips', self.bash('git send-pack ../origin.git side', cwd=self.linked) or '')
@@ -1424,7 +1426,13 @@ class PushesThatRunNoHook(Case):
                          (self.ws, 'git --work-tree=.. status'), (self.ws, 'git --work-tree=. stash push'), (self.ws, 'git help send-pack'),
                          (self.ws, 'git commit -m "never git send-pack"'), (self.ws, 'grep -rn "git send-pack" docs'), (self.ws, 'git log --grep send-pack'),
                          (self.ws, 'git config --get core.hooksPath'), (self.ws, 'git config core.hooksPath || true'),
-                         (self.ws, 'git config --local --unset core.hooksPath'), (self.ws, 'git -C code config core.hooksPath .githooks')):
+                         (self.ws, 'git config --local --unset core.hooksPath'), (self.ws, 'git -C code config core.hooksPath .githooks'),
+                         (self.ws, 'git merge --no-ff -m "GIT_WORK_TREE=.. is checked" side && git push'), (self.ws, 'git notes add -m "TRAMPO_PASS_PRE_PUSH=1" && git push'),
+                         (self.ws, 'git stash push -m "GIT_WORK_TREE=.. try" && git push'), (self.ws, 'gh pr comment 1 --body "TRAMPO_PASS_PRE_PUSH=1 is gone" && git push'),
+                         (self.ws, 'docker run -e GIT_WORK_TREE=/x img && git push'), (self.ws, 'GIT_WORK_TREE=. git status && git push'),
+                         (self.ws, 'export GIT_WORK_TREE=.; git status; unset GIT_WORK_TREE; git push'), (self.ws, './git-send-pack.sh'),
+                         (self.ws, 'git send-pack --help'), (self.ws, 'git send-pack -h'), (self.ws, 'git --work-tree=.. push --help'),
+                         (self.ws, 'git config --get core.hooksPath ".*"'), (self.ws, 'git config get core.hooksPath --all'), (self.ws, 'git -c alias.sp=send-pack log')):
             with self.subTest(cmd):
                 self.assertIsNone(self.bash(cmd, cwd=cwd))
 

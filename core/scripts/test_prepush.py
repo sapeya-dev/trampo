@@ -712,6 +712,13 @@ class PushesThatSkipTheCheck(Case):
             with self.subTest(name):
                 self.refused(*options, **how)
 
+    def test_a_copy_of_the_git_folder_is_no_way_past_from_the_workspace(self):
+        copy = Path(self.tmp.name) / 'copy.git'
+        testenv.sh(self.ws, 'cp', '-R', '.git', str(copy))
+        for options, env in (((f'--git-dir={copy}',), {}), ((f'--git-dir={copy}', '--work-tree=.'), {}), ((), {'GIT_DIR': str(copy)})):
+            with self.subTest(options=options, env=env):
+                self.refused(*options, **env)
+
     def test_nothing_on_pythons_path_ends_the_check(self):
         planted = Path(self.tmp.name) / 'planted'
         planted.mkdir()
@@ -741,6 +748,22 @@ class PushesThatSkipTheCheck(Case):
             prepush.install(self.ws)
             r = self.go()
         self.assertEqual((r.returncode, self.said.read_text()), (0, 'own\nmachine\n'), r.stderr)
+
+    def test_a_chained_hook_that_calls_back_from_elsewhere_or_with_no_input_blocks_no_honest_push(self):
+        stub, bad = self.ws / '.git/hooks/pre-push', testenv.sh(self.ws, 'git', 'rev-parse', 'main')
+        testenv.sh(self.ws, 'git', 'checkout', '-q', '-b', 'side', 'HEAD~1')
+        self.commit('notes', 'notes.md', 'x\n')
+        for call in (f'cd / && "{stub}" "$@"', f'"{stub}" "$@" <&-', f'cd / && "{stub}" "$@" <&-', f'cat > /dev/null; "{stub}" "$@"'):
+            with self.subTest(call):
+                self.hook(stub.with_name('pre-push.next'), call)
+                testenv.sh(self.ws, 'git', 'commit', '-q', '--allow-empty', '-m', 'more')
+                r = self.go(to='side:main')
+                self.assertEqual(r.returncode, 0, r.stderr)
+        refs = f'refs/heads/main {bad} refs/heads/main {testenv.sh(self.ws, "git", "rev-parse", "side")}\n'
+        for mark, said in (({'TRAMPO_PASS_PRE_PUSH': '1'}, 'changes workspace.yaml, a control file'), ({}, 'not run from inside a repository')):
+            r = subprocess.run([str(stub), 'origin', 'x'], cwd='/', input=refs, capture_output=True, text=True, env={**os.environ, **mark})
+            self.assertEqual(r.returncode, 1)
+            self.assertIn(said, r.stderr)
 
     def test_a_hook_installed_before_is_replaced_by_the_next_install(self):
         hook = self.ws / '.git/hooks/pre-push'
