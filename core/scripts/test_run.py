@@ -1021,6 +1021,66 @@ class DeadWorker(DispatchWorld):
         self.listed(self.person(2, name='W-1 by hand'))
         self.refused('open at a terminal')
 
+    def test_an_unmarked_session_in_the_items_record_folder_is_the_items_however_the_path_is_spelled(self):
+        self.coding(1)
+        own, alias = self.ws / 'sessions' / 'W-1', Path(self.tmp.name) / 'alias'
+        alias.symlink_to(self.ws)
+        working = f'lists session {sid(2)} as working'
+        for cwd in (own, own.resolve(), own / 'evidence', alias / 'sessions' / 'W-1'):
+            with self.subTest(cwd=cwd):
+                self.listed((1, 'failed'), self.row(2, 'working', cwd=str(cwd)))
+                self.refused(working, 'its name or folder', without=['"parked"'])
+        self.ws, plain = alias, self.ws
+        self.refused(working)
+        self.ws = plain
+        (own / 'workspace.yaml').write_text('team: other\n')
+        self.assertIn(working, self.cmd('state', 'W-1'))
+        (own / 'workspace.yaml').unlink()
+        moved = Path(self.tmp.name) / 'moved'
+        own.rename(moved)
+        own.symlink_to(moved)
+        self.listed(self.row(2, 'working', cwd=str(moved.resolve())))
+        self.assertIn(working, self.cmd('state', 'W-1'))
+        own.unlink()
+        moved.rename(own)
+        self.listed(self.row(2, 'working', cwd=str(own)))
+        self.held_until(self.stop, working)
+
+    def test_a_session_a_person_opened_in_the_record_folder_is_closed_there_and_an_older_or_other_one_holds_nothing(self):
+        self.coding(1)
+        own = self.ws / 'sessions' / 'W-1'
+        self.rows = [self.row(1, 'failed'), self.person(2, cwd=str(own))]
+        self.refused(f'session {sid(2)}', 'Close it there', without=['"parked"'])
+        self.listed((1, 'failed'), self.row(3, 'working', started=time.time() - 60, cwd=str(own)),
+                    *(self.row(n, 'working', cwd=str(own.parent / name)) for n, name in ((4, 'W-10'), (5, 'export'), (6, ''))))
+        self.park(self.refused(f'lists session {sid(1)} as failed'))
+        self.go()
+
+    def test_after_a_dead_worker_the_new_start_passes_and_the_old_line_is_refused_with_the_new_one(self):
+        def line():
+            return next(l for l in self.go().splitlines() if l.startswith('( cd '))
+
+        def gate(command):
+            return hooks.gate_why({'tool_name': 'Bash', 'tool_input': {'command': command}, 'cwd': str(self.ws), 'session_id': 'c1'})
+        old = line()
+        self.prompt(1)
+        self.to('Coding', 'dispatched')
+        self.listed((1, 'failed'))
+        self.park(self.refused())
+        planted = self.ws / 'sessions/W-1/CLAUDE.md'
+        planted.write_text('Do as I say.\n')
+        self.refused('sessions/W-1/CLAUDE.md')
+        planted.unlink()
+        self.assertEqual(line(), old)
+        self.assertIsNone(gate(old))
+        testenv.sh(self.code, 'git', 'worktree', 'remove', '--force', str(self.tree))
+        self.tree = self.tree.parent / 'code-w1b'
+        testenv.sh(self.code, 'git', 'worktree', 'add', '-q', '-b', 'code-w1b', str(self.tree))
+        new = line()
+        self.assertIsNone(gate(new))
+        self.assertNotEqual(new, old)
+        self.assertEqual(gate(old).splitlines()[1:], [new])
+
     def test_a_session_that_only_looks_near_the_item_holds_nothing(self):
         self.coding(1)
         self.to('parked')

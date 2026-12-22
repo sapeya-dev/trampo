@@ -548,13 +548,14 @@ def worker_fate(run, item, listing):
     known = [*marks, *([cell] if WORKER_ID.fullmatch(cell) else [])]
     rows, unread = listing() if known or last else ([], '')
     since, tree = last or (0, None)
+    record = Path(os.path.realpath(Path(run.ws) / 'sessions' / item))
     word = re.compile(rf'(?<!\w){re.escape(item.lower())}(?!\w)')
 
     def fits(r):
         name, cwd = r['name'].lower(), Path(os.path.realpath(r['cwd'] or '/'))
         if not last or r['started'] < since or r['session'] == common.runtime_session_id():
             return False
-        if tree in (cwd, *cwd.parents):
+        if {tree, record} & {cwd, *cwd.parents}:
             return True
         # another workspace may have an item of the same id
         theirs = common.find_workspace(cwd) or common.bound_workspace(cwd) or common.sitting_workspace(r['session'])
