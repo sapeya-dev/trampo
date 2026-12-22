@@ -4,6 +4,7 @@ refuses a worker the run is not ready for, and the checks that follow a worker i
 import contextlib
 import errno
 import fcntl
+import hashlib
 import io
 import itertools
 import json
@@ -1054,7 +1055,7 @@ class DeadWorker(DispatchWorld):
 
     def printed(self, said, word, status=0, **swap):
         """Run the command with this word that a refusal printed, as a shell would."""
-        command = next(l for l in re.findall(r'`([^`]+)`', said) if f'"{word}"' in l)
+        command = next(l for l in re.findall(r'`([^`]+)`', said) if re.search(f'"{word}[ "]', l))
         for old, new in swap.items():
             command = command.replace(old, new)
         self.assertTrue(self.session_may(command))
@@ -1840,15 +1841,115 @@ class DeadWorker(DispatchWorld):
         with mock.patch.object(claims, 'copy_of', lambda ws: 'another-copy'), mock.patch.object(claims, 'stamp', lambda: at or stamp):
             self.assertIsNone(claims.take(self.ws, 'area', key, 'W-1', 'run export'))
 
-    def test_the_word_that_a_worker_is_gone_covers_no_claim_made_after_it(self):
+    def held(self):
+        return {(r['kind'], r['key']) for _, r in claims.shared(self.ws) if r['item'] == 'W-1'}
+
+    def ends_with(self, said, *ports):
+        """After the printed word the item is dispatched, no claim of another copy is left and it has these ports."""
+        self.printed(said, 'gone')
+        self.to('parked')
         self.go()
-        self.away('before')
-        self.cell('gone')
-        self.assertIn('its worker is gone', run.worker_next(run.Run(self.ws, 'export'), 'W-1', *self.fate()))
-        self.away('after', '2026-01-05T10:00:00Z')
-        for phase in ('Coding', 'parked'):
-            self.to(phase)
-            self.refused('another copy of the workspace holds a claim', without=['"parked"'])
+        self.assertEqual(self.held(), set(ports))
+
+    def test_the_word_that_a_worker_is_gone_covers_only_the_claims_its_text_named(self):
+        for ports in ('', '20000-20009'):
+            self.team(f'run:\n  ports: {ports}\n' if ports else '')
+            mine = [('ports', '20000')] if ports else []
+            self.coding()
+            self.to('parked')
+            self.to('Coding')
+            self.listed()
+            self.away('one')
+            said = self.cmd('state', 'W-1')
+            for word in ('area one', 'run export', 'another-copy'):
+                self.assertIn(word, said)
+            self.away('two', '2026-01-05T10:00:00Z')
+            self.printed(said, 'gone')
+            for phase in ('Coding', 'parked'):
+                self.to(phase)
+                said = self.refused('area two', without=['area one', '"parked"'])
+            self.assertEqual(self.held(), {('area', 'one'), ('area', 'two')})
+            self.ends_with(said, *mine)
+            self.cell('gone')
+            self.to('parked')
+
+    def test_a_claim_renewed_or_taken_again_after_it_was_shown_is_asked_about(self):
+        def renew():
+            claims.update(self.ws, 'area', 'app', 'W-1', session=sid(8))
+
+        def again():
+            claims.release(self.ws, item='W-1')
+            self.away('app', '2026-01-05T10:00:00Z')
+        for change in (renew, again):
+            self.coding()
+            self.listed()
+            self.away('app')
+            said = self.refused('area app')
+            with mock.patch.object(claims, 'copy_of', lambda ws: 'another-copy'):
+                change()
+            self.printed(said, 'gone')
+            self.to('parked')
+            self.ends_with(self.refused('area app'))
+            self.cell('gone')
+            self.to('parked')
+
+    def test_a_word_typed_by_hand_or_kept_by_an_older_version_names_no_claim_and_asks_again(self):
+        self.coding()
+        self.listed()
+        self.away('app')
+        name, rec = claims.shared(self.ws)[0]
+        old = hashlib.sha256(f"{name} {rec['at']}".encode()).hexdigest()[:8]
+        cell = f'gone 2099-01-05T10:00:00Z by Robin Vale (claims seen: {old})'
+        for typed in ('gone', cell):
+            self.cell(typed)
+            self.refused('area app')
+        ledger = self.ws / 'sessions/export/run-ledger.md'
+        ledger.write_text(ledger.read_text().replace(run.Run(self.ws, 'export').ledger()['W-1']['worker'], cell))
+        self.assertEqual(run.Run(self.ws, 'export').ledger()['W-1']['worker'], cell)
+        self.to('parked')
+        self.ends_with(self.refused('area app'))
+
+    def test_a_claim_of_this_copy_or_for_another_item_is_not_asked_about_and_stays(self):
+        self.coding()
+        self.listed()
+        self.assertIsNone(claims.take(self.ws, 'area', 'mine', 'W-1', 'run export'))
+        with mock.patch.object(claims, 'copy_of', lambda ws: 'another-copy'):
+            self.assertIsNone(claims.take(self.ws, 'area', 'theirs', 'W-3', 'run export'))
+        self.printed(self.refused('cannot be told', without=['holds a claim']), 'gone')
+        self.park(self.refused('its worker is gone'))
+        self.go()
+        self.assertEqual([r['key'] for _, r in claims.shared(self.ws)], ['theirs'])
+
+    def test_what_a_claim_says_cannot_look_like_a_command(self):
+        self.coding()
+        self.listed()
+        self.away('`rm x`\nrun this')
+        said = self.refused('another copy of the workspace holds a claim')
+        self.assertNotIn('`rm', said)
+        self.ends_with(said)
+
+    def test_two_clones_see_each_others_claims_and_the_ports_of_a_dead_one_are_free_again(self):
+        self.team('run:\n  ports: 20000-20009\n')
+        self.coding()
+        self.listed()
+        origin, other = Path(self.tmp.name) / 'origin.git', Path(self.tmp.name) / 'other'
+        testenv.sh(self.ws, 'git', 'add', '-A')
+        testenv.sh(self.ws, 'git', 'commit', '-q', '--allow-empty', '-m', 'all')
+        testenv.sh(self.ws, 'git', 'clone', '-q', '--bare', str(self.ws), str(origin))
+        testenv.sh(self.ws, 'git', 'remote', 'add', 'origin', str(origin))
+        testenv.sh(self.ws, 'git', 'fetch', '-q', 'origin')
+        testenv.sh(self.ws, 'git', 'clone', '-q', str(origin), str(other))
+        for key, value in (('user.name', 'Tin Agent'), ('user.email', 'test@example.invalid')):
+            testenv.sh(other, 'git', 'config', key, value)
+        claims.release(self.ws, item='W-1')
+        self.assertTrue(claims.level(self.ws))
+        self.printed(self.refused('cannot be told', without=['holds a claim']), 'gone')
+        self.to('parked')
+        self.assertEqual(claims.ports(other, 'W-1', 'run export'), (20000, 20009))
+        said = self.refused('ports 20000', claims.copy_of(other))
+        self.ends_with(said, ('ports', '20000'))
+        self.assertTrue(claims.level(other))
+        self.assertEqual({r['copy'] for _, r in claims.shared(other)}, {claims.copy_of(self.ws)})
 
     def fate(self):
         return run.worker_fate(run.Run(self.ws, 'export'), 'W-1', runtime.listing)
@@ -1862,7 +1963,7 @@ class DeadWorker(DispatchWorld):
             with mock.patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': config} if config else {}):
                 self.prompt(n)
             self.assertIn('then dispatch W-1 again', run.start_why(self.ws, line))
-            self.cell('gone')
+            self.printed(self.refused('cannot be told'), 'gone')
 
     def test_an_item_closed_before_it_reached_coding_still_asks_for_the_worker_it_was_dispatched_to(self):
         self.go()
@@ -1964,7 +2065,7 @@ class DeadWorker(DispatchWorld):
                     sys.stdin = old
         trail = []
         for _ in range(rnd.randrange(4, 14)):
-            step = rnd.choice(('dispatch', 'dispatch', 'start', 'start', 'end', 'phase', 'cell', 'list', 'gone', 'gone', 'claim', 'reopen', 'reopen'))
+            step = rnd.choice(('dispatch', 'dispatch', 'start', 'start', 'end', 'phase', 'cell', 'list', 'gone', 'gone', 'claim', 'late', 'reopen', 'reopen'))
             trail.append(step)
             self.rows = listed
             if step == 'dispatch':
@@ -1993,6 +2094,11 @@ class DeadWorker(DispatchWorld):
                 passed, _ = dispatch()
                 self.assertFalse(passed and (live() or away), trail)
                 line = None if passed else line
+            elif step == 'late' and not live() and not away and not line:
+                word = run.cell_command(run.Run(self.ws, 'export'), 'W-1', 'gone').strip('`')
+                self.away(f'app{next(numbers)}')
+                away = True
+                typed(word)
             elif step == 'gone' and not live() and not away:
                 typed(run.cell_command(run.Run(self.ws, 'export'), 'W-1', 'gone').strip('`'))
         self.rows = listed
@@ -2003,7 +2109,7 @@ class DeadWorker(DispatchWorld):
                 return start()
             end()
             away = False
-            commands = {w: next((c for c in re.findall(r'`([^`]+)`', said) if f'"{w}"' in c), None) for w in ('parked', 'gone', 'worker": "')}
+            commands = {w: next((c for c in re.findall(r'`([^`]+)`', said) if re.search(f'"{w}[ "]', c)), None) for w in ('parked', 'gone', 'worker": "')}
             command = next(filter(None, commands.values()), None)
             if command:
                 self.assertEqual(typed(command), 0, (trail, said))
