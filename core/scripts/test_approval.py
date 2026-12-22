@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 import unittest
 from datetime import date, timedelta
 from pathlib import Path
@@ -23,9 +24,11 @@ import doctor  # noqa: E402
 import event  # noqa: E402
 import hooks  # noqa: E402
 import slot  # noqa: E402
+import shellread  # noqa: E402
 
 GATES = 'gated_commands:\n  send to client: deliver\\.sh\n  deploy to production: deploy\\.sh\n'
 SEND = './deliver.sh sessions/refund-letter/reply.txt'
+OTHER = './deliver.sh sessions/price-list/reply.txt'
 
 
 def grant(**lines):
@@ -68,6 +71,143 @@ class Case(unittest.TestCase):
 
     def asks(self, *events, profile='desk'):
         self.put(f'.trampo/state/ask/{profile}.jsonl', ''.join(json.dumps(e) + '\n' for e in events))
+
+
+class SubjectOfTheCommand(Case):
+    YES = ('human', 'yes, send refund-letter')
+
+    def test_a_subject_named_only_where_the_output_goes_is_not_what_the_command_runs_for(self):
+        for tail in ('> refund-letter.log', '2>refund-letter.log', '&> sessions/refund-letter/log', '>> "refund-letter.log"', '>refund-letter 2>&1',
+                     '2>&1 | tee refund-letter.log'):
+            with self.subTest(tail):
+                self.assertIn('names no refund-letter', self.bash(f'./deliver.sh sessions/price-list/reply.txt {tail}', self.YES) or '')
+        self.assertIn('names no refund-letter', self.bash('> refund-letter ./deliver.sh sessions/price-list/reply.txt', self.YES) or '')
+
+    def test_a_subject_the_command_names_counts_whatever_its_redirects(self):
+        for command in (SEND + ' 2>&1', SEND + ' > price-list.log', '2>err.txt ' + SEND,
+                        './deliver.sh -m "price-list -> refund-letter"', SEND + ' 2>&1 | head', 'echo a > b; ' + SEND):
+            with self.subTest(command):
+                self.assertIn('needs a yes for refund-letter from', self.bash(command, ('human', 'please draft it')) or '')
+        self.assertIsNone(self.bash(SEND + ' > price-list.log 2>&1', self.YES))
+
+    def test_a_yes_for_one_subject_does_not_cover_a_second_command_on_the_line(self):
+        for command in (f'{SEND}; ./deliver.sh sessions/price-list/reply.txt', f'{SEND} && ./deliver.sh sessions/price-list/reply.txt > refund-letter'):
+            with self.subTest(command):
+                self.assertIn('names no refund-letter', self.bash(command, self.YES) or '')
+        self.assertIsNone(self.bash(f'{SEND}; {SEND}', self.YES))
+
+    def refused(self, *commands, says='names no refund-letter'):
+        for command in commands:
+            with self.subTest(command):
+                self.assertIn(says, self.bash(command, self.YES) or '')
+
+    def test_an_apostrophe_in_a_comment_hides_no_command_after_it(self):
+        self.put('proposals/2026-01-05-tone.md', 'target: memory/x.md\n')
+        for before in ("# don't wait\n", "ls # it's fine\n", "true;# don't\n"):
+            self.refused(before + OTHER, before + OTHER + ' > refund-letter.log', f'{SEND} {before}{OTHER}')
+            with self.subTest(before):
+                self.assertIn('needs a yes for refund-letter from', self.bash(before + SEND, ('human', 'please draft it')) or '')
+                self.assertIn('needs a yes for 2026-01-05-tone from', self.bash(
+                    before + 'python3 core/scripts/event.py journal --approval proposals/2026-01-05-tone.md', self.YES) or '')
+                self.assertIsNone(self.bash(before + SEND, self.YES))
+
+    def test_an_apostrophe_in_a_heredoc_body_hides_no_command_or_redirect_after_it(self):
+        for note in ("cat > n.md <<'EOF'\nit's\nEOF\n", "python3 - <<'EOF'\n# it's\nEOF\n", "cat <<'EOF' | sort\na 5\" pipe\nEOF\n"):
+            self.refused(note + OTHER, note + OTHER + ' > refund-letter.log')
+            with self.subTest(note):
+                self.assertIsNone(self.bash(note + SEND + ' > price-list.log 2>&1', self.YES))
+
+    def test_a_file_the_output_goes_to_is_not_the_subject_however_it_is_spelled(self):
+        self.refused(f'{OTHER} > out/$(date +%F)/refund-letter.log', f'{OTHER} > "out/`date +%F`/refund-letter.log"', f'{OTHER} 2> >(tee refund-letter.log)',
+                     f'X="$({OTHER} > refund-letter.log)"', f'{OTHER} {{fd}}> refund-letter.log', f"bash -c '{OTHER} > refund-letter.log'")
+
+    def test_each_nested_command_is_held_to_the_subject(self):
+        self.refused(f'bash -c "{SEND}; {OTHER}"', f"sh -c '{SEND} && {OTHER}'", f'eval "{SEND}; {OTHER}"', f'{SEND} $({OTHER})', f'{SEND} "$({OTHER})"',
+                     f'{SEND} `{OTHER}`', f'{SEND} <({OTHER})', f'cat <<EOF\nrefund-letter $({OTHER})\nEOF', f"bash <<'EOF'\n{SEND}\n{OTHER}\nEOF",
+                     f"bash <<'A'\n{SEND}\nbash <<'B'\n{OTHER}\nB\nA", f"trap '{SEND}; {OTHER}' EXIT", f"sudo -u bob sh -c '{SEND}; {OTHER}'")
+        for command in (f'bash -c "{SEND}"', f'eval "{SEND}; {SEND}"', f'{SEND} "$(date)"', f'X="$({SEND} 2>&1)"'):
+            with self.subTest(command):
+                self.assertIsNone(self.bash(command, self.YES))
+
+    def test_a_subject_in_an_options_value_an_assignment_or_an_input_file_does_not_count(self):
+        self.refused('xargs -a refund-letter ' + OTHER, 'sudo -u refund-letter ' + OTHER, 'env -C sessions/refund-letter ' + OTHER, OTHER + ' --log refund-letter.log', OTHER + ' --log=refund-letter.log', OTHER + ' -m "not refund-letter"', './deliver.sh --log refund-letter price-list',
+                     'S=refund-letter ' + OTHER, 'env S=refund-letter ' + OTHER, 'env -C out S=refund-letter ' + OTHER, f"bash <<< '{SEND}'", './deliver.sh < sessions/refund-letter/reply.txt',
+                     OTHER + ' <<< refund-letter', './deliver.sh $S', './deliver.sh "$(cat refund-letter.txt)"')
+
+    def test_a_command_with_no_word_that_must_be_its_subject_may_name_it_anywhere(self):
+        for command in ('./deliver.sh --to refund-letter', './deliver.sh --to=refund-letter', './deliver.sh --force refund-letter', './deliver.sh price-list refund-letter',
+                        './deliver.sh -- refund-letter', 'sessions/refund-letter/deliver.sh'):
+            with self.subTest(command):
+                self.assertIsNone(self.bash(command, self.YES))
+
+    def test_the_words_a_gates_pattern_matches_are_the_command_and_not_its_subject(self):
+        why = lambda pattern, command: hooks.gated_why(self.ws, {'gated_commands': {'deploy': pattern}}, {'session_id': 'c1', 'cwd': str(self.ws)}, command) or ''
+        for pattern in (r'\btool deploy\b', r'\bdeploy\b'):
+            self.assertIn('needs a yes for refund-letter', why(pattern, 'tool deploy --service refund-letter'))
+            self.assertIn('names no', why(pattern, 'tool deploy price-list --note refund-letter'))
+        self.assertIn('needs a yes for refund-letter', why(r'\bdeploy\b', 'make ITEM=refund-letter deploy'))
+        self.assertIn('names no', why(r'\bdeploy\b', 'tool --note refund-letter deploy price-list'))
+
+    def test_text_a_command_only_carries_is_not_a_command(self):
+        for command in ("git commit -m \"$(cat <<'EOF'\nrun ./deliver.sh price-list, it's `safe`\nEOF\n)\"", "cat > n.md <<EOF\nthen ./deliver.sh price-list on `date`\nEOF",
+                        "# don't run ./deliver.sh price-list", 'git commit -m "it\'s ./deliver.sh price-list"',
+                        'python3 core/scripts/event.py note "ran ./deliver.sh price-list"', "cat > n.md <<'EOF'\nit's ./deliver.sh price-list\nEOF"):
+            with self.subTest(command):
+                self.assertIsNone(self.bash(command))
+
+    def test_a_group_whose_output_goes_to_a_file_is_held_to_the_subject_as_a_whole(self):
+        self.refused('(echo ./deliver.sh price-list) > do.sh', '{ echo ./deliver.sh price-list; } > do.sh', '(cat a; echo ./deliver.sh price-list) > do.sh',
+                     '(echo ./deliver.sh price-list) > refund-letter.sh', f'({OTHER}) > refund-letter.log', f'{{ {OTHER}; }} > refund-letter.log')
+        for command in (f'({SEND}) > price-list.log', f'{{ {SEND}; }} > price-list.log', '(echo ./deliver.sh refund-letter) > do.sh'):
+            with self.subTest(command):
+                self.assertIsNone(self.bash(command, self.YES))
+
+    def test_a_gated_command_behind_what_the_reader_does_not_follow_is_still_gated(self):
+        self.refused(f"trap -- '{OTHER}' EXIT", f'xargs -a file {OTHER} --log refund-letter', f'exec -a cat {OTHER} --log refund-letter',
+                     f'env -C file {OTHER} --log refund-letter', f"exec -a cat bash -c '{OTHER}'", f"cat <<'EOF'\n{OTHER}", f"bash <<'EOF'\n{OTHER} --log refund-letter",
+                     f"bash <<'EOF'\n{SEND}\n{OTHER}", f"cat [a]<<\\E\n{OTHER} --log refund-letter\nE")
+
+    def test_the_grants_are_read_once_however_many_commands_a_line_runs(self):
+        with mock.patch.object(approval, 'grants', return_value=[]) as read:
+            self.assertIsNone(self.bash('; '.join([SEND] * 5), self.YES))
+        self.assertEqual(read.call_count, 1)
+
+    def test_a_long_line_is_read_in_linear_time(self):
+        for piece in ("# it's\n", "./deliver.sh refund-letter 'a b' > x\n", '$(', 'a=1 ', '--x ', 'x', "cat > n <<'E'\nit's\nE\n", '"`', 'cat <<E ', "bash <<'E'\n", 'bash -c a '):
+            with self.subTest(piece):
+                spent = []
+                for size in (50_000, 200_000):
+                    began = time.process_time()
+                    list(shellread.calls(piece * (size // len(piece)) + '\n./deliver.sh refund-letter'))
+                    spent.append(time.process_time() - began)
+                self.assertLess(spent[1], max(1.0, spent[0] * 8))
+
+    def test_a_redirect_inside_a_slot_call_does_not_hide_its_verb(self):
+        why = hooks.gated_why(self.ws, {'gated_commands': {'reply': r'slot\.py \S+ tracker reply'}},
+                              {'session_id': 'c1', 'cwd': str(self.ws)}, 'python3 slot.py . 2>err.txt tracker reply price-list')
+        self.assertIn('names no refund-letter', why or '')
+
+    def test_a_grant_is_not_met_by_a_target_that_only_takes_the_output(self):
+        granted = [{'title': 'x', 'problems': [], 'gate': 'send to client', 'expires': '', 'holder': ['any'], 'scope': ['sessions'],
+                    'target': 'sessions/refund-letter/reply.txt'}]
+        with mock.patch.object(approval, 'grants', return_value=granted):
+            self.assertIsNone(self.bash(SEND + ' 2>&1'))
+            self.assertIn('names no refund-letter', self.bash('./deliver.sh sessions/price-list/reply.txt > sessions/refund-letter/reply.txt') or '')
+
+    def test_a_proposal_is_named_by_the_option_whatever_stands_between(self):
+        self.put('proposals/2026-01-05-tone.md', 'target: memory/x.md\n')
+        for command in ('event.py journal --approval 2>err.txt proposals/2026-01-05-tone.md', 'event.py journal --approval proposals/2026-01-05-tone.md>out.txt',
+                        'event.py journal --approval proposals/2026-01-05-tone.md)'):
+            with self.subTest(command):
+                self.assertIn('needs a yes for 2026-01-05-tone from', self.bash(('(' if command.endswith(')') else '') + 'python3 core/scripts/' + command,
+                                                                                    ('human', 'go on')) or '')
+
+    def test_a_close_without_qa_is_seen_with_a_redirect_between_the_option_and_its_value(self):
+        with mock.patch.object(event, 'qa_verdict', return_value=(None, 'SKIPPED')):
+            for command in ('--outcome done 2>&1', '--outcome 2>err.txt done', '> done --outcome=done', '--outcome done>x', '--outcome done)'):
+                with self.subTest(command):
+                    self.assertIn('needs a yes for refund-letter from', self.bash(('(' if command.endswith(')') else '') + f'python3 core/scripts/event.py close {command}',
+                                                                                  ('human', 'go on')) or '')
 
 
 class TypedYes(Case):
@@ -869,7 +1009,9 @@ class TeamSlotWrites(Case):
                     'slots/process  mark-released R-1', 'cd slots && ./process mark-released R-1',
                     '"$PWD"/slots/process mark-released R-1', 'sh slots/process mark-released R-1',
                     'env X=1 bash -c "./slots/process \'mark-released\' R-1"', './slots/process release',
-                    './slots/tracker "create" drafts/one.md', f'{self.ws}/slots/process mark-released R-1'):
+                    './slots/tracker "create" drafts/one.md', f'{self.ws}/slots/process mark-released R-1',
+                    "# don't wait\n./slots/process mark-released R-1", "cat > n <<'E'\nit's\nE\ncd slots; ./process mark-released R-1",
+                    'cd slots; cd ..; X="$(./slots/process mark-released R-1)"'):
             self.assertIn('through the slot runner', self.bash(cmd, cwd=self.ws) or '', cmd)
         self.assertIsNone(self.bash('python3 core/scripts/slot.py . process release'))
         self.assertIsNone(self.bash('cat slots/process'))

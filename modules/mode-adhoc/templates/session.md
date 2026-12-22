@@ -14,6 +14,14 @@
 <What done looks like, in the requester's words, with the check that proves it. If the requester narrows it, the
 original stays, with a dated line saying who changed it.>
 
+## Tasks
+
+<Only when the session has no task tool; delete this section otherwise. One line per task, seeded from the goal
+before the first edit. Mark the one in progress; tick a task when its check passes.>
+
+- [ ] <outcome, with its check> (in progress)
+- [ ] session closed, shared with the team
+
 ## Next
 
 <Where the next session starts: the first action, concrete enough to take cold. Rewritten at every close.>

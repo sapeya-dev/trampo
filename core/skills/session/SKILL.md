@@ -58,7 +58,9 @@ sid, the full path of the record, and on a resume the restated Next, Open and De
 ### 4. Seed the task list
 
 From the goal (and on a resume, Next and Open), write the tasks that, all completed, mean the goal is met, each an
-outcome with its check. The last task is always "session closed, shared with the team".
+outcome with its check. They go in the task tool, or without one in the record's `## Tasks` checklist (add the section
+when the record has none); a run or a review keeps it in `sessions/<subject>/tasks.md`. The last task is always "session
+closed, shared with the team": in a checklist, tick it in the commit that shares the close.
 
 ### 5. Share the opening
 
@@ -108,7 +110,7 @@ backfill. On yes, `EV open ... --note backfilled` and carry on. On no, go to ste
 ### 3. Share only this session's paths
 
 Everything this session wrote goes to the team's branch now, its ledger (`telemetry/events/<sid>.jsonl`) and any file a
-shell command wrote included; the stop hook names what is left. Commit by name (`git commit -m '<message>' -- <paths>`,
+shell command wrote included; the stop hook names what is left. It does not see files a helper wrote: add those yourself. Commit by name (`git commit -m '<message>' -- <paths>`,
 after `git add <path>` for a new file), then the sync script the stop hook names. Never `add -A`, and never pull,
 stash or rebase in a shared checkout. Another session's files are not yours: touch none. When they block the share, find the owning session from the ledgers
 and tell the person its name and the age of each blocking file; an unattended agent sends that through `ask notify`
