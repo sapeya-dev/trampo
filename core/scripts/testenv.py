@@ -20,8 +20,10 @@ os.environ['XDG_CONFIG_HOME'] = os.path.join(ROOT, 'config')
 os.environ['XDG_STATE_HOME'] = os.path.join(ROOT, 'state')
 os.environ['CLAUDE_CONFIG_DIR'] = os.path.join(ROOT, 'runtime')
 os.environ['GIT_CONFIG_GLOBAL'] = '/dev/null'
-os.environ['GIT_CONFIG_NOSYSTEM'] = '1'
-for name in ('TRAMPO_USER', 'TRAMPO_SID', 'TRAMPO_SESSION_ID', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_PROJECT_DIR', 'CLAUDECODE'):
+# the system's place: a test's own settings leave it standing, and it reaches the repository a push lands in
+os.environ['GIT_CONFIG_SYSTEM'] = os.path.join(ROOT, 'gitconfig')
+Path(ROOT, 'gitconfig').write_text('[maintenance]\n\tauto = false\n')
+for name in ('GIT_CONFIG_NOSYSTEM', 'TRAMPO_USER', 'TRAMPO_SID', 'TRAMPO_SESSION_ID', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_PROJECT_DIR', 'CLAUDECODE'):
     os.environ.pop(name, None)
 import common  # noqa: E402
 
@@ -44,7 +46,9 @@ def _direct_git():
     usr = Path(exec_path).parent.parent
     if (usr / 'bin' / 'git').is_file() and exec_path != '/usr/libexec/git-core':
         os.symlink(usr / 'bin' / 'git', os.path.join(STAND_IN, 'git'))
-        for name in ('libexec', 'share'):
+        # not all of share: the settings file git ships with is in there
+        os.makedirs(os.path.join(ROOT, 'share', 'git-core'))
+        for name in ('libexec', 'share/git-core/templates'):
             os.symlink(usr / name, os.path.join(ROOT, name))
 
 
