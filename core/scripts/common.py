@@ -65,7 +65,8 @@ def parse_yaml(text):
             item = scalar(line.strip()[2:].strip())
             nested = out.get(key) if isinstance(out.get(key), dict) else {}
             if sub in nested and (nested[sub] == '' or isinstance(nested[sub], list)):
-                nested[sub] = [*(nested[sub] or []), item]
+                nested[sub] = nested[sub] or []
+                nested[sub].append(item)
                 continue
             if not isinstance(out.get(key), list):
                 out[key] = []
@@ -91,6 +92,46 @@ def find_workspace(start):
         if (d / 'workspace.yaml').exists():
             return d
     return None
+
+
+def folder_id(folder):
+    """What tells one folder from another however its path is spelled."""
+    try:
+        st = os.stat(folder)
+        return st.st_dev, st.st_ino
+    except (OSError, ValueError):
+        return str(folder)
+
+
+def workspaces_above(*starts):
+    """Every folder with a workspace.yaml above one of these paths, nearest first, as given and as links resolve."""
+    found = {}
+    for way in (w for start in starts for w in (Path(start), Path(os.path.realpath(start)))):
+        for d in (way, *way.parents):
+            if os.path.exists(d / 'workspace.yaml'):
+                found.setdefault(folder_id(d), d)
+    return list(found.values())
+
+
+# many times a real one, and small enough to read several times within a hook's time
+SETTINGS_CAP = 65536
+
+
+def small_settings(ws):
+    """Whether its workspace.yaml is a plain file of at most SETTINGS_CAP bytes, told without opening it."""
+    try:
+        f = os.stat(Path(ws) / 'workspace.yaml')
+        return stat.S_ISREG(f.st_mode) and f.st_size <= SETTINGS_CAP
+    except (OSError, ValueError):
+        return False
+
+
+def names_a_workspace(ws):
+    """Whether its workspace.yaml reads as Trampo's: with neither key it is another tool's file of that name."""
+    try:
+        return bool({'storage', 'approvers'} & set(config(ws)))
+    except (OSError, ValueError):
+        return False
 
 
 # dispatch names each binding by a hash of its worktree's path, so a file of another name was never a binding
@@ -619,7 +660,7 @@ LOGGED = None
 def hook_log(ws, row):
     """One line per hook decision, so a check's hit rate can be read before, and after, it is allowed to block."""
     if LOGGED is not None:
-        check = (row.get('hook'), row.get('skipped'))
+        check = (str(ws), row.get('hook'), row.get('skipped'))
         if check in LOGGED:
             return
         LOGGED.add(check)

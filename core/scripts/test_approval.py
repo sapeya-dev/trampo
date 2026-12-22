@@ -856,6 +856,26 @@ class ContinuedLines(Case):
                 self.assertIn('needs a yes for refund-letter from', self.bash(command, asked) or '')
                 self.assertIsNone(self.bash(command, asked, ('human', 'go ahead and send it')))
 
+    def test_a_second_workspace_changes_no_answer_and_no_count(self):
+        (self.ws.parent / 'workspace.yaml').write_text('storage: files\napprovers:\n  - Robin Vale\n')
+        self.assertIsNone(self.bash(self.HONEST, self.YES))
+        self.assertIsNone(self.bash(f'{SEND} {self.J} "x"', self.YES))
+        self.assertEqual(2, len(self.lines()))
+        self.assertIsNotNone(self.bash(f'git config user.n{self.J}ame "X"', self.YES))
+
+    def test_a_second_reading_that_runs_out_of_time_leaves_the_first_ones_answer(self):
+        read = hooks.read_call
+
+        def slow(data):
+            why = read(data)
+            if self.J not in data['tool_input']['command']:
+                time.sleep(5)
+            return why
+        with mock.patch.object(hooks, 'read_call', slow), mock.patch.object(hooks, 'JOINED_BY', 1):
+            self.assertIsNotNone(self.bash(self.HONEST, self.YES))
+            self.assertIsNone(self.bash(f'{SEND} {self.J} "x"', self.YES))
+        self.assertEqual(1, len(self.lines()))
+
     def test_a_check_that_only_logs_logs_a_call_once(self):
         self.put('workspace.yaml', (self.ws / 'workspace.yaml').read_text().replace('secret-read: block', 'secret-read: log'))
         self.bash(f'cat .env {self.J} "x"')
