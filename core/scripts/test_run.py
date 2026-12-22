@@ -1745,6 +1745,17 @@ class OwnerValidation(Case):
             event.main(['emit', '--ws', str(self.ws), '--sid', self.sitting, '--kind', 'adhoc', '--ev', 'spend'])
         self.assertIn('never written by hand', str(said.exception.code))
 
+    def test_a_copy_of_a_merge_yes_under_a_new_id_is_not_a_second_one(self):
+        self.at_ready_for_release()
+        self.assertIsNone(self.says(self.merge_call(), ('human', self.words())))
+        given = event.merge_yes(self.ws, self.ref)
+        common.append(self.ws, given['sid'], given)
+        event.spend_merge_yes(self.ws, given, given['head'])
+        self.assertIsNone(event.merge_yes(self.ws, self.ref))
+        self.assertEqual(self.merge_slot()[0], 2)
+        again = common.append(self.ws, given['sid'], {**given, 'msg_at': '2026-01-05T11:00:00.000Z'})
+        self.assertEqual(event.merge_yes(self.ws, self.ref)['event_id'], again['event_id'])
+
     def test_a_forged_spend_or_one_at_another_head_names_nobody(self):
         self.at_ready_for_release()
         self.assertIsNone(self.says(self.merge_call(), ('human', self.words())))
