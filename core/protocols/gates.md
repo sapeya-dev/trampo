@@ -104,15 +104,30 @@ name does not say its effect is made strong by listing its name under `strong_ga
   fed to `cat` or `tee` on a line with no substitution whose other parts are only `cd`, `cat`, `tee`, `mkdir`,
   `echo`, `printf`, `ls` or `true`, or fed to a commit as its message on a line that writes no file. A quoted target,
   `1>`, `2>`, `>|`, `<>`, `>&<name>`, `--output=<name>` (or a shorter `--outp...`, and `--output-document`) and
-  `curl -o <name>` and `wget -O <name>` (spaced, or joined as `curl -o<name>`, however quotes and backslashes spell the
-  program or the option, in a substitution, in a heredoc body the shell expands and in the text given to `eval`, `trap`
-  or the `-c` of a shell or `su` too; `curl -O` names no file) count as writes,
+  `curl -o <name>` and `wget -O <name>` (spaced, or joined as `curl -o<name>`, when quotes or backslashes spell the
+  program or the option too, and in a substitution, in the body of a closed heredoc the shell expands and in the text
+  given to `eval`, to `trap` as its first word or to the `-c` of a shell or `su`; `curl -O` names no file; the cases not
+  covered are listed below) count as writes,
   and so does a line that names the file and runs Python, Node, Ruby or Perl with a write call (Ruby's `File.write`
   and `File.new` with a `w` or `a` mode, Perl's `open` for writing and Node's `writeFile` among them). A name counts
   however its quotes and backslashes spell it. A line with a backslash, a `$'...'` string, a comment or an
-  unclosed quote is read whole. Still not seen as a download: a program, option or file name built at run time or by a
-  brace or glob (`$c`, `{curl,-o<name>}`, `cur?`), a here-string (`bash <<< '...'`), text printed into a shell
-  (`echo '...' | sh`) and a file name with a space in it.
+  unclosed quote is read whole.
+  **Downloads this check does not cover.** Each of these can pass:
+  - a program, option or file name built at run time or by a brace or glob (`$c`, `{curl,-o<name>}`, `cur?`), and a file
+    name with a space in it;
+  - a here-string (`bash <<< '...'`) and text printed into a shell (`echo '...' | sh`);
+  - a program started behind a wrapper option whose value is itself a program's name, such as `file`, `cat` or `curl`:
+    `xargs -a file "curl" -o<name>`, `exec -a cat "curl" -o<name>`, `env -C file "curl" -o<name>`,
+    `sudo --user curl wget -O<name>`;
+  - `trap -- '<download>' EXIT`, where an option comes before the text;
+  - a download inside a heredoc that is never closed, and one after a heredoc whose opener is joined to a bracket
+    (`cat [a]<<\E`);
+  - the files curl writes through `--output-dir`, `--stderr` and `--trace`.
+
+  **Text it refuses that is no download.** The body of a pull request or an issue given in a heredoc on the command line
+  is refused when it quotes a download onto a protected file, such as `"curl" -o<name>`, as the plain spelling already
+  was. Write the body to a file with the file tool and pass the file (`--body-file <file>`).
+
   A record new to the team's copy is read against its transcript on the pushing machine and refused without it, so
   it is pushed from the machine where the yes was typed; one the team's copy already holds stands on any machine.
   One record covers one commit: a record another commit already cites is spent. The text of the change is not bound
