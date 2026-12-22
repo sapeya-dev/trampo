@@ -54,7 +54,10 @@ VERSION = json.loads((Path(__file__).resolve().parent.parent.parent / '.claude-p
 
 
 def sh(cwd, *args):
-    return subprocess.run(args, cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
+    r = subprocess.run(args, cwd=cwd, capture_output=True, text=True)
+    if r.returncode:
+        raise AssertionError(f'{args} exited {r.returncode}: {r.stderr.strip()[-600:]}')
+    return r.stdout.strip()
 
 
 _REPOSITORIES = {}
