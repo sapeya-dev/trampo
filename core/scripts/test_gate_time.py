@@ -58,7 +58,7 @@ class Grows(unittest.TestCase):
                 self.assertIn('control file', self.linear(self.gate, piece, 'grep ', '\n' + CONTROL) or '')
 
     def test_the_whole_gate_reads_many_lines_and_refuses_the_write_after_them(self):
-        for piece in ('cd sub; ./a\n', "cat > n <<'E'\nit's\nE\n", 'cat <<E\n', 'a "b c" ', 'a=constitution.md ', '$('):
+        for piece in ('cd sub; ./a\n', 'cd sub && cd .. && ', 'cd ./././.;',  "cat > n <<'E'\nit's\nE\n", 'cat <<E\n', 'a "b c" ', 'a=constitution.md ', '$('):
             with self.subTest(piece):
                 self.assertIn('control file', self.linear(self.gate, piece, after='\n' + CONTROL) or '')
 
@@ -103,6 +103,58 @@ class Grows(unittest.TestCase):
                 self.assertFalse(self.linear(read, piece))
 
 
+class LongFolders(unittest.TestCase):
+    """A folder path past the system's limit gets no write past the gate (issue #266)."""
+    DEEP = 'a/' * 2500
+    BACK_AT_THE_TOP = ('cd ' + './' * 2020 + ';cd .;', 'cd sub && cd .. && ' * 800, 'cd ' + 'sub/../' * 700 + '.;cd .;', 'cd WS' + '/' * 4100 + ';cd .;',
+                       'cd ' + '../' * 2000 + 'WS;cd .;', 'pushd ' + './' * 2500 + ';pushd .;', '(cd sub); { cd ' + './' * 2500 + ';cd .; }; ')
+    CANT_BE_TOLD = ('cd ' + DEEP + ';', 'cd ' + DEEP + ';cd .;', 'cd ' + DEEP + ';cd ' + '../' * 2500 + ';', 'cd "$X"/' + DEEP + ';cd .;', 'true && { cd ' + DEEP + '; cd ..; }; ')
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.ws = testenv.workspace(Path(os.path.realpath(tmp.name)) / 'ws')
+        for folder in ('sub', 'other/deep', 'code'):
+            (self.ws / folder).mkdir(parents=True)
+        (self.ws / 'in').symlink_to('other/deep')
+
+    def why(self, cmd):
+        return hooks.gate_why({'tool_name': 'Bash', 'cwd': str(self.ws), 'session_id': 'c1', 'tool_input': {'command': cmd.replace('WS', str(self.ws))}}) or 'passed'
+
+    def test_steps_that_lead_nowhere_add_no_length(self):
+        for move in self.BACK_AT_THE_TOP:
+            for write, said in (('echo x>AGENTS.md', 'AGENTS.md is a control file'), ('cp n CLAUDE.md', 'CLAUDE.md is a control file'), ('echo x>$PWD/AGENTS.md', 'AGENTS.md is a control file'),
+                                ('echo x>workspace.yaml', 'workspace.yaml is a control file'), ('echo x>.claude/skills/tidy-up/SKILL.md', 'skills/tidy-up is a control file'),
+                                ('slots/run.py', 'run directly'), ('echo x>code/AGENTS.md', 'passed')):
+                with self.subTest(move[:30] + write):
+                    self.assertIn(said, self.why(move + write))
+
+    def test_a_folder_that_cant_be_told_refuses_a_write_by_the_files_name(self):
+        for move in self.CANT_BE_TOLD:
+            for write in ('echo x>AGENTS.md', 'cp n CLAUDE.md', 'echo x | tee -a ../agents.md', 'echo x>$PWD/AGENTS.md', "sh -c 'echo x>AGENTS.md'"):
+                with self.subTest(move[:30] + write):
+                    self.assertIn('Give `cd` a short path', self.why(move + write))
+            for write, said in (('echo x>WS/AGENTS.md', 'AGENTS.md is a control file'), ('cd WS; echo x>AGENTS.md', 'AGENTS.md is a control file'), ('slots/run.py', 'run directly'),
+                                ('echo x>WS/code/AGENTS.md', 'passed'), ('cat AGENTS.md', 'passed'), ('echo x>notes.md', 'passed'), ('/srv/slots/run.py', 'passed')):
+                with self.subTest(move[:30] + write):
+                    self.assertIn(said, self.why(move + write))
+
+    def test_a_push_past_the_hook_is_found_when_the_folder_cant_be_told(self):
+        for move in ('cd ' + self.DEEP + ';cd .;', 'cd ' + 'in/../../' * 600 + '; cd .;', 'cd sub && cd .. && ' * 800, 'cd ' + self.DEEP + ';', 'cd nope/' + 'sub/../' * 700 + '; cd .;', 'cd nope;'):
+            for call in ('git --git-dir=WS/.git send-pack u main', 'git -C WS send-pack u main', 'git -C WS config core.hooksPath /x', 'sh -c "git -C WS send-pack u main"'):
+                with self.subTest(move[:30] + call):
+                    self.assertTrue(hooks.push_skips((move + call).replace('WS', str(self.ws)), self.ws, str(self.ws)))
+
+    def test_a_link_on_the_way_is_kept_since_a_program_and_the_shell_leave_it_differently(self):
+        folder = shellread.moved_to(str(self.ws), ['./' * 2500 + 'sub/../in/..'])
+        self.assertEqual((os.path.normpath(folder), os.path.realpath(folder)), (str(self.ws), str(self.ws / 'other')))
+
+    def test_a_group_that_comes_back_to_its_folder_is_still_read_as_one_that_moved(self):
+        long = 'cd ' + './' * 2500
+        for before in ('', long + '; '):
+            self.assertIn('run directly', self.why(f'{before}(cd sub); {{ {long}; }}; slots/run.py'))
+
+
 class SameAnswers(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -138,6 +190,14 @@ class SameAnswers(unittest.TestCase):
         for cmd in ('a=refs/y; b=refs/z; echo x > refs/x$b', 'a=refs/y; b=refs/z; echo x > $b'):
             with self.subTest(cmd):
                 self.assertTrue(shellread.shell_write(cmd, ['refs/y', 'refs/z', 'refs/x$b']))
+
+
+class OneRun(unittest.TestCase):
+    def test_a_range_that_spans_a_quote_a_space_or_a_separator_leaves_the_run(self):
+        for name, stays in (('[!-~]x', False), ('[+--9]x', False), ('[#-a]', False), ('[0-z]', False), ('[\\t-a]', False), ('[a-\u00e9]', False),
+                            (r'[^\\s;&|<>"\']', False), (r'[^\s;&|<>"\']', True), ('[a-z0-9-]x', True), ('[\\w.-]+', True), ('[-.a-zA-Z]', True), ('[.\\-/]', True)):
+            with self.subTest(name):
+                self.assertEqual(bool(shellread.in_one_run(name)), stays)
 
 
 class SameWords(unittest.TestCase):

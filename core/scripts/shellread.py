@@ -470,7 +470,8 @@ VALUE = re.compile(r"""["']?[^\s;&|<>"']*+""")
 CLASS = r'\[(?:\\.|[^\]\\])*\]'
 # what a group that only looks around holds, or a piece of an expression that can match a character
 PIECES = re.compile(rf'\(\?<?[=!]((?:{CLASS}|\\.|[^()\[\]\\])*)\)|({CLASS}|\(\?>|\\.|.)', re.S)
-KEEPS_THE_RUN = re.compile(r"""\[(?!\^)(?:\\[wd]|\\?[^\w\s;&|<>"'\\]|\w)*\]|\\(?:[wd]|[^\w\s;&|<>"'])|\(\?>|[^\s;&<>"'\\.\[]""")
+# a - inside a class is a range, and one between other signs may span a quote
+KEEPS_THE_RUN = re.compile(r"""\[(?!\^)-?(?:\\[wd-]|[a-zA-Z]-[a-zA-Z]|[0-9]-[0-9]|\\?[^\w\s;&|<>"'\\-]|\w)*-?\]|\\(?:[wd]|[^\w\s;&|<>"'])|\(\?>|[^\s;&<>"'\\.\[]""")
 OPTION_WORD = re.compile(r'-[\w-]*=?')
 WRITERS = {'tee': 'tee', 'truncate': 'truncate', 'in place': 'sed|perl', 'copy': 'cp|mv|install|rsync|ln|dd', 'curl': 'curl', 'wget': 'wget'}
 IN_PLACE = re.compile(r'\s-\w*i')
@@ -506,7 +507,7 @@ def write_forms(cmd):
 def in_one_run(name):
     """Whether no match of the expression can hold a quote, a space or a separator, or look past one; no when that can't be told."""
     def keeps(piece):
-        return all(c in piece for c in (r'\s', *';&|<>"\'')) if piece.startswith('[^') else KEEPS_THE_RUN.fullmatch(piece)
+        return {r'\s', *';&|<>"\''} <= {c if c == r'\s' else c[-1] for c in re.findall(r'(?s)\\.|.', piece)} if piece.startswith('[^') else KEEPS_THE_RUN.fullmatch(piece)
     return all(keeps(piece) if piece else re.fullmatch(CLASS, looks) or in_one_run(looks) for looks, piece in PIECES.findall(name))
 
 
@@ -1046,13 +1047,39 @@ def commands(text):
 
 
 LONGEST_PATH = 4096
+# ends a folder that was shortened: a group that comes back to its own folder that way has moved all the same
+SHORTENED = '/.'
+
+
+def too_long(folder):
+    """Whether the system opens no folder of this text, or it is the '' that a relative `cd` from such a one leads to."""
+    return folder is not None and (not folder or len(folder) >= LONGEST_PATH)
+
+
+def step(here, to):
+    """The folder `to` leads to, spelled as typed until that is too long and then without the names that lead nowhere."""
+    if too_long(here) and not os.path.isabs(to):
+        return ''
+    path = os.path.join(here, to)
+    if not too_long(path):
+        return path
+    names = []
+    for name in path.split('/'):
+        if name == '..' and names[-1:] != ['..'] and not os.path.islink('/' + '/'.join(names)):
+            del names[-1:]
+        elif name not in ('', '.'):
+            names.append(name)
+        if len(names) > 200:
+            return path
+    short = '/' + '/'.join(names) + SHORTENED
+    # half the limit, so the next time waits for as much text again
+    return short if len(short) < LONGEST_PATH / 2 else path
 
 
 def moved_to(here, args):
-    """The folder `cd` leads to, spelled as typed."""
+    """The folder `cd` leads to, or None when the text can't tell."""
     to = os.path.expanduser(next((a for a in args if not re.fullmatch(r'-[LPe@]+|--', a)), '~'))
-    known = os.path.isabs(to) or here is not None and len(here) < LONGEST_PATH
-    return os.path.join(here or '', to) if known else None
+    return None if here is None and not os.path.isabs(to) else step(here or '', to)
 
 
 def take(toks, count, levels, header):
@@ -1067,7 +1094,7 @@ def take(toks, count, levels, header):
             levels.append(Level(level.here, level.function or body, body, word == 'case'))
         elif change < 0 and len(levels) > 1:
             around, ended = levels[-2], levels.pop().end()
-            around.here, around.moved = ended, around.moved or ended != around.here
+            around.here, around.moved = ended, around.moved or ended != around.here or (ended or '').endswith(SHORTENED)
         elif word == 'then':
             level.begin(level.here)
         elif word in ('elif', 'else'):
@@ -1080,8 +1107,8 @@ def take(toks, count, levels, header):
 
 
 @functools.lru_cache(maxsize=8)
-def placed(text, cwd=''):
-    """(folder or None when the text can't tell it, words, in a group or after one that moved) of each command that bash runs."""
+def placed(text, cwd='.'):
+    """(folder, or None when the text can't tell it and '' when it is too long to, words, in a group or after one that moved) of each command that bash runs."""
     out, bodies, inside = [], [], [(None, True, [Level(cwd)])]
     steps = read_shell(text)[2]
     for step in steps:

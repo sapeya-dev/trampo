@@ -505,6 +505,8 @@ INSTRUCTION_PATH = re.compile(rf'(?i)(?<![^\s;&|<>"\'=(),])[^\s;&|<>"\'=(),]*(?<
 # what a program does to a link it writes onto: opens the file it leads to, or puts another file in its place
 OPENS, REPLACES = ('tee', 'truncate', 'dd', 'curl', 'wget', 'cp'), ('ln', 'mv', 'install', 'rsync', 'sed', 'perl')
 REDIRECT = '\1'
+UNPLACED = ('the path of the folder this command changes to is too long to tell which AGENTS.md or CLAUDE.md it writes. Give `cd` a '
+            'short path, or name the file by its full path, and run it again')
 
 
 def instruction_writes(ws, cmd, cwd):
@@ -521,7 +523,7 @@ def instruction_writes(ws, cmd, cwd):
     placed += [(placed[-1][0] if placed else str(cwd), [body], whole) for body in shellread.split_heredocs(line)[1]]
     values, gone, out = {}, set(), []
     for folder, toks, text in placed:
-        values.update([('PWD', folder or '$PWD'), *(t.split('=', 1) for t in toks if re.match(r'\w+=', t))])
+        values.update([('PWD', '$PWD' if not folder or shellread.too_long(folder) else folder), *(t.split('=', 1) for t in toks if re.match(r'\w+=', t))])
         # what a shell is given is judged on its own, and what is printed or recorded is no command
         said = text is None and (shellread.ONLY_READS.search(' '.join(toks)) or shellread.COMMIT.search(' '.join(toks)))
         given = set(shellread.texts_to_run(toks))
@@ -529,12 +531,14 @@ def instruction_writes(ws, cmd, cwd):
         words = toks[shellread.program_at(toks):] or ['']
         program = os.path.basename(words[0])
         command = shellread.Split(' '.join(toks).replace(REDIRECT, '>')) if text is None else text
-        for word, redirected in dict.fromkeys((m[0], n > 0 and toks[n - 1] == REDIRECT) for n, t in enumerate(toks) if folder for m in INSTRUCTION_PATH.finditer(t)):
-            path = os.path.normpath(os.path.join(folder, os.path.expanduser(word)))
+        for word, redirected in dict.fromkeys((m[0], n > 0 and toks[n - 1] == REDIRECT) for n, t in enumerate(toks) if folder is not None for m in INSTRUCTION_PATH.finditer(t)):
+            to = os.path.expanduser(word)
+            lost = shellread.too_long(folder) and not os.path.isabs(to)
+            path = to if lost else os.path.normpath(os.path.join(folder, to))
             if program in ('rm', 'unlink', 'mv') or words[:2] in (['git', 'rm'], ['git', 'mv']) and not {'--cached', '-n', '--dry-run'} & set(words):
                 gone.add(path)
-            own = approval.control_at(ws, path)
-            target = approval.control_at(ws, os.path.realpath(path)) or own
+            own = UNPLACED if lost else approval.control_at(ws, path)
+            target = own if lost else approval.control_at(ws, os.path.realpath(path)) or own
             if not target or not shellread.shell_write(command, [rf'(?<![^\s;&|<>"\'=(,]){re.escape(word)}(?![\w-]|\.\w)'], raw=True):
                 continue
             onto = redirected or program in OPENS and not (program == 'cp' and any(re.match(r'-\w*[adPR]|--', t) for t in toks))
@@ -547,6 +551,8 @@ def written_controls(ws, cmd, cwd=None):
     """(labels, why): the label of every control path the command writes, or why it is refused outright. A note fed
     to cat or handed to the event script may name a control path."""
     instructions = instruction_writes(ws, cmd, cwd or ws)
+    if any(UNPLACED in labels for labels in instructions):
+        return set(), UNPLACED
     cmd = shellread.write_texts(cmd)
     labels = {l for l, pat in control_patterns(ws) if shellread.shell_write(cmd, [pat], raw=True)}.union(*instructions)
     for path in shellread.written_among(cmd, {m.group(0) for m in SKILL_PATH.finditer(cmd)}, SKILLS):
@@ -882,18 +888,18 @@ RUNS_A_FILE = re.compile(r'(?:ba|da|z|k)?sh|python[\d.]*|perl|ruby|node|source|\
 def direct_slot_why(ws, data, cmd, places=None, slots=None):
     """Why the command runs a program in the workspace's slots/ folder itself, or None. The slot runner checks a call
     after the shell has expanded it; the typed text a gate pattern meets can hide the verb in quotes or spacing."""
-    cwd, top = data.get('cwd') or str(ws), str(Path(ws) / 'slots')
+    cwd, top = data.get('cwd') or ('' if places else str(ws)), str(Path(ws) / 'slots')
     # as typed and as the disk has it
     places = places or (Place(os.path.abspath(cwd), links=False), Place(cwd))
     slots = slots or (Place(os.path.abspath(top), links=False), Place(top))
 
-    def why(cwd, places, toks):
+    def why(cwd, places, toks, lost=False):
         if '-c' in toks[1:-1] and RUNS_A_FILE.fullmatch(toks[0].rsplit('/', 1)[-1]):
             return direct_slot_why(ws, {**data, 'cwd': cwd}, toks[toks.index('-c') + 1], places, slots)
         if toks and RUNS_A_FILE.fullmatch(toks[0].rsplit('/', 1)[-1]):
             toks = [t for t in toks[1:] if not t.startswith('-')]
         prog = toks[0] if toks else ''
-        built = '/' in prog and re.search(r'[$`*?\[]', prog) and re.search(r'(?:^|/)slots/', prog)
+        built = '/' in prog and (lost and prog[0] not in '/~' or re.search(r'[$`*?\[]', prog)) and re.search(r'(?:^|/)slots/', prog)
         if built or '/' in prog and any(p.leads(prog, s) for p in places for s in slots):
             return (f'{prog} is a slot program run directly. Call it through the slot runner, which checks the call as the '
                     f'shell expanded it: python3 -B {SLOT_RUNNER} . <slot> <verb> [arguments]')
@@ -903,13 +909,13 @@ def direct_slot_why(ws, data, cmd, places=None, slots=None):
         here, typed = [p.then() for p in places], cwd
         for toks in map(shellread.unwrapped, said):
             if toks[:1] == ['cd'] and len(toks) > 1:
-                here, typed = [p.go(toks[1]) for p in here], os.path.join(typed, os.path.expanduser(toks[1]))
-            elif found := why(typed, here, toks):
+                here, typed = [p.go(toks[1]) for p in here], shellread.step(typed, os.path.expanduser(toks[1])) or typed
+            elif found := why(typed, here, toks, shellread.too_long(typed)):
                 return found
     at = {'': [Place('/', links=False), Place('/')], cwd: places}
     for folder, toks, in_group in shellread.placed(cmd, cwd):
         toks = shellread.unwrapped(toks) if in_group and folder is not None else []
-        if toks and toks[0] != 'cd' and (found := why(folder, places_from(at, folder), toks)):
+        if toks and toks[0] != 'cd' and (found := why(folder, places_from(at, folder), toks, shellread.too_long(folder))):
             return found
     return None
 
@@ -1849,7 +1855,8 @@ def push_skips(cmd, ws, cwd):
         if hooks_moved:
             return True
         if sends or call[0] == 'push' and moved or hooks_moved is None:
-            ok, here = common.git(folder, *place, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+            # a full path in --git-dir leads there from any folder, also from one that git can't open
+            ok, here = common.git(folder if os.path.isdir(folder) else os.sep, *place, 'rev-parse', '--path-format=absolute', '--git-common-dir')
             if ok and os.path.samefile(here, prepush.common_git_dir(ws)):
                 return True
     return False
