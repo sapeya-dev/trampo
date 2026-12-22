@@ -617,6 +617,15 @@ class FindingsSetup(Case):
                 setup.answers_of(self.answers)
             self.assertIn(why, str(e.exception))
 
+    def test_answers_with_a_line_that_fits_nowhere_are_refused_by_its_number(self):
+        self.answers_with('security')
+        text = self.answers.read_text().rstrip('\n') + '\n'
+        self.answers.write_text(text + 'gated_commands:\n  send: s\n  - FAKE\n')
+        with self.assertRaises(setup.Refused) as e:
+            setup.answers_of(self.answers)
+        self.assertIn(f'line {text.count(chr(10)) + 3} of the answers', str(e.exception))
+        self.assertNotIn('FAKE', str(e.exception))
+
     def test_the_skill_offers_a_findings_setup_only_with_the_findings_slot(self):
         text = ' '.join((HERE.parent / 'skills/setup/SKILL.md').read_text().split())
         self.assertIn('Offer a findings setup only when the team will fill the findings slot', text)

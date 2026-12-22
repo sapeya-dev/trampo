@@ -49,40 +49,58 @@ def machine_zone():
     return at[1] if at and known_zone(at[1]) else ''
 
 
-def parse_yaml(text):
+# what a setting may read as before anything is written under it
+NOTHING_YET = (None, '', [], '{}', 'null', '~')
+
+
+def parse_yaml(text, aside=None):
     """The subset workspace.yaml uses: scalars, one level of nested maps, lists of scalars, and a list of scalars under
-    a key of a nested map."""
-    out, key, sub = {}, None, None
-    for raw in text.splitlines():
+    a key of a nested map. A line that fits nowhere, names a setting again or has no colon changes nothing read before it,
+    and `aside` gets (its number, its block). What stands under a name given again joins what the first one holds."""
+    out, key, sub, column, owned = {}, None, None, 0, None
+    for n, raw in enumerate(text.splitlines(), 1):
         line = raw.split(' #', 1)[0].rstrip()
-        if not line.strip() or line.lstrip().startswith('#'):
+        body = line.strip()
+        if not body or body.startswith('#') or line == '---':
             continue
-        if not line.startswith(' '):
-            k, _, v = line.partition(':')
-            key, sub, v = k.strip(), None, v.strip()
-            out[key] = scalar(v) if v else None
-        elif line.strip().startswith('- ') or line.strip() == '-' and takes_items(out.get(key), sub):
-            item = scalar(line.strip()[2:].strip())
-            nested = out.get(key) if isinstance(out.get(key), dict) else {}
-            if sub in nested and (nested[sub] == '' or isinstance(nested[sub], list)):
-                nested[sub] = nested[sub] or []
-                nested[sub].append(item)
+        top, depth, block = line[0] != ' ', len(line) - len(line.lstrip()), key
+        k, colon, v = (part.strip() for part in body.partition(':'))
+        into, name = (out[key], sub) if isinstance(out.get(key), dict) else (out, key)
+        held = into.get(name)
+        if body == '-' or body.startswith('- '):
+            if not top and name in into and (isinstance(held, list) or held in NOTHING_YET) and (owned is None or depth < owned):
+                into[name] = held if isinstance(held, list) else []
+                into[name].append(scalar(body[2:].strip()))
                 continue
-            if not isinstance(out.get(key), list):
-                out[key] = []
-            out[key].append(item)
+        elif body[0] == '-' or line[0] == '\t' or not top and (
+                key is None or held not in NOTHING_YET if into is out else isinstance(held, list) and depth > column):
+            # the items under this line are its own: read into the list above, one could become an approver
+            owned = owned if v else depth + (not colon)
         else:
-            if not isinstance(out.get(key), dict):
-                out[key] = {}
-            k, _, v = line.strip().partition(':')
-            sub = k.strip()
-            out[key][sub] = scalar(v.strip())
+            if top:
+                into, key, sub = out, k, None
+            else:
+                into = out[key] = {} if into is out else into
+                sub, column = k, depth
+            again, owned = k in into, None
+            if not again or into[k] in NOTHING_YET:
+                into[k] = scalar(v) if v or not top else None
+            if colon and not again:
+                continue
+            block = k if top and again else block
+        if aside is not None:
+            aside.append((n, block))
     return out
 
 
-def takes_items(value, sub):
-    """Whether a bare `-` is an empty item here: an item among a table's settings would replace the whole table."""
-    return not isinstance(value, dict) or sub != '-' and (value.get(sub) == '' or isinstance(value.get(sub), list))
+def unplaced(text):
+    """Why no worker may start under this workspace.yaml: each line its reader kept aside, with no text of it, since a
+    person may have pasted a secret there."""
+    aside = []
+    parse_yaml(text, aside)
+    return [f'workspace.yaml, line {n}, ' + (f'under {block}:, ' if re.fullmatch('[a-z_]{1,40}', block or '') else '')
+            + 'is no setting or "- item" that fits there, or names a setting again: no worker starts until a person fixes it'
+            for n, block in aside]
 
 
 def scalar(v):

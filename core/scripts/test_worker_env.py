@@ -369,5 +369,85 @@ class EmptyItem(DispatchWorld):
             self.assertNotIn('FAKEVALUE', told)
 
 
+class StrayLine(DispatchWorld):
+    RUN = 'run:\n  credential_dirs:\n    - ~/.fake\n  denied_env:\n    - TEAM_A\n'
+    GUARDS = {'credential_dirs': ['~/.fake'], 'denied_env': ['TEAM_A']}
+    MODEL = {'run': {**GUARDS, 'model': 'opus'}}
+    NAMES = {'approvers': ['Robin Vale', 'Kai Moss']}
+    # {what: (text, what is read, the line kept aside, its block)}
+    LINES = {
+        'an item after a value': (RUN + '  model: opus\n    - FAKE\n', MODEL, 7, 'run'),
+        'at the name\'s indent': (RUN + '  model: opus\n  - FAKE\n', MODEL, 7, 'run'),
+        'at indent 1': (RUN + '  model: opus\n - FAKE\n', MODEL, 7, 'run'),
+        'not indented': (RUN + '- FAKE\n  model: opus\n', MODEL, 6, 'run'),
+        'in a table': ('gated_commands:\n  send: s\n  - FAKE\n  deploy: d\n', {'gated_commands': {'send': 's', 'deploy': 'd'}}, 3, 'gated_commands'),
+        'after a top-level value': ('storage: git\n  - FAKE\nbranch: main\n', {'storage': 'git', 'branch': 'main'}, 2, 'storage'),
+        'a setting under a top-level value': ('storage: git\n  FAKE: x\n', {'storage': 'git'}, 2, 'storage'),
+        'a setting in a top-level list': ('approvers:\n  - Robin Vale\n  FAKE: x\n  - Kai Moss\n', NAMES, 3, 'approvers'),
+        'an item not indented in a list': ('approvers:\n  - Robin Vale\n- FAKE\n  - Kai Moss\n', NAMES, 3, 'approvers'),
+        'no space after the dash': (RUN + '    -FAKE\n    - TEAM_B\n', {'run': {**GUARDS, 'denied_env': ['TEAM_A', 'TEAM_B']}}, 6, 'run'),
+        'no space and a colon': (RUN + '    -FAKE=http://x\n    - TEAM_B\n', {'run': {**GUARDS, 'denied_env': ['TEAM_A', 'TEAM_B']}}, 6, 'run'),
+        'a tab after the dash': (RUN + '    -\tFAKE\n    - TEAM_B\n', {'run': {**GUARDS, 'denied_env': ['TEAM_A', 'TEAM_B']}}, 6, 'run'),
+        'a tab before the item': (RUN + '\t- FAKE\n  model: opus\n', MODEL, 6, 'run'),
+        'a tab before the setting': (RUN + '\tFAKE: x\n  model: opus\n', MODEL, 6, 'run'),
+        'a second line of an item': (RUN + '      FAKE: x\n    - TEAM_B\n', {'run': {**GUARDS, 'denied_env': ['TEAM_A', 'TEAM_B']}}, 6, 'run'),
+        'one with no value': (RUN + '      FAKE:\n    - TEAM_B\n', {'run': {**GUARDS, 'denied_env': ['TEAM_A', 'TEAM_B']}}, 6, 'run'),
+        'a word': (RUN + '    FAKE\n    - TEAM_B\n', {'run': {**GUARDS, 'denied_env': ['TEAM_A', 'TEAM_B']}}, 6, 'run'),
+        'a word not indented': ('approvers:\n  - Robin Vale\nFAKE\n  - Kai Moss\n', {'approvers': ['Robin Vale'], 'FAKE': ['Kai Moss']}, 3, 'approvers'),
+        'a name with no colon': ('gated_commands\n  send: s\n', {'gated_commands': {'send': 's'}}, 1, None),
+        'a table named twice': (RUN + 'run:\n  model: opus\n', MODEL, 6, 'run'),
+        'a list named twice': (RUN + '  denied_env:\n    - TEAM_B\n', {'run': {**GUARDS, 'denied_env': ['TEAM_A', 'TEAM_B']}}, 6, 'run'),
+        'a list named again as none': (RUN + '  denied_env: []\n', {'run': GUARDS}, 6, 'run'),
+        'a value named twice': ('gated_commands:\n  send: s\n  send: FAKE\n', {'gated_commands': {'send': 's'}}, 3, 'gated_commands'),
+    }
+
+    def test_the_file_of_the_issue_keeps_every_setting(self):
+        self.assertEqual(common.parse_yaml(self.RUN + '  model: opus\n    - x\n  effort: low\n'),
+                         {'run': {**self.GUARDS, 'model': 'opus', 'effort': 'low'}})
+
+    def test_a_line_that_fits_nowhere_changes_nothing_and_is_told_by_its_block_and_number(self):
+        for what, (text, read, n, block) in self.LINES.items():
+            with self.subTest(what):
+                self.assertEqual(common.parse_yaml(text), read)
+                [said] = common.unplaced(text)
+                self.assertIn(f'workspace.yaml, line {n}, ' + (f'under {block}:, ' if block else 'is '), said)
+                self.assertNotIn('FAKE', said)
+
+    def test_an_item_under_a_name_that_fits_nowhere_is_no_approver(self):
+        for lines in ('  watchers:\n    - Kai Moss\n', '  watchers:\n  - Kai Moss\n', '\twatchers:\n\t- Kai Moss\n', '  watchers\n    - Kai Moss\n'):
+            text = 'approvers:\n  - Robin Vale\n' + lines
+            self.assertEqual((common.parse_yaml(text), len(common.unplaced(text))), ({'approvers': ['Robin Vale']}, 2), lines)
+
+    def test_an_unindented_list_is_told_line_by_line(self):
+        text = 'approvers:\n- Robin Vale\n- Kai Moss\nbranch: main\n'
+        self.assertEqual(common.parse_yaml(text), {'approvers': None, 'branch': 'main'})
+        self.assertEqual(len(common.unplaced(text)), 2)
+
+    def test_a_block_name_that_may_be_a_pasted_secret_is_not_printed(self):
+        [said] = common.unplaced('fk-FAKE86420975: x\n  - y\n')
+        self.assertIn('workspace.yaml, line 2, ', said)
+        self.assertNotIn('FAKE', said)
+
+    def test_what_a_right_file_may_hold_is_not_told(self):
+        for text, read in (('---\nteam: x\n', {'team': 'x'}), ('approvers: []\n  - Robin Vale\n', {'approvers': ['Robin Vale']}),
+                           ('run:\n  denied_env:\n  - TEAM_A\n  model: opus\n', {'run': {'denied_env': ['TEAM_A'], 'model': 'opus'}}),
+                           ('gated_commands: {}\n  send: s\n', {'gated_commands': {'send': 's'}})):
+            self.assertEqual((common.parse_yaml(text), common.unplaced(text)), (read, []))
+        self.assertEqual(common.unplaced((HERE.parent / 'seeds' / 'workspace.yaml').read_text()), [])
+
+    def test_dispatch_an_agents_start_and_the_health_check_refuse_it(self):
+        import agent
+        import doctor
+        self.ready()
+        f = self.ws / 'workspace.yaml'
+        plain = f.read_text().split('run:\n')[0]
+        at = plain.count('\n')
+        for lines, n, block in ((self.LINES['an item after a value'][0], at + 7, 'run'), (self.RUN + 'backstops: x\n  - FAKE\n', at + 7, 'backstops')):
+            f.write_text(plain + lines)
+            for told in (self.go(status=1), agent.start(self.ws, {'name': 'card-agent'}, {}, 'W-1', 0)[1], '\n'.join(doctor.check(self.ws)[0])):
+                self.assertIn(f'workspace.yaml, line {n}, under {block}:, ', told)
+                self.assertNotIn('FAKE', told)
+
+
 if __name__ == '__main__':
     unittest.main()

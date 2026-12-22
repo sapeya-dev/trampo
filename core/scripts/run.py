@@ -1016,7 +1016,7 @@ def credentials_unproven(ws):
     workspace with the worker's credential environment: a must-pass one exits 0, a must-fail one exits non-zero, and
     one that cannot run proves neither."""
     cfg = worker_config(ws)
-    bad = team_problems(cfg)
+    bad = common.unplaced(approval.approved_text(ws, 'workspace.yaml')) + team_problems(cfg)
     if bad:
         return bad
     env = {**os.environ, **credential_env(cfg)[0]}
