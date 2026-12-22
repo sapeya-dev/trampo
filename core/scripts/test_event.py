@@ -148,6 +148,15 @@ class OpenClose(Case):
         self.assertNotEqual(new, sid)
         self.assertEqual(self.events(new)[0]['note'], f'resumes {sid}')
 
+    def test_a_line_with_no_valid_session_name_neither_stops_an_open_or_a_close_nor_hides_the_session_left_open(self):
+        for n, odd in enumerate(({}, {'sid': None}, {'sid': 7}, {'sid': ['x']}, {'sid': ''}, {'sid': 'a b'})):
+            with self.subTest(odd=odd):
+                sid = self.open(f'export-{n}', 'adhoc', f'first-{n}').split()[1]
+                line = {'ts': '2099-01-05T09:00:00Z', 'subject': f'export-{n}', 'ev': 'start', **odd}
+                (Path(self.ws) / 'telemetry/events/odd.jsonl').write_text(json.dumps(line) + '\n')
+                self.assertEqual(self.open(f'export-{n}', 'adhoc', f'second-{n}').split()[:2], ['resumed', sid])
+                self.assertIn(f'closed {sid} (done)', self.run_cmd('close', '--session', f'second-{n}', '--outcome', 'done', '--goal-met', 'x'))
+
     def test_open_refuses_to_file_one_assistant_session_under_two_subjects(self):
         self.open()
         with self.assertRaises(SystemExit) as cm:
