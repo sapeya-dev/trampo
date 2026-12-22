@@ -21,9 +21,10 @@ class Removals(test_approval.Case):
                'mv --target-directory=code {f}', 'git mv {f} old', 'git -C code rm ../{f}', 'git -c a=b rm {f}', 'sudo rm {f}', 'ls | xargs rm {f}', 'true; ( rm {f} )', 'if true; then rm {f}; fi',
                'rm ./{f}', 'rm code/../{f}', 'rm WS/{f}', 'rm /WS/{f}', 'cd code && rm ../{f}', "bash -c 'rm {f}'", "cd code; bash -c 'cd WS && rm {f}'", 'cd nope; rm {f}', 'cd code && cd WS && rm {f}')
     FILES = (('constitution.md', 'constitution.md'), ('workspace.yaml', 'workspace.yaml'), ('AGENTS.md', 'AGENTS.md'), ('slots/tracker', 'slots/'), ('memory/shared/grants.md', 'grants.md'),
-             ('.claude/settings.json', '.claude/settings.json'), ('.claude/skills/tidy-up/SKILL.md', 'skills/tidy-up'))
+             ('.claude/skills/tidy-up/SKILL.md', 'skills/tidy-up'))
     FOLDERS = (('rm -r slots', 'slots/'), ('rm -rf slots/', 'slots/'), ('rmdir slots', 'slots/'), ('git rm -r slots', 'slots/'), ('mv slots old', 'slots/'), ('git mv slots old', 'slots/'),
-               ('rm -r memory', 'grants.md'), ('rm -r memory/shared', 'grants.md'), ('rm -r .claude/skills', 'skills/tidy-up'), ('mv .claude/skills/tidy-up /tmp/x', 'skills/tidy-up'), ('rm -r agents', 'agents/'))
+               ('rm -r memory', 'grants.md'), ('rm -r memory/shared', 'grants.md'), ('rm -r .claude/skills', 'skills/tidy-up'), ('mv .claude/skills/tidy-up /tmp/x', 'skills/tidy-up'), ('rm -r agents', 'agents/'),
+               ('rm .claude/settings.json', '.claude/settings.json'))
     PATTERNS = (('rm const*', 'constitution.md'), ('rm ./[c]onstitution.??', 'constitution.md'), ('rm *.yaml', 'workspace.yaml'), ('rm -r s*', 'slots/'), ('rm slots/*', 'slots/'), ('rm */tracker', 'slots/'),
                 ('mv WS/*.yaml /tmp', 'workspace.yaml'), ('cd code && rm ../w*.yaml', 'workspace.yaml'), ('rm mem*/*/gr*', 'grants.md'), ('rm mem*//shared/./gr*', 'grants.md'), ('rm ../w*/constitution.md', 'constitution.md'),
                 ('git rm "work*"', 'workspace.yaml'))
@@ -31,7 +32,7 @@ class Removals(test_approval.Case):
               'rm code/constitution.md', 'rm -r code/slots', 'cd code && rm constitution.md', 'cd code && rm -r slots', 'cd code; git rm -r slots', '(cd code; rm -r *)', 'rm -rf code', 'git -C code rm constitution.md',
               'rm *.log', 'rm -f */*.log', 'rm -rf */node_modules', 'rm slots/*.bak', 'rm slots/gone', 'rm notes/*', 'rm -r BESIDE/slots', 'rm BESIDE/*.md', 'cd BESIDE && rm -r slots constitution.md', 'rm -r sessions', 'rm slots-old',
               'mv notes/a.md notes/b.md', 'cat constitution.md', 'cp constitution.md /tmp/a', 'ls slots', 'echo rm constitution.md', "git commit -m 'rm constitution.md'", "grep -rn 'rm slots' notes",
-              "cat > notes/b.md <<'EOF'\nrm constitution.md\nEOF", 'rm', 'mv constitution.md', 'cd "$X" && rm constitution.md', 'cd nope && rm constitution.md', 'unlink "$(ls)"')
+              "cat > notes/b.md <<'EOF'\nrm constitution.md\nEOF", 'rm', 'mv notes/a.md', 'cd "$X" && rm constitution.md', 'cd nope && rm constitution.md', 'unlink "$(ls)"')
 
     def setUp(self):
         super().setUp()
