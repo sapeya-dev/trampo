@@ -195,6 +195,15 @@ class Records(Case):
         self.assertEqual(self.slot('tracker', 'read', 'W-1')[0]['state'], 'in review')
 
 
+class Texts(unittest.TestCase):
+    def test_the_skill_and_the_brief_name_the_default_dispatch_uses_for_every_helper(self):
+        model, effort = run.worker_model({})
+        for rel in ('skills/controller/SKILL.md', 'templates/brief.md'):
+            text = ' '.join((HERE.parent.parent / 'modules/mode-run' / rel).read_text().split())
+            self.assertIn(f'model `{model}` and effort `{effort}`', text, rel)
+            self.assertIn('`run:` in `workspace.yaml`', text, rel)
+
+
 class DispatchWorld(Case):
     def setUp(self):
         super().setUp()
@@ -1723,7 +1732,7 @@ class Confirm(Case):
                 lead = common.active(self.ws, 'c1')[0]
                 self.assertIn('no review by another session', self.cmd('confirm', 'W-1'))
                 given = {"the review's id, with - for # and /": ref, 'review': ref, 'full head commit': head, 'the full head commit the helper reported': head, 'how it was checked': 'read whole',
-                         "the run's sid": lead, "the helper's id": '9a8b7c6d'}
+                         "the run's sid": lead, "the helper's id": '9a8b7c6d', 'its model': 'opus', 'its effort': 'medium'}
                 if who == 'person':
                     self.typed('mode-review/skills/review', 'open', given, 'p1')
                     self.typed('mode-review/skills/review', 'close', given, 'p1')
