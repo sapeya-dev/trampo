@@ -209,18 +209,23 @@ class Denied(Case):
             names, bad = run.denied_env({'denied_env': [name]})
             self.assertEqual((name in names, len(bad)), (False, 1), name)
 
-    def test_a_refused_line_shows_no_value(self):
+    def test_an_entry_that_is_no_name_is_told_by_its_list_and_position_and_never_shown(self):
         held = 'FAKE' + 'VALUE'
-        for key, line in (('denied_env', f'TEAM_TOKEN={held}'), ('denied_env', f'TEAM_TOKEN: {held}'), ('denied_env', {'TEAM_TOKEN': held}),
-                          ('denied_env', f'TEAM_TOKEN {held}'), ('credential_env', f'TEAM-TOKEN={held}'),
-                          ('credential_env', f'TEAM_TOKEN: {held}'), ('credential_env', {'TEAM_TOKEN': held}), ('credential_env', held)):
-            said = ' '.join(run.team_problems({key: [line]}))
-            self.assertIn(f'run: {key}', said)
-            self.assertNotIn(held, said, line)
-            if line != held:
-                self.assertRegex(said, 'TEAM[-_]TOKEN')
-        self.assertIn('names only', ' '.join(run.team_problems({'denied_env': [f'TEAM_TOKEN={held}']})))
+        both = (f'fk-{held}', f'fk/{held}==', 86420975, f'TEAM-TOKEN={held}', f'TEAM_TOKEN: {held}', f'TEAM_TOKEN {held}', f'"{held}',
+                f'{held}\nMORE', [held], {'TEAM_TOKEN': held}, f'\u00e9{held}', f'{held}\u00e9=x', '')
+        for key, good, entries in (('denied_env', 'TEAM_VAULT_PIN', (*both, f'TEAM_TOKEN={held}')),
+                                   ('credential_env', 'CLOUD_PROFILE=test', (*both, held, None))):
+            for entry in entries:
+                with self.subTest(key=key, entry=entry):
+                    said = run.team_problems({key: [good, entry], 'probe_must_pass': ['true'], 'probe_must_fail': ['false']})
+                    self.assertEqual(len(said), 1)
+                    self.assertTrue(said[0].startswith(f'run: {key}, entry 2, is not '), said)
+                    for part in (held, 'TEAM', 'fk', '86420975', '\u00e9', 'MORE'):
+                        self.assertNotIn(part, said[0])
         self.assertNotIn(held, ' '.join(run.team_problems({'denied_env': f'TEAM_TOKEN={held}'})))
+
+    def test_a_valid_name_refused_for_another_reason_is_shown(self):
+        self.assertIn('run: denied_env, entry 1, lists PATH, which a worker needs', ' '.join(run.team_problems({'denied_env': ['PATH']})))
 
 
 class OnePattern(unittest.TestCase):
@@ -275,6 +280,21 @@ class Warned(DispatchWorld):
         f = self.ws / 'workspace.yaml'
         f.write_text(f.read_text().replace('  denied_env:\n', lines))
         self.assertEqual(self.said(self.HELD)[1], '')
+
+
+class Pasted(DispatchWorld):
+    def test_dispatch_and_the_health_check_print_no_part_of_a_pasted_value(self):
+        import doctor
+        self.ready()
+        f = self.ws / 'workspace.yaml'
+        plain = f.read_text().split('run:\n')[0]
+        for key in ('denied_env', 'credential_env'):
+            for entry in ('86420975', 'fk-FAKEVALUE', 'fk/FAKEVALUE=='):
+                with self.subTest(key=key, entry=entry):
+                    f.write_text(f'{plain}run:\n  {key}:\n    - {entry}\n')
+                    for said in (self.go(status=1), '\n'.join(map(str, doctor.check(self.ws)))):
+                        self.assertIn(f'run: {key}, entry 1, is not ', said)
+                        self.assertNotRegex(said, '86420975|fk[-/]|FAKEVALUE')
 
 
 if __name__ == '__main__':
