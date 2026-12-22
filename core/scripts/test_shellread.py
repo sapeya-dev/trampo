@@ -2,6 +2,7 @@
 """The one reader of shell command text: what it sees as running, as a write onto a guarded file, and as a push
 that skips git's hooks. The cases under Ceilings pass on purpose: they are what a text reader cannot see."""
 import random
+import shutil
 import subprocess
 import sys
 import unittest
@@ -381,6 +382,26 @@ class Quoting(unittest.TestCase):
                 self.assertGreaterEqual(sum(map(len, sr.words(cmd))), sum(map(len, MAIN.words(cmd))))
                 self.assertGreaterEqual(len(sr.segments(cmd)), len(MAIN.segments(cmd)))
                 self.assertEqual(len(sr.feeds_a_pipe(cmd)), len(sr.segments(cmd)))
+
+
+class ContinuedLines(unittest.TestCase):
+    def test_an_odd_number_of_backslashes_joins_two_lines(self):
+        for text, want in (('a\\\nb', 'ab'), ('a \\\n\\\n b', 'a  b'), ('a\\\\\nb', 'a\\\\\nb'), ('a\\\\\\\nb', 'a\\\\b'), ('a\\\r\nb', 'a\\\r\nb'), ('a\nb\\', 'a\nb\\')):
+            with self.subTest(text):
+                self.assertEqual(sr.joined(text), want)
+
+    def test_bash_runs_the_same_words_for_the_joined_form_when_nothing_in_it_confuses(self):
+        stand_ins = 'say() { printf "[%s]" "$@"; }\nsay2() { say 2 "$@"; }\n'
+        runs = lambda text: subprocess.run([shutil.which('bash'), '-c', stand_ins + text], capture_output=True, env={'PATH': '/nonexistent'}).stdout
+        rng = random.Random(227)
+        for _ in range(60):
+            text = 'say a b; say2 c; ( say d ) | { say e f; }\nsay g'
+            for _ in range(rng.randint(1, 3)):
+                at = rng.randint(0, len(text))
+                text = text[:at] + '\\' * rng.choice((1, 1, 2, 3)) + '\n' + text[at:]
+            with self.subTest(text):
+                self.assertIsNone(sr.CONFUSES.search(sr.joined(text)))
+                self.assertEqual(runs(sr.joined(text)), runs(text))
 
 if __name__ == '__main__':
     unittest.main()

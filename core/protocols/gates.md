@@ -245,6 +245,16 @@ after it still run. The one check that refuses when unsure is git's pre-push hoo
 A hook reads typed text and the session's own records. It stops an assistant that lost track of a rule; it does not
 stop one that is trying. Known ways past, all confirmed on the system these hooks were ported from:
 
+- A shell command with a line that ends in a backslash is read both ways: as written, then, when that lets it through, with
+  each such line joined to the next. The second reading knows no quotes, comments or heredocs, and it can only add a
+  refusal. It may refuse text bash keeps on two lines, such as a quoted note that names a control file. One case passes
+  that the text as written refuses: a gated command with its item on the next line (`./send.sh \` and then the item), when
+  the item has its yes and the command holds no quote, `#`, backtick, `$`, `<<` or unusual space. PowerShell text and
+  code in another language are read only as written.
+  What the one-line form of a command gets past a check, its split form may too: some checks miss a command in a group, a
+  loop or a function, such as `{ claude --bg x; }`. A command after a comment that ends in a backslash is missed by the
+  `secret-read` check. A second reading that is not done 10 seconds into the hook is dropped, so a very long command
+  that only this reading would refuse goes through.
 - A hook that reads a command is passed by rewording it: quoting, a variable, a wrapper script, a function, command
   substitution, a tool the wiring does not list.
 - The stop hook sees files written with a file tool, the session's own ledger, and changed files that one of the
