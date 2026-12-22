@@ -192,7 +192,7 @@ class Denied(Case):
             self.assertIn(said, ' '.join(run.team_problems(cfg)), name)
             self.assertEqual(run.denied_env(cfg)[0], list(common.DENIED_ENV), name)
         self.assertEqual(run.team_problems({'denied_env': ['TEAM_VAULT_PIN']}), [])
-        self.assertIn('is not a list of names', ' '.join(run.team_problems({'denied_env': 'TEAM_VAULT_PIN'})))
+        self.assertIn('run: denied_env is not a list', ' '.join(run.team_problems({'denied_env': 'TEAM_VAULT_PIN'})))
 
     def test_a_credential_named_like_the_runtimes_or_trampos_own_can_be_denied(self):
         for name in ('CLAUDE_CODE_OAUTH_REFRESH_TOKEN', 'CLAUDE_API_KEY', 'CLAUDE_OTHER_TOKEN', 'TRAMPO_DEPLOY_TOKEN', 'XDG_VAULT_KEY'):
@@ -294,6 +294,78 @@ class Pasted(DispatchWorld):
                     for said in (self.go(status=1), '\n'.join(map(str, doctor.check(self.ws)))):
                         self.assertIn(f'run: {key}, entry 1, is not ', said)
                         self.assertNotRegex(said, '86420975|fk[-/]|FAKEVALUE')
+
+
+class EmptyItem(DispatchWorld):
+    PLACES = {'first': (1, '-', '- {a}', '- {b}'), 'middle': (2, '- {a}', '-', '- {b}'), 'last': (3, '- {a}', '- {b}', '-'),
+              'spaces': (2, '- {a}', '-   ', '- {b}'), 'comment': (2, '- {a}', '- # why', '- {b}'), 'quoted': (2, '- {a}', '- ""', '- {b}'),
+              'blank text': (2, '- {a}', '- "  "', '- {b}')}
+
+    def read(self, key, lines, indent='    ', top='run:\n  '):
+        return common.parse_yaml(f'{top}{key}:\n' + ''.join(f'{indent}{line.format(a="one", b="two")}\n' for line in lines) + f'{top[5:]}after: x\n')
+
+    def test_the_items_after_it_count_in_every_list_and_none_of_it_is_an_item(self):
+        for place, (_, *lines) in self.PLACES.items():
+            for key in run.GUARD_LISTS:
+                self.assertEqual(common.listed(self.read(key, lines)['run'], key), ['one', 'two'], (place, key))
+            for key in ('approvers', 'strong_gates', 'repositories'):
+                self.assertEqual(common.listed(self.read(key, lines, '  ', ''), key), ['one', 'two'], (place, key))
+        self.assertEqual(self.read('denied_env', ('-', '- {a}', '-', '-', '- {b}'))['run'], {'denied_env': ['', 'one', '', '', 'two'], 'after': 'x'})
+
+    def test_no_worker_starts_and_each_is_told_by_its_list_and_position(self):
+        for key in run.GUARD_LISTS:
+            for place, (n, *lines) in self.PLACES.items():
+                with self.subTest(key=key, place=place):
+                    said = [p for p in run.team_problems(self.read(key, lines)['run']) if 'filled in' in p]
+                    self.assertEqual([p.split(', is')[0] for p in said], [f'run: {key}, entry {n}'])
+                    self.assertNotRegex(said[0], 'one|two')
+
+    def test_a_later_entry_keeps_its_own_position(self):
+        said = run.team_problems(self.read('denied_env', ('-', '- {a}', '- 2PIN'))['run'])
+        self.assertIn('run: denied_env, entry 3, is not a variable name', ' '.join(said))
+
+    def test_one_that_is_in_no_list_never_removes_the_settings_beside_it(self):
+        text = 'run:\n  denied_env:\n    - TEAM_A\n  model: opus\n  -\n  - x\ngated_commands:\n  send: s\n  -\n  deploy: d\n'
+        cfg = common.parse_yaml(text)
+        self.assertEqual((cfg['run']['denied_env'], cfg['run']['model']), (['TEAM_A'], 'opus'))
+        self.assertEqual((cfg['gated_commands']['send'], cfg['gated_commands']['deploy']), ('s', 'd'))
+
+    def test_a_guard_list_in_another_form_is_refused(self):
+        for key in run.GUARD_LISTS:
+            for form in (' TEAM_X=FAKEVALUE', '\n    TEAM_X: FAKEVALUE', ' 86420975', '', ' ""', ' [TEAM_X=FAKEVALUE]'):
+                with self.subTest(key=key, form=form):
+                    said = ' '.join(run.team_problems(common.parse_yaml(f'run:\n  {key}:{form}\n')['run']))
+                    self.assertIn(f'run: {key} is not a list', said)
+                    self.assertNotRegex(said, 'TEAM_X|FAKEVALUE|86420975')
+            self.assertEqual(run.team_problems(common.parse_yaml(f'run:\n  {key}: []\n')['run']), [])
+
+    def test_dispatch_an_agents_start_and_the_health_check_refuse_both(self):
+        import agent
+        import doctor
+        self.ready()
+        f = self.ws / 'workspace.yaml'
+        plain = f.read_text().split('run:\n')[0]
+        for lines, said in (('  denied_env:\n    - TEAM_A\n    -\n    - TEAM_B\n', 'run: denied_env, entry 2, is not filled in'),
+                            ('  probe_must_fail:\n    -\n    - "false"\n', 'run: probe_must_fail, entry 1, is not filled in'),
+                            ('  credential_env: TEAM_X=FAKEVALUE\n', 'run: credential_env is not a list')):
+            f.write_text(f'{plain}run:\n{lines}')
+            for told in (self.go(status=1), agent.start(self.ws, {'name': 'card-agent'}, {}, 'W-1', 0)[1], '\n'.join(doctor.check(self.ws)[0])):
+                self.assertIn(said, told)
+                self.assertNotRegex(told, 'TEAM_|FAKEVALUE')
+
+    def test_the_health_check_tells_of_it_among_the_approvers_and_the_strong_gates(self):
+        import doctor
+        f = self.ws / 'workspace.yaml'
+        plain = f.read_text()
+        for key in ('approvers', 'strong_gates'):
+            base = plain.replace('approvers:', 'others:') if key == 'approvers' else plain
+            f.write_text(f'{base}\n{key}:\n  - Robin Vale\n  -\n  - Kai Moss\n')
+            told = '\n'.join(doctor.check(self.ws)[0])
+            self.assertIn(f'{key}: in workspace.yaml, entry 2, is not filled in', told)
+            f.write_text(f'{base}\n{key}: FAKEVALUE\n')
+            told = '\n'.join(doctor.check(self.ws)[0])
+            self.assertIn(f'{key}: in workspace.yaml must be a list', told)
+            self.assertNotIn('FAKEVALUE', told)
 
 
 if __name__ == '__main__':

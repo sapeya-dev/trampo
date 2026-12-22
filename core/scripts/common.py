@@ -61,7 +61,7 @@ def parse_yaml(text):
             k, _, v = line.partition(':')
             key, sub, v = k.strip(), None, v.strip()
             out[key] = scalar(v) if v else None
-        elif line.strip().startswith('- '):
+        elif line.strip().startswith('- ') or line.strip() == '-' and takes_items(out.get(key), sub):
             item = scalar(line.strip()[2:].strip())
             nested = out.get(key) if isinstance(out.get(key), dict) else {}
             if sub in nested and (nested[sub] == '' or isinstance(nested[sub], list)):
@@ -78,6 +78,11 @@ def parse_yaml(text):
             sub = k.strip()
             out[key][sub] = scalar(v.strip())
     return out
+
+
+def takes_items(value, sub):
+    """Whether a bare `-` is an empty item here: an item among a table's settings would replace the whole table."""
+    return not isinstance(value, dict) or sub != '-' and (value.get(sub) == '' or isinstance(value.get(sub), list))
 
 
 def scalar(v):
@@ -295,9 +300,14 @@ def branch_of(ws):
     return str(config(ws).get('branch') or 'main')
 
 
-def listed(cfg, key):
+def entries(cfg, key):
+    """[(position, text or '' for an empty item)] of a list setting; a setting in another form has none."""
     value = cfg.get(key)
-    return [str(v) for v in value] if isinstance(value, list) else []
+    return [(n, str(v) if str(v).strip() else '') for n, v in enumerate(value, 1)] if isinstance(value, list) else []
+
+
+def listed(cfg, key):
+    return [v for _, v in entries(cfg, key) if v]
 
 
 # named one by one because the sandbox takes no pattern; the key agent's socket is here since it lends the person's keys
