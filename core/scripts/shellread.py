@@ -507,7 +507,7 @@ def write_forms(cmd):
 def in_one_run(name):
     """Whether no match of the expression can hold a quote, a space or a separator, or look past one; no when that can't be told."""
     def keeps(piece):
-        return all(c in piece for c in (r'\s', *';&|<>"\'')) if piece.startswith('[^') else KEEPS_THE_RUN.fullmatch(piece)
+        return {r'\s', *';&|<>"\''} <= {c if c == r'\s' else c[-1] for c in re.findall(r'(?s)\\.|.', piece)} if piece.startswith('[^') else KEEPS_THE_RUN.fullmatch(piece)
     return all(keeps(piece) if piece else re.fullmatch(CLASS, looks) or in_one_run(looks) for looks, piece in PIECES.findall(name))
 
 
@@ -1047,17 +1047,21 @@ def commands(text):
 
 
 LONGEST_PATH = 4096
+# ends a folder that was shortened: a group that comes back to its own folder that way has moved all the same
+SHORTENED = '/.'
 
 
 def too_long(folder):
-    """Whether the system opens no folder of this text, so that a relative `cd` from it says no more."""
-    return folder is not None and len(folder) >= LONGEST_PATH
+    """Whether the system opens no folder of this text, or it is the '' that a relative `cd` from such a one leads to."""
+    return folder is not None and (not folder or len(folder) >= LONGEST_PATH)
 
 
 def step(here, to):
     """The folder `to` leads to, spelled as typed until that is too long and then without the names that lead nowhere."""
-    path = here if too_long(here) and not os.path.isabs(to) else os.path.join(here, to)
-    if path is here or not too_long(path):
+    if too_long(here) and not os.path.isabs(to):
+        return ''
+    path = os.path.join(here, to)
+    if not too_long(path):
         return path
     names = []
     for name in path.split('/'):
@@ -1067,8 +1071,8 @@ def step(here, to):
             names.append(name)
         if len(names) > 200:
             return path
-    # the /. since a group that comes back here has still moved; half the limit, so the next time waits for as much text again
-    short = '/' + '/'.join([*names, '.'])
+    short = '/' + '/'.join(names) + SHORTENED
+    # half the limit, so the next time waits for as much text again
     return short if len(short) < LONGEST_PATH / 2 else path
 
 
@@ -1090,7 +1094,7 @@ def take(toks, count, levels, header):
             levels.append(Level(level.here, level.function or body, body, word == 'case'))
         elif change < 0 and len(levels) > 1:
             around, ended = levels[-2], levels.pop().end()
-            around.here, around.moved = ended, around.moved or ended != around.here or too_long(ended)
+            around.here, around.moved = ended, around.moved or ended != around.here or (ended or '').endswith(SHORTENED)
         elif word == 'then':
             level.begin(level.here)
         elif word in ('elif', 'else'):
@@ -1103,8 +1107,8 @@ def take(toks, count, levels, header):
 
 
 @functools.lru_cache(maxsize=8)
-def placed(text, cwd=''):
-    """(folder or None when the text can't tell it, words, in a group or after one that moved) of each command that bash runs."""
+def placed(text, cwd='.'):
+    """(folder, or None when the text can't tell it and '' when it is too long to, words, in a group or after one that moved) of each command that bash runs."""
     out, bodies, inside = [], [], [(None, True, [Level(cwd)])]
     steps = read_shell(text)[2]
     for step in steps:

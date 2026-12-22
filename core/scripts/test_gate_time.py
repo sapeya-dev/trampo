@@ -139,12 +139,20 @@ class LongFolders(unittest.TestCase):
                 with self.subTest(move[:30] + write):
                     self.assertIn(said, self.why(move + write))
 
+    def test_a_push_past_the_hook_is_found_when_the_folder_cant_be_told(self):
+        for move in ('cd ' + self.DEEP + ';cd .;', 'cd ' + 'in/../../' * 600 + '; cd .;', 'cd sub && cd .. && ' * 800, 'cd ' + self.DEEP + ';', 'cd nope/' + 'sub/../' * 700 + '; cd .;', 'cd nope;'):
+            for call in ('git --git-dir=WS/.git send-pack u main', 'git -C WS send-pack u main', 'git -C WS config core.hooksPath /x', 'sh -c "git -C WS send-pack u main"'):
+                with self.subTest(move[:30] + call):
+                    self.assertTrue(hooks.push_skips((move + call).replace('WS', str(self.ws)), self.ws, str(self.ws)))
+
     def test_a_link_on_the_way_is_kept_since_a_program_and_the_shell_leave_it_differently(self):
         folder = shellread.moved_to(str(self.ws), ['./' * 2500 + 'sub/../in/..'])
         self.assertEqual((os.path.normpath(folder), os.path.realpath(folder)), (str(self.ws), str(self.ws / 'other')))
 
     def test_a_group_that_comes_back_to_its_folder_is_still_read_as_one_that_moved(self):
-        self.assertIn('run directly', self.why('(cd sub); { cd ' + './' * 2500 + '; }; slots/run.py'))
+        long = 'cd ' + './' * 2500
+        for before in ('', long + '; '):
+            self.assertIn('run directly', self.why(f'{before}(cd sub); {{ {long}; }}; slots/run.py'))
 
 
 class SameAnswers(unittest.TestCase):
@@ -187,7 +195,7 @@ class SameAnswers(unittest.TestCase):
 class OneRun(unittest.TestCase):
     def test_a_range_that_spans_a_quote_a_space_or_a_separator_leaves_the_run(self):
         for name, stays in (('[!-~]x', False), ('[+--9]x', False), ('[#-a]', False), ('[0-z]', False), ('[\\t-a]', False), ('[a-\u00e9]', False),
-                            ('[a-z0-9-]x', True), ('[\\w.-]+', True), ('[-.a-zA-Z]', True), ('[.\\-/]', True)):
+                            (r'[^\\s;&|<>"\']', False), (r'[^\s;&|<>"\']', True), ('[a-z0-9-]x', True), ('[\\w.-]+', True), ('[-.a-zA-Z]', True), ('[.\\-/]', True)):
             with self.subTest(name):
                 self.assertEqual(bool(shellread.in_one_run(name)), stays)
 
