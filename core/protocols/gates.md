@@ -136,6 +136,32 @@ name does not say its effect is made strong by listing its name under `strong_ga
   approver said yes to that proposal by name; the proposal lists the file under `target:`. The health check fails a
   control file written any other way.
 
+## Which workspace a call answers to
+
+One lookup in `core/scripts/common.py` (`workspaces`) answers for every hook, the prompt, stop and worker marks, the
+ledger, and every script given a workspace folder by `--ws`, `slot.py` included. It returns every workspace that has a
+say on a call:
+
+- each folder with a `workspace.yaml` above the session's folder, by the path as given and by where its links lead;
+- the same for the file a file tool writes;
+- the workspace the worker's checkout is bound to;
+- every workspace this sitting has been in, kept in the machine's config folder. None is ever dropped from that list.
+
+Each of them is asked, and a refusal by any one stands. So a `workspace.yaml` put in a session record, in a checkout,
+above the workspace or in a folder elsewhere can add a refusal and never remove one. A sitting that left its first
+workspace still answers to that one's gated commands and team copy.
+
+- **Which one keeps the records.** A worker's binding, then the workspace the sitting opened in when it holds the
+  folder, then the outermost one. A script given a folder inside a workspace works in that workspace.
+- **What does not count.** A `workspace.yaml` with neither `storage:` nor `approvers:` is another tool's file. One that
+  names no approvers does not count below a workspace: the seed in a checkout of this product is one.
+- **A workspace inside another** (a clone, or a git worktree of the workspace itself). The outer one keeps the records
+  and judges runs, proposals and reviews. The gated commands, control files, team copy, stop check and git hooks of
+  both apply. A yes is written to the outer ledger, so share that before pushing a control file changed in the inner
+  one. Setup refuses to build a workspace inside another. To work in a nested one on its own, move it out.
+- **Taking the file away.** Removing or moving the workspace's own `workspace.yaml` by a shell command waits for an
+  approver's yes, as a change to it does.
+
 ## What the assistant never writes
 
 The gate hook refuses a session's write to: the declared name and working areas in the machine's config folder; the
@@ -143,7 +169,8 @@ git user name; the ask-a-person records under `.trampo/state/ask/`; the session 
 the runtime's own transcripts (`.jsonl` files under its `projects/` folder, in any case, by a full path or one
 relative to the command's working folder), the transcript the hook was handed and the `.jsonl` files beside it
 wherever the runtime keeps them; the pins of each sitting's
-transcript in the machine's config folder; git's installed hooks, in any repository and wherever this one keeps them.
+transcript, the workspaces a sitting has been in and the bindings of workers, all in the machine's config folder (a
+shell command that removes them is refused too); git's installed hooks, in any repository and wherever this one keeps them.
 A file tool's path that is not absolute is read the widest way a tool might take it (a leading `@`, `~`, a `file://`
 URL, unusual spaces, a path relative to the folder it runs in) before any of these checks, and a path that reads as no one file is refused. These checks run
 with or without a workspace, because setup runs before there is one. It refuses a

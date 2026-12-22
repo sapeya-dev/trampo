@@ -101,8 +101,8 @@ hook, or with it off, is seen within a tick. A person reverts it or approves it 
 
 The gate hook also refuses a session's write to: the declared name and working areas in the machine's config
 folder, the git user name, the ask slot's records, the session ledger, the runtime's own transcripts (the one the
-hook was handed, and the runtime's transcript folder), the pin that ties a sitting to its transcript, and git's
-installed hooks. A file tool's path that is not absolute is read the widest way a tool might take it (a leading `@`,
+hook was handed, and the runtime's transcript folder), the pin that ties a sitting to its transcript, the list of
+workspaces a sitting has been in, the binding that ties a worker to its workspace, and git's installed hooks. A file tool's path that is not absolute is read the widest way a tool might take it (a leading `@`,
 `~`, a `file://` URL) before any of these checks.
 
 ## Standing grants
@@ -239,6 +239,15 @@ These are stated in `core/protocols/gates.md` as known ways past the hooks.
   refuse. The skip is logged by name in the workspace's `.trampo/state/hook-log.jsonl` when the call is in a workspace
   the hook can find; outside one, nothing is logged.
   The one check that refuses when unsure is git's pre-push hook.
+- A call answers to every workspace that holds its folder or its file, to the one a worker is bound to and to each one
+  its sitting has been in, so a second `workspace.yaml` adds refusals and removes none. What stays open:
+  - A session that starts in a folder outside every workspace, and has been in none, answers to none for a shell command.
+  - A shell command that writes to the workspace from a folder outside it is not checked against the control files. A
+    file tool is.
+  - The gate is off once the workspace's own `workspace.yaml` is gone. Removing or moving it with `rm`, `unlink`, `shred`,
+    `mv`, `git rm` or `git mv` waits for a yes. A script, a glob, `chmod`, or a checkout of a commit without it does not.
+  - A complete workspace file, approvers included, put above the workspace before a session starts moves where that
+    session's records are kept. The gated commands and control files of the real one still apply.
 - The transcript and the records a yes is read from are ordinary files on the machine, and so is git's hook file.
   The guard on them is a hook that reads commands, so it can be passed the same way.
 - A machine where no session has run has no pre-push hook, and a person can skip it.

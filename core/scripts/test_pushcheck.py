@@ -40,7 +40,7 @@ class Case(unittest.TestCase):
         SH(self.repo, 'git', 'checkout', '-q', '-b', 'feature')
         with contextlib.redirect_stdout(io.StringIO()):
             event.main(['open', '--ws', str(self.ws), '--kind', 'card', '--subject', 'refund-letter', '--session', 'c1'])
-        common.sitting_workspace('c1', self.ws)
+        common.remember_workspaces('c1', [self.ws])
 
     def tearDown(self):
         self.tmp.cleanup()

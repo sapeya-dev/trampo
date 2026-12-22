@@ -391,7 +391,7 @@ def refusal(ws, card):
 def main(argv=None):
     p = argparse.ArgumentParser(prog='card_check.py', description='PASS, or at most three gaps, for a card record.')
     p.add_argument('card')
-    p.add_argument('--ws', default='.')
+    p.add_argument('--ws', type=common.named_workspace, default='.')
     p.add_argument('--json', action='store_true')
     args = p.parse_args(argv)
     r = check(args.ws, args.card)

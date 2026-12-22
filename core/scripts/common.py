@@ -86,11 +86,82 @@ def scalar(v):
     return int(v) if re.fullmatch(r'-?\d+', v) else v
 
 
-def find_workspace(start):
-    for d in [Path(start), *Path(start).parents]:
-        if (d / 'workspace.yaml').exists():
-            return d
-    return None
+# set by the settings dispatch writes for a worker, to the item it works on
+WORKER_ENV = 'TRAMPO_WORKER'
+
+
+def folders_up(start):
+    """`start` and the folders that hold it, outermost first: by the path as given, then by where its links lead."""
+    ways = (Path(os.path.abspath(start)), Path(os.path.realpath(start)))
+    return list(dict.fromkeys(d for p in ways for d in (*reversed(p.parents), p)))
+
+
+def folder_id(folder):
+    """What tells one folder from another however its path is spelled."""
+    try:
+        st = os.stat(folder)
+        return st.st_dev, st.st_ino
+    except (OSError, ValueError):
+        return str(folder)
+
+
+def holds(top, start):
+    return folder_id(top) in map(folder_id, folders_up(start))
+
+
+def holders(start):
+    """The folders with a workspace.yaml that hold `start`, outermost first."""
+    return [d for d in folders_up(start) if os.path.isfile(d / 'workspace.yaml')]
+
+
+def first_settings(ws):
+    """A workspace.yaml as settings, read no further than RECORD_CAP characters, and {} when it cannot be read."""
+    try:
+        with open(Path(ws) / 'workspace.yaml', encoding='utf-8', errors='replace') as fh:
+            return parse_yaml(fh.read(RECORD_CAP))
+    except OSError:
+        return {}
+
+
+def names_approvers(ws):
+    return bool(listed(first_settings(ws), 'approvers'))
+
+
+def is_set_up(ws):
+    """Whether its workspace.yaml is this product's and not another tool's file of that name."""
+    return names_approvers(ws) or bool(first_settings(ws).get('storage'))
+
+
+def in_force(found):
+    """`found` less another tool's file, and less one below a workspace that names no approvers, as a seed does."""
+    real = [w for w in found if is_set_up(w)]
+    return [w for w in real if names_approvers(w) or not any(up != w and holds(up, w) for up in real)] or found
+
+
+def workspaces(start, session=None, near=None):
+    """Every workspace with a say on work in `start` or on a file in `near`, the one that keeps the records first."""
+    known, bound = sitting_workspaces(session), bound_workspace(start)
+    opened = known if os.environ.get(WORKER_ENV) else [w for w in known if holds(w, start)]
+    found = {}
+    for w in (*([bound] if bound else []), *opened, *holders(start), *(holders(near) if near else []), *known):
+        found.setdefault(folder_id(w), w)
+    return in_force(list(found.values()))
+
+
+def folder_workspaces(start, session=None):
+    """The workspaces that hold `start`, outermost first."""
+    return [w for w in workspaces(start, session) if holds(w, start)]
+
+
+def find_workspace(start, session=None):
+    """The workspace that keeps the records of work in `start`, or None in a folder no workspace holds."""
+    return workspaces(start, session)[0] if folder_workspaces(start, session) else None
+
+
+def named_workspace(given):
+    """The workspace a command works in when given this folder: the one that holds it, else the folder itself."""
+    ws = find_workspace(given, runtime_session_id())
+    return given if ws is None or folder_id(ws) == folder_id(given) else str(ws)
 
 
 # dispatch names each binding by a hash of its worktree's path, so a file of another name was never a binding
@@ -135,23 +206,33 @@ def bound_workspace(start):
     return None
 
 
-def sitting_workspace(session, ws=None):
-    """Remember, or with no ws say, the workspace a sitting was last seen in. A shell that moves to another folder is
-    still that sitting's, and without this its hooks would find no workspace there and check nothing."""
+def sitting_file(session):
     name = re.sub(r'[^\w-]', '', str(session or ''))
-    if not name:
-        return None
-    store = config_dir() / 'sittings' / name
+    return config_dir() / 'sittings' / name if name else None
+
+
+def sitting_workspaces(session):
+    """The workspaces a sitting has been in, the one it opened in first."""
+    store = sitting_file(session)
     try:
-        known = store.read_text(encoding='utf-8').strip()
-    except OSError:
-        known = ''
-    if ws is None:
-        return Path(known) if known and (Path(known) / 'workspace.yaml').exists() else None
-    if known != str(ws):
+        lines = store.read_text(encoding='utf-8').splitlines() if store else []
+    except (OSError, UnicodeDecodeError):
+        lines = []
+    return [Path(l) for l in dict.fromkeys(lines) if os.path.isabs(l) and os.path.isfile(os.path.join(l, 'workspace.yaml'))]
+
+
+def remember_workspaces(session, found):
+    """Add to the workspaces a sitting has been in. None is ever dropped: a planted one would push the real one out."""
+    store, known = sitting_file(session), set(map(folder_id, sitting_workspaces(session)))
+    new = [str(w) for w in found if folder_id(w) not in known]
+    if not store or not new:
+        return
+    try:
         store.parent.mkdir(parents=True, exist_ok=True)
-        store.write_text(str(ws), encoding='utf-8')
-    return Path(ws)
+        with store.open('a', encoding='utf-8') as fh:
+            fh.write(''.join(f'\n{w}\n' for w in new))
+    except OSError:
+        pass
 
 
 def pin_transcript(session, path, replace=False):

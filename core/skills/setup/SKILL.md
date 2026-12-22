@@ -6,6 +6,7 @@ description: Create a new Trampo workspace for a team. Interviews the team, then
 # Setup: interview, then build from the seeds
 
 Run in the folder that will become the workspace. Refuse if `workspace.yaml` already exists; offer `doctor` instead.
+The build refuses a folder inside another workspace: pick one beside it.
 `EV` means `python3 -B "${CLAUDE_PLUGIN_ROOT}/core/scripts/event.py"`.
 
 ## 0. Lite or full

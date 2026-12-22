@@ -964,7 +964,7 @@ def writable_dirs(cfg, keys, ws):
 
 
 # set by the worker's own settings, which nothing it runs can change, so a person's session never carries it
-WORKER_ENV = 'TRAMPO_WORKER'
+WORKER_ENV = common.WORKER_ENV
 
 
 def worker_cache(tree, git=None):
@@ -1491,7 +1491,7 @@ def wait(run, since, minutes):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split('\n')[0], allow_abbrev=False)
-    p.add_argument('--ws', required=True)
+    p.add_argument('--ws', type=common.named_workspace, required=True)
     p.add_argument('--run', required=True)
     sub = p.add_subparsers(dest='cmd', required=True)
     sub.add_parser('plan').add_argument('items', nargs='+')

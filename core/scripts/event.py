@@ -1478,7 +1478,7 @@ def main(argv=None):
     st.add_argument('--since', type=day_type)
     w, me, ap = (sub.add_parser(n, allow_abbrev=False) for n in ('waiting', 'whoami', 'approvals'))
     for s in (e, o, c, r, j, w, me, ap, st):
-        s.add_argument('--ws', required=True)
+        s.add_argument('--ws', type=common.named_workspace, required=True)
     for s in (e, j):
         s.add_argument('--sid', required=True)
     for s in (e, o):
