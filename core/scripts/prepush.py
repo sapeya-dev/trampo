@@ -247,7 +247,7 @@ class Versions:
 
     def __init__(self, ws, tip, team=None, landed=False, said=lambda commit, path: False):
         self.ws, self.tip, self.team, self.landed, self.said = ws, tip, team, landed, said
-        self.commits, self.files, self.empty = {}, {}, ''
+        self.commits, self.files, self.empty, self.pushed = {}, {}, '', []
 
     def load(self):
         """Every commit with its tree and parents, parents first and the team's own history before the rest."""
@@ -257,6 +257,8 @@ class Versions:
                 if not line.startswith('commit '):
                     commit, tree, *parents = line.split()
                     self.commits[commit] = tree, parents
+                    if span[0] == self.tip:
+                        self.pushed.append(commit)
 
     def before(self, parents):
         return self.commits[parents[0]][0] if parents else self.empty
@@ -297,6 +299,12 @@ class Versions:
             raise CannotTell(f'git merge-base failed: {os.fsdecode(r.stderr).strip()[:200]}')
         return r.stdout.decode().split()
 
+    def parents(self, commit):
+        return self.commits[commit][1] if commit in self.commits else parents_of(self.ws, commit)
+
+    def holds_team(self):
+        return self.bases(self.team, self.tip) == [self.team]
+
     def overtook(self, commit, path):
         return path in self.files and commit in self.files[path].overtaken
 
@@ -307,8 +315,8 @@ class Versions:
 class FileHistory:
     """One control file: its text at each commit, the commits that wrote that text, and the merges that need a yes for it."""
 
-    def __init__(self, history, path, steps):
-        self.history, self.path, self.asks, self.overtaken = history, path, set(), set()
+    def __init__(self, history, path, steps, named=()):
+        self.history, self.path, self.steps, self.named, self.asks, self.overtaken = history, path, steps, named, set(), set()
         self.text, self.wrote, self.held, self.bits = {}, {}, {}, {}
         for commit, (tree, parents) in history.commits.items():
             self.text[commit] = steps.get((history.before(parents), tree), self.text[parents[0]] if parents else None)
@@ -342,7 +350,7 @@ class FileHistory:
         if self.history.landed:
             undone = any(self.holds(p, by) for p in left)
             return undone, undone
-        if not self.history.team or self.history.said(commit, self.path):
+        if not self.history.team or self.said(commit):
             return True, True
         if all(self.free(by, kept, p) for p in left):
             return False, False
@@ -369,10 +377,34 @@ class FileHistory:
         bases = self.history.bases(p, other)
         return bool(bases) and all(self.text[base] == self.text[p] for base in bases)
 
-    def follows(self):
-        """Whether the pushed text was written after the team's last change to the file, by a commit of the push."""
-        team, tip = self.history.team, self.history.tip
-        return self.after([one for one in self.wrote[tip] if not self.holds(team, [one])], self.wrote[team])
+    def said(self, commit):
+        return commit in self.named or self.history.said(commit, self.path)
+
+    def follows(self, commit=None):
+        """Whether the text at this commit, or at the pushed one, was written after the team's last change to the file, by a commit of the push."""
+        team = self.history.team
+        return self.after([one for one in self.wrote[commit or self.history.tip] if not self.holds(team, [one])], self.wrote[team])
+
+    def waiting(self):
+        """The merges of the push that stand in the way of the pushed text, oldest first."""
+        now, fine = self.wrote[self.history.team], self.follows()
+        return [one for one in self.history.pushed if len(self.history.commits[one][1]) > 1 and (
+            one in self.asks and not self.said(one)
+            or not fine and self.holds(one, now) and not now <= self.wrote[one] and not self.follows(one))]
+
+    def with_yes(self, named):
+        return FileHistory(self.history, self.path, self.steps, named)
+
+    def to_approve(self):
+        """The fewest merges whose yes by name lets the pushed text stand, oldest first."""
+        named, left = [], self.waiting()
+        while left:
+            named.append(left[0])
+            left = [one for one in self.with_yes(named).waiting() if one not in named]
+        for one in named[:-1]:
+            fewer = [other for other in named if other != one]
+            named = named if self.with_yes(fewer).waiting() else fewer
+        return named
 
 
 def control_changes(ws, commit, versions=None):
@@ -383,6 +415,49 @@ def control_changes(ws, commit, versions=None):
     differs = [control_paths(changed(ws, p, commit)) for p in parents]
     own = set.intersection(*differs)
     return sorted(own | (versions or Versions(ws, commit)).asked(commit, set.union(*differs) - own))
+
+
+def judged(ws, old, new, texts, known):
+    """The history a push is judged by, with the yeses its messages and its ledger hold."""
+    def said(commit, path):
+        """Whether the commit names a yes for this file, or a record approves it by its own name."""
+        refs = cited([texts[commit]], known)
+        return any(known[ref].get('key') == control_label(path) for ref in refs) or any(
+            e.get('gate') == ADOPTED and e.get('commit') == commit for e in known.values())
+
+    return Versions(ws, new, team=old, said=said)
+
+
+def needs_yes(ws, commit):
+    """Whether the push check asks a yes for this commit, alone or against the team branch as last fetched."""
+    if control_changes(ws, commit):
+        return True
+    team, parents = call(ws, 'rev-parse', '--verify', '--quiet', f'{common.team_ref(ws)}^{{commit}}').stdout.decode().strip(), parents_of(ws, commit)
+    if not team or len(parents) < 2 or call(ws, 'merge-base', '--is-ancestor', commit, team).returncode == 0:
+        return False
+    versions = judged(ws, team, commit, messages(ws, commit, team), {**records(ws, team), **records(ws, 'HEAD')})
+    files = versions.read(set().union(*(control_paths(changed(ws, p, commit)) for p in parents)))
+    return bool(control_changes(ws, commit, versions)) or any(commit in file.to_approve() for file in files.values() if not file.follows())
+
+
+def way_out(versions, path, commit=None, why=''):
+    """The refusal of a file, in one commit (`why` empty when the team overtook it) or in the whole push, with what a person does next."""
+    name = shown(path, 80)
+    merges = [commit] if commit else versions.files[path].to_approve() if versions.holds_team() else []
+    if not merges:
+        return f"this push leaves {name}, a control file, without the team's own change to it: merge the team branch into this one, then push again"
+    kind = 'merge commit' if len(versions.parents(merges[0])) > 1 else 'commit'
+    yes = ', and "'.join(f'Yes, I approve commit {one[:10]}" in a session and prepush.py adopt <workspace> {one[:10]} is run' for one in merges)
+    said = f'{kind} {commit[:10]} changes {name}, a control file, and ' if commit else (
+        f"this push leaves {name}, a control file, without the team's own change to it. "
+        f'The version came in with {kind} '
+        f'{" and ".join(one[:10] for one in merges)}, and ')
+    if why:
+        why = why.replace('<commit>', commit[:10])
+        return said + why + ('' if 'prepush.py adopt' in why else f'. To keep this {kind.split()[0]} as it is, an approver types "{yes}')
+    return (f'{said}the team changed {name} after the yes for the version this merge keeps, or where its branch had not seen it. To let '
+            f'this version stand, an approver types "{yes}. {"That yes covers this one commit" if len(merges) == 1 else "Each yes covers one commit"}: '
+            'commit the session ledger that holds it and push again')
 
 
 def problems(ws, old, new):
@@ -409,32 +484,18 @@ def problems(ws, old, new):
                    'git fetch --unshallow origin, then push again')
     new, shared, pushed = git(ws, 'rev-parse', '--verify', f'{new}^{{commit}}').strip(), messages(ws, old), messages(ws, f'{old}..{new}')
     spent, known = used(shared.values(), {**ledger, **before}), {**before, **ledger}
-
-    def said(commit, path):
-        """Whether the commit names a yes for this file, or a record approves it by its own name."""
-        refs = cited([{**shared, **pushed}[commit]], known)
-        return any(known[ref].get('key') == control_label(path) for ref in refs) or any(
-            e.get('gate') == ADOPTED and e.get('commit') == commit for e in known.values())
-
-    versions = Versions(ws, new, team=old, said=said)
+    versions = judged(ws, old, new, {**shared, **pushed}, known)
     out += [f'this push removes or changes approve record {ref[:10]}, which a commit on the team branch cites: a used yes stays '
             'in the ledger as it was, so put its line back' for ref, e in before.items() if ref in spent and ledger.get(ref) != e]
     for commit, message in pushed.items():
-        merge = len(parents_of(ws, commit)) > 1
         for path in control_changes(ws, commit, versions):
             why = not_covered(ws, message, path, approvers, ledger, standing, spent)
             if why and adopted(ws, commit, approvers, ledger, standing):
                 why = None
             if why:
-                name = f'"Yes, I approve commit {commit[:10]}" in a session and prepush.py adopt <workspace> {commit[:10]} is run'
-                if merge and versions.overtook(commit, path) and not TRAILER.search(message):
-                    why = (f'the team changed {shown(path, 80)} after the yes for the version this merge keeps, or where its branch had not '
-                           f'seen it. To let this version stand, an approver types {name}. That yes covers this one commit: commit the '
-                           'session ledger that holds it and push again')
-                elif merge and 'prepush.py adopt' not in why:
-                    why += f'. To keep this merge as it is, an approver types {name}'
+                overtaken = versions.overtook(commit, path) and not TRAILER.search(message)
                 refused.add(path)
-                out.append(f'{"merge commit" if merge else "commit"} {commit[:10]} changes {shown(path, 80)}, a control file, and {why}')
+                out.append(way_out(versions, path, commit, '' if overtaken else why))
             else:
                 covered.add(path)
         spent |= used([message], ledger)
@@ -442,8 +503,7 @@ def problems(ws, old, new):
     left = sorted(control_paths(differs - refused))
     for path, file in versions.read(left).items():
         if not file.follows():
-            out.append(f'this push leaves {shown(path, 80)}, a control file, without the team\'s own change to it: merge the team branch '
-                       'into this one, then push again')
+            out.append(way_out(versions, path))
         elif path not in covered:
             out.append(f'this push changes {shown(path, 80)}, a control file, and no commit in it carries a recorded yes for it')
     for rel in sorted(differs):

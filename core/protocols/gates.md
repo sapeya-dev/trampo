@@ -190,6 +190,11 @@ name does not say its effect is made strong by listing its name under `strong_ga
   changed the file after the yes, the refusal names the file and spells out that yes, which covers the one commit. A
   forced push that leaves out the team's own change to a control file is refused.
 
+  Every refusal for a control file says what opens the push. When the team's last commit is not in the push, that is
+  merging the team branch. When it is, and the version was still written without the team's change, the refusal names the
+  merge that brought the version in, or each one when it takes several, with the yes for it. The gate hook records a yes
+  for any commit the push check names, by the same function (`needs_yes`), against the team branch as last fetched.
+
   Two merges are asked about although git makes them without a conflict: one that combines both sides' lines into a text
   neither had, and one that would drop a change of the team's that git does not see. Git compares the files at the split
   and now, so it misses a change the team made and took back, made on both sides, or chose in a merge with a yes.

@@ -31,6 +31,9 @@ REAL_PUSH = {'test_installing_keeps_a_hook_that_was_there_and_runs_it_after',
 STAMPED = '## The export job is enabled\n\nAs of 2026-01-05 (session c1); re-check: crontab -l\n**How to apply:** check before relying on it.\n'
 
 
+YES = r'"(Yes, I approve commit ([0-9a-f]{10}))"'
+
+
 class Case(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -673,9 +676,9 @@ class WhatARefusalSaysToDo(CopiedYesWorld):
         first = self.approve('workspace.yaml')
         self.edit(first)
         self.edit(self.copy(first))
-        self.refused('prepush.py adopt <workspace> <commit>')
-        self.refused('amended to cite')
         head = testenv.sh(self.ws, 'git', 'rev-parse', 'HEAD')
+        self.refused(f'prepush.py adopt <workspace> {head[:10]}')
+        self.refused('amended to cite')
         self.approve(head[:8], text=f'Yes, I approve commit {head[:8]}.', gate='control commit', commit=head)
         self.passes()
         self.edit(self.copy(first))
@@ -1049,7 +1052,7 @@ class Story:
 
     def __init__(self, world, seed, honest):
         self.world, self.random, self.honest = world, random.Random(f'{seed} {honest}'), honest
-        self.commits, self.past, self.pushes, self.merges = [], [], [], []
+        self.commits, self.past, self.pushes, self.branches, self.merges = [], [], [], [], []
         first = self.add([], dict.fromkeys(GeneratedHistories.FILES, 'first'), yes=True)
         self.shared, self.tips = first, {'team': first, 'one': first, 'two': first}
         for _ in range(self.random.randint(6, 14)):
@@ -1077,6 +1080,8 @@ class Story:
             self.join(who, self.tips[other] if self.random.random() < 0.5 else self.earlier(other), other)
         if who == 'team':
             self.share()
+        elif (self.shared, self.tips[who]) not in self.branches:
+            self.branches.append((self.shared, self.tips[who]))
 
     def edit(self, who):
         now = self.files(self.tips[who])
@@ -1158,11 +1163,11 @@ class Story:
                 out.append(path)
         return out
 
-    def write(self):
-        """The git commit of each commit in memory."""
+    def write(self, again=()):
+        """The git commit of each commit in memory; the ones in `again` get another message, so another id."""
         lines = []
         for n, (parents, files, yes) in enumerate(self.commits):
-            text = 'work' + (f'\n\nApproved-by: Robin Vale {self.ref(n)}' if yes else '')
+            text = ('work again' if n in again else 'work') + (f'\n\nApproved-by: Robin Vale {self.ref(n)}' if yes else '')
             lines += ['commit refs/heads/story', f'mark :{n + 1}', f'committer Robin <robin@example.invalid> {1767600000 + n} +0000',
                       f'data {len(text)}', text, f'from {self.world.team if not parents else f":{parents[0] + 1}"}',
                       *(f'merge :{p + 1}' for p in parents[1:]), 'D slots', 'D notes']
@@ -1178,19 +1183,77 @@ class Story:
     def ref(n):
         return f'story-{n:06d}'
 
+    def ledger(self):
+        return {self.ref(n): {'gate': 'control file', 'by': 'Robin Vale', 'via': 'typed', 'key': 'slots/', 'msg_sha': f'{n}', 'msg_at': f'{n}'}
+                for n in range(len(self.commits))}
+
+    @contextlib.contextmanager
+    def trusted(self):
+        """The yeses of the story stand beside the ones a pushed ledger holds, and only the control files are judged."""
+        ledger, read = self.ledger(), prepush.records
+        with mock.patch.object(prepush, 'records', lambda ws, tip: {**ledger, **read(ws, tip)}), \
+                mock.patch.object(prepush, 'unproven', lambda *a: None), mock.patch.object(prepush, 'records_check', lambda *a: []):
+            yield
+
     def answers(self):
         """[(whether the check let it through, the files the model calls unsafe)] for each push, up to the first refusal."""
         ids, out = self.write(), []
-        ledger = {self.ref(n): {'gate': 'control file', 'by': 'Robin Vale', 'via': 'typed', 'key': 'slots/', 'msg_sha': f'{n}', 'msg_at': f'{n}'}
-                  for n in range(len(ids))}
-        with mock.patch.object(prepush, 'records', lambda ws, tip: ledger), mock.patch.object(prepush, 'unproven', lambda *a: None), \
-                mock.patch.object(prepush, 'records_check', lambda *a: []):
+        with self.trusted():
             for n, (old, new) in enumerate(self.pushes):
                 said = prepush.problems(self.world.ws, ids[old], ids[new])
                 out.append((not said, self.unsafe(n)))
                 if said:
                     break
         return out
+
+    def ways(self):
+        """[(push, 'passes' or where its refusal led)] for each refused push, the ones a work branch could make at any step included."""
+        merges, pushes = {}, self.pushes + self.branches
+        for old, new in pushes:
+            if not self.past[new] >> old & 1:
+                files, conflicts = self.merged(new, old)
+                files.update({path: self.files(self.random.choice((old, new))).get(path) for path in conflicts})
+                merges[old, new] = self.add([new, old], files)
+        ids, out = self.write(), []
+        with self.trusted():
+            for old, new in pushes:
+                said = prepush.problems(self.world.ws, ids[old], ids[new])
+                if said:
+                    out.append(((old, new), self.follow(ids, old, new, said, merges)))
+        return out
+
+    def follow(self, ids, old, new, said, merges):
+        """Do what each refusal says, up to four times over, and end with 'passes' or with what went wrong."""
+        world, tip, named = self.world, ids[new], set()
+        world.forget()
+        world.git('update-ref', common.team_ref(world.ws), ids[old])
+        for _ in range(4):
+            world.git('update-ref', 'refs/heads/main', tip)
+            if any('merge the team branch' in line for line in said):
+                if self.past[new] >> old & 1:
+                    return f'already up to date: {said}'
+                new = merges[old, new]
+            elif not all(re.search(YES, line) for line in said):
+                return f'no way out: {said}'
+            for sentence, name in sum((re.findall(YES, line) for line in said), []):
+                why = world.adopt(('human', sentence), commit=name)
+                if why:
+                    return f'the gate hook refuses the yes: {why} after {said}'
+                named.add(next(n for n, one in enumerate(ids) if one.startswith(name)))
+            tip = self.shared_ledger(ids[new])
+            said = prepush.problems(world.ws, ids[old], tip)
+            if not said:
+                return 'passes' if not named or self.closed(old, new, named) else f'the yes for {named} opens a push of other commits'
+        return f'still refused: {said}'
+
+    def shared_ledger(self, tip):
+        rel = f'telemetry/events/{self.world.sid}.jsonl'
+        return self.world.made([tip], {rel: Path(self.world.ws, rel).read_text()}, 'ledger')
+
+    def closed(self, old, new, named):
+        """Whether the same push is refused with the same ledger when each approved commit is another one that reads alike."""
+        ids = self.write(again=named)
+        return bool(prepush.problems(self.world.ws, ids[old], self.shared_ledger(ids[new])))
 
     def wrong(self):
         return [(n, passed, unsafe) for n, (passed, unsafe) in enumerate(self.answers()) if (passed if unsafe else self.honest and not passed)]
@@ -1359,31 +1422,117 @@ class AdoptedCommit(Case):
         self.assertNotEqual(self.share().returncode, 0)
 
 
-class AdoptedMerge(HistoryWorld):
+class SessionWorld(HistoryWorld):
+    """A history beside an open session, where an approver can type a yes that names a commit."""
     adopt, share = AdoptedCommit.adopt, AdoptedCommit.share
 
-    def test_the_yes_the_refusal_spells_out_opens_the_push_of_a_merge_the_team_overtook(self):
+    def setUp(self):
         import event
+        super().setUp()
         self.sitting = f'{Path(self.tmp.name).name}-adopt'
-        back = self.version([self.version([self.team], 1, self.yeses[0])], 0, self.yeses[1])
-        edited = self.version([self.team], 2, self.yeses[2])
-        testenv.sh(self.ws, 'git', 'reset', '-q', '--hard', back)
-        self.unchecked()
-        merge = self.version([back, edited], 2)
-        testenv.sh(self.ws, 'git', 'reset', '-q', '--hard', merge)
-        said = self.push().stderr
-        self.assertIn('workspace.yaml, a control file, and the team changed workspace.yaml after the yes', said)
-        self.assertNotIn('Approved-by', said)
-        sentence, self.short = re.search(r'types "(Yes, I approve commit ([0-9a-f]+))"', said).groups()
-        self.assertIn(f'prepush.py adopt <workspace> {self.short}', said)
         with contextlib.redirect_stdout(io.StringIO()):
             event.main(['open', '--ws', str(self.ws), '--kind', 'adhoc', '--subject', 'tidy-up', '--session', self.sitting])
         self.sid = common.active(self.ws, self.sitting)[0]
-        self.assertNotEqual(self.push().returncode, 0)
-        self.assertIsNone(self.adopt(('human', sentence)))
-        self.assertEqual(prepush.main(['adopt', str(self.ws), self.short]), 0)
+
+
+class AdoptedMerge(SessionWorld):
+    def team_has(self, commit):
+        self.at(commit)
+        self.unchecked()
+
+    def at(self, commit):
+        testenv.sh(self.ws, 'git', 'reset', '-q', '--hard', commit)
+
+    def told(self, tip, *merges):
+        """Do what the refusal of this push says, word for word: it names these merges, and the push passes."""
+        self.at(tip)
+        said = self.push().stderr
+        self.assertNotIn('merge the team branch', said)
+        self.assertNotIn('Approved-by', said)
+        self.assertIn('the team changed workspace.yaml after the yes', said)
+        self.assertEqual([name for _, name in re.findall(YES, said)], [one[:10] for one in merges or (tip,)])
+        typed = []
+        for sentence, name in re.findall(YES, said):
+            typed.append(('human', sentence))
+            self.assertIn(f'prepush.py adopt <workspace> {name}', said)
+            self.assertNotEqual(self.push().returncode, 0)
+            self.assertIsNone(self.adopt(*typed, commit=name))
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(prepush.main(['adopt', str(self.ws), name]), 0)
         r = self.share()
         self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_the_yes_the_refusal_spells_out_opens_the_push_of_a_merge_the_team_overtook(self):
+        back = self.version([self.version([self.team], 1, self.yeses[0])], 0, self.yeses[1])
+        edited = self.version([self.team], 2, self.yeses[2])
+        self.team_has(back)
+        self.told(self.version([back, edited], 2))
+
+    def side_merge(self):
+        """A branch takes the team's change in, takes it back with a yes, then merges a side branch's approved edit cleanly."""
+        newer = self.version([self.team], 1, self.yeses[0])
+        back = self.version([self.version([self.made([self.team], {'notes/w.md': 'w\n'}), newer], 1)], 0, self.yeses[1])
+        self.team_has(newer)
+        return newer, self.version([back, self.version([self.team], 2, self.yeses[2])], 2)
+
+    def test_a_push_that_holds_the_teams_tip_is_told_the_merge_to_approve_and_not_to_merge_again(self):
+        self.told(self.side_merge()[1])
+
+    def test_a_merge_later_than_the_one_that_brought_the_version_in_is_not_named(self):
+        _, side = self.side_merge()
+        other = self.made([self.team], {'notes/o.md': 'o\n'})
+        self.told(self.made([self.made([side, other], {'notes/o.md': 'o\n'})], {'notes/v.md': 'v\n'}), side)
+
+    def test_two_merges_are_named_when_the_push_takes_both(self):
+        newer = self.version([self.team], 1, self.yeses[0])
+        back = self.version([newer], 0, self.yeses[1])
+        edited = self.version([self.team], 2, self.yeses[2])
+        self.team_has(newer)
+        first = self.version([back, edited], 2)
+        second = self.version([first, self.version([edited], 3, self.yeses[3])], 3)
+        self.told(second, first, second)
+
+    def test_the_gate_hook_takes_the_yes_the_push_check_asks_for_once_the_team_pushed_again(self):
+        newer, side = self.side_merge()
+        newest = self.made([newer], {'notes/t.md': 't\n'})
+        self.team_has(newest)
+        self.told(self.version([side, newest], 2, **{'notes/t.md': 't\n'}))
+
+    def test_the_gate_hook_asks_no_yes_for_a_merge_the_push_check_lets_through(self):
+        newer, _ = self.side_merge()
+        self.at(self.version([self.made([self.team], {'notes/w.md': 'w\n'}), newer], 1))
+        self.short = testenv.sh(self.ws, 'git', 'rev-parse', 'HEAD')[:10]
+        self.assertIn('changes no control file', self.adopt(('human', f'Yes, I approve commit {self.short}.')))
+
+
+class WaysOut(SessionWorld):
+    """Every refusal in random histories is followed to the letter, and the push passes."""
+    # (seed, honest), from a search of 60,000 histories for pushes that hold the team's last commit already
+    HELD = ((61030, True), (63732, False), (65914, True))
+    REMOVED = ((62721, True), (77119, False), (40000, False))
+
+    def setUp(self):
+        super().setUp()
+        self.ledger = self.ws / f'telemetry/events/{self.sid}.jsonl'
+        self.opened = self.ledger.read_text()
+
+    def forget(self):
+        self.ledger.write_text(self.opened)
+
+    def walk(self, histories):
+        told, line = [], prepush.way_out
+        with mock.patch.object(prepush, 'way_out', lambda *a: told.append(line(*a)) or told[-1]):
+            for seed, honest in histories:
+                with self.subTest(seed=seed, honest=honest):
+                    self.assertEqual([one for one in Story(self, seed, honest).ways() if one[1] != 'passes'], [])
+        for words in ('merge the team branch', 'The version came in with merge commit', 'the team changed slots/'):
+            self.assertTrue(any(words in one for one in told), words)
+
+    def test_what_a_refusal_says_opens_the_push(self):
+        self.walk(self.HELD)
+
+    def test_what_a_refusal_says_opens_the_push_of_a_removed_file(self):
+        self.walk(self.REMOVED)
 
 
 class MachineWideHooksWorld(unittest.TestCase):

@@ -604,7 +604,7 @@ def adopt_why(ws, data, cmd):
             return f'{said}: name the commit by at least 7 characters of its id, as `prepush.py adopt <workspace> <commit>`'
         import prepush
         full = full.strip()
-        if not prepush.control_changes(ws, full):
+        if not prepush.needs_yes(ws, full):
             return f'{said}: commit {key} changes no control file, so it needs no approval'
         here = common.active(ws, data.get('session_id'))
         if not here:

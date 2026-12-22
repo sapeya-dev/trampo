@@ -99,6 +99,7 @@ Every commit in the push is read, the first commit of a merged branch included, 
 deletion, a rename, a file mode, a link or a submodule in place of a file or of a whole control folder. A name counts in
 any letter case and with any characters in it. After a push the check allows, each control file reads as the team last
 shared it, or as an approver said yes to in a commit that already had the team's last change to that file in its history.
+A file whose name differs only in letter case from a control file is an exception on a disk that ignores case (#210).
 So a merge needs its own yes when its version is in no parent, or when it replaces what the team reads now by a version
 written without it: an approver the team removed doesn't come back through an edit approved on a branch that had not seen
 the removal. A merge needs none for bringing in approved changes, or for settling a conflict with the team's version,
