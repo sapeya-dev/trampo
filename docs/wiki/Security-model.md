@@ -77,6 +77,9 @@ unanswered ask is a no.
   file is named as `.claude/settings.json`. A control folder is named by its path with the slash (`slots/`,
   `agents/`, `findings/`, `.claude/hooks/`, `.claude/agents/`) or by the path of the file being changed. The folder's word alone
   does not count. A skill is named as `skills/<name>`.
+- **Removing a control file or moving it away** waits for the same yes as writing it: with `rm`, `rmdir`, `unlink`, `mv`,
+  `git rm` or `git mv`, by its name, with the folder that holds it or by a pattern that matches it. Several need one
+  command and one yes each.
 - **Outside the workspace, when the team turns it on.** With `outside: ask-first`, a file tool's write outside the
   workspace, the temp folder and the declared working areas waits for a yes. Off by default.
 - **The team copy.** On git the hooks read the team's rules from `refs/remotes/origin/<branch>`, named in full and
@@ -332,6 +335,10 @@ These are stated in `core/protocols/gates.md` as known ways past the hooks.
   4,096 characters or more and stays long without its `./` and `sub/..`, such a write is refused by the file's name. A file
   one of them imports or links to, other than `constitution.md`, and the other files the runtime loads (`CLAUDE.local.md`,
   `.claude/CLAUDE.md`, `.claude/rules/`) change with no yes: a reviewer reads those.
+- A control file can still be removed without a yes by `git clean`, a `git checkout` or `git restore` that removes it,
+  `git rm --cached`, `find -delete`, a script, a name spelled with braces or a variable, or with the whole workspace folder.
+  The pre-push check refuses the commit that shares the removal. Two gaps have no such backstop: removing the hooks' own
+  memory in the machine's config folder, and damaging a file under `.trampo/state/`.
 - A hook that times out or throws lets the call through. Every hook lets the call through when it cannot tell.
   The gate hook has 15 seconds. The time it takes grows with the
   length of a command and not with its square, so 200 KB in any shape measured is answered in a few seconds. What can still
@@ -345,7 +352,8 @@ These are stated in `core/protocols/gates.md` as known ways past the hooks.
   own settings and records, so a second file adds refusals and removes none. What stays open:
   - A session that moves to an unrelated folder with a `workspace.yaml` answers to that file, as between two workspaces
     side by side. The gated commands of the workspace it left are not asked there.
-  - The gate is off once the workspace's own `workspace.yaml` is gone, and removing it by a shell command is not refused.
+  - The gate is off once the workspace's own `workspace.yaml` is gone. Removing it waits for a yes in the forms above; the
+    others, such as renaming the workspace folder, pass.
   - A check that needs more than its share of the time beside other files is stopped, as a hook that times out is. A
     read of a file of several GB cannot be stopped midway, so a few of them can use up the hook's whole time.
   - Beside another file, a `workspace.yaml` over 64 KB is passed over. The health check warns of it.
