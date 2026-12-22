@@ -552,7 +552,7 @@ def run(ws, remote, lines):
             out.append(f'this push deletes the team branch ({branch}): {f"{twin}. A" if twin else "a"} person does that, outside a session')
             continue
         if twin and ZERO.fullmatch(old):
-            out.append(f'{twin}: to share with the team, run git push {shown(remote, 80)} <your branch>:{branch.removeprefix("refs/heads/")}. '
+            out.append(f'{twin}: to share with the team, run git push <remote> <your branch>:{branch.removeprefix("refs/heads/")}. '
                        'For a branch of its own, pick another name')
             continue
         if ZERO.fullmatch(old):

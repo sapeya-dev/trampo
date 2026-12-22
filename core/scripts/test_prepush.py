@@ -1615,7 +1615,7 @@ class Boundary(Case):
             with self.subTest(ascii(ref)):
                 said = self.refs(('x', tip, ref, none), branch=branch)
                 self.assertEqual(len(said), 1)
-                self.assertIn(f'git push origin <your branch>:{branch}', said[0])
+                self.assertIn(f'git push <remote> <your branch>:{branch}', said[0])
                 said = self.refs(('(delete)', none, ref, team), branch=branch)
                 self.assertEqual(len(said), 1)
                 self.assertIn(f'deletes the team branch (refs/heads/{branch})', said[0])
@@ -1647,7 +1647,7 @@ class Boundary(Case):
         r = subprocess.run(['git', '-C', str(self.ws), 'push', '-q', 'origin', 'main:Main'], capture_output=True, text=True)
         self.assertEqual(testenv.sh(self.origin, 'git', 'rev-parse', 'main'), team)
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn('git push origin <your branch>:main', r.stderr)
+        self.assertIn('git push <remote> <your branch>:main', r.stderr)
 
     def test_a_check_set_to_log_in_the_teams_copy_lets_through_and_a_local_edit_does_not_switch_it_off(self):
         self.commit('off locally', 'workspace.yaml', (self.ws / 'workspace.yaml').read_text() + 'hooks:\n  prepush: off\n')
