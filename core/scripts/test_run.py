@@ -2,6 +2,8 @@
 """An epic run: the plan from the tracker's own links, one writer for the run's three files, a dispatch that
 refuses a worker the run is not ready for, and the checks that follow a worker into its worktree."""
 import contextlib
+import errno
+import fcntl
 import io
 import itertools
 import json
@@ -9,6 +11,7 @@ import shutil
 import os
 import random
 import re
+import resource
 import shlex
 import subprocess
 import sys
@@ -100,6 +103,42 @@ class Case(unittest.TestCase):
         f = Path(self.tmp.name) / 'brief.md'
         f.write_text(text)
         return str(f)
+
+
+@contextlib.contextmanager
+def broken(ws, what):
+    """One thing `record_spawns` needs, out of order for the time of the block."""
+    state, ledger = common.state_dir(ws), ws / 'telemetry/events/lead.jsonl'
+    if what in ('the state folder is read-only', 'the ledger is read-only'):
+        f, mode = (state, 0o500) if 'folder' in what else (ledger, 0o400)
+        (state / 'spawns.lock').unlink(missing_ok=True)
+        was = f.stat().st_mode
+        f.chmod(mode)
+        try:
+            yield
+        finally:
+            f.chmod(was)
+    elif what == 'the disk is full in the middle of the line':
+        soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (ledger.stat().st_size + 20, hard))
+        try:
+            yield
+        finally:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+    elif what == 'another call holds the lock':
+        with (state / 'spawns.lock').open('a') as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            yield
+    else:
+        target, name, error = {'the file system has no locks': (fcntl, 'flock', OSError(errno.ENOTSUP, 'no locks here')),
+                               'the ledger is refused': (event, 'append', SystemExit('reached through a link')),
+                               'a fault nobody listed': (event, 'replies', RuntimeError('odd'))}[what]
+        with mock.patch.object(target, name, side_effect=error):
+            yield
+
+
+BROKEN = ('the state folder is read-only', 'the ledger is read-only', 'the disk is full in the middle of the line',
+          'another call holds the lock', 'the file system has no locks', 'the ledger is refused', 'a fault nobody listed')
 
 
 class Plan(Case):
@@ -703,7 +742,7 @@ class ModelAndEffort(DispatchWorld):
                'a leading dash': ('  model: -claude-opus-5-6\n', 'fable, opus, sonnet, haiku'),
                'a list for the block': ('  - model: opus\n', 'run: is not a block'),
                'a word for the block': (None, 'run: is not a block')}
-    TAKEN = {'no block': ('', PLAIN), 'an empty block': ('run:\n', PLAIN), 'no keys': ('run:\n  pool: 3\n', PLAIN),
+    TAKEN = {'no block': ('', PLAIN), 'an empty block': ('run:\n', PLAIN), 'no keys': ('run:\n  pool: 3\n', PLAIN), 'empty braces': ('run: {}\n', PLAIN), 'a null': ('run: null\n', PLAIN),
              'an effort only': ('run:\n  effort: high\n', '--model opus --effort high '),
              'a model only': ('run:\n  model: sonnet\n', '--model sonnet --effort medium '),
              'both': ('run:\n  model: fable\n  effort: "max"\n', '--model fable --effort max '),
@@ -746,7 +785,7 @@ class ModelAndEffort(DispatchWorld):
 
     def test_an_item_dispatched_before_the_upgrade_starts_with_its_own_line_only(self):
         command = self.go()
-        binding = common.binding_files()[0]
+        binding = next(f for f in common.binding_files() if (common.read_binding(f) or {}).get('workspace') == str(self.ws.resolve()))
         old = {k: v for k, v in json.loads(binding.read_text()).items() if k not in ('model', 'effort')}
         binding.write_text(json.dumps(old))
         self.assertIn('dispatch` printed', self.gate(command))
@@ -1060,6 +1099,63 @@ class DeadWorker(DispatchWorld):
             self.listed((1, 'done'))
             self.cmd('state')
         self.assertEqual(self.spawns(), [])
+
+    def test_a_recording_that_fails_adds_one_line_to_state_and_the_next_one_records_it(self):
+        common.append(self.ws, 'lead', {'kind': 'run', 'ev': 'start', 'subject': 'export'})
+        self.coding(1)
+        self.says(1, (OPUS, 'medium'))
+        self.listed((1, 'done'))
+        with mock.patch.object(run, 'record_spawns', return_value=[]):
+            plain = self.cmd('state').splitlines()
+        ledger = self.ws / 'telemetry/events/lead.jsonl'
+        before = ledger.read_bytes()
+        for what in BROKEN:
+            with self.subTest(what):
+                with broken(self.ws, what):
+                    said = self.cmd('state').splitlines()
+                self.assertEqual([l for l in said if 'is not recorded now' not in l], plain)
+                self.assertEqual(len(said), len(plain) + 1)
+                self.assertEqual(ledger.read_bytes(), before)
+                self.cmd('state')
+                self.assertEqual(self.spawns(), [('W-1', sid(1), OPUS, 'medium', None)])
+                ledger.write_bytes(before)
+
+    def test_a_transcript_that_cannot_be_read_whole_costs_only_what_it_does_not_say(self):
+        common.append(self.ws, 'lead', {'kind': 'run', 'ev': 'start', 'subject': 'export'})
+        self.coding(*range(1, 7))
+        for n in range(1, 7):
+            self.says(n, (OPUS, 'medium'))
+        f = lambda n: Path(self.tmp.name) / f'{sid(n)}.jsonl'
+        good = f(1).read_text()
+        f(1).unlink()
+        f(2).unlink()
+        f(2).mkdir()
+        f(3).write_text(good + good[:40])
+        f(4).write_text('[' * 200000 + '\n' + good)
+        f(5).write_text(json.dumps({'type': 'user', 'text': 'x' * 20_000_000}) + '\n' + good)
+        self.listed(*((n, 'done') for n in range(1, 7)))
+        self.cmd('state')
+        self.assertEqual({s[1]: s[2:4] for s in self.spawns()}, {
+            **{sid(n): ('unknown', 'unknown') for n in (1, 2)}, **{sid(n): (OPUS, 'medium') for n in (3, 4, 5, 6)}})
+
+    def test_a_session_marked_for_two_items_gets_one_line_for_each(self):
+        common.append(self.ws, 'lead', {'kind': 'run', 'ev': 'start', 'subject': 'export'})
+        self.coding(1)
+        common.write_record(self.mark(1, 'W-2'), self.mark(1).read_text())
+        self.says(1, (OPUS, 'medium'))
+        self.listed((1, 'done'))
+        self.cmd('state')
+        self.cmd('state')
+        self.assertEqual(self.spawns(), [(i, sid(1), OPUS, 'medium', None) for i in ('W-1', 'W-2')])
+
+    def test_a_line_written_by_hand_does_not_stand_for_the_recorded_one(self):
+        common.append(self.ws, 'lead', {'kind': 'run', 'ev': 'start', 'subject': 'export'})
+        self.coding(1)
+        self.says(1, (OPUS, 'medium'))
+        self.listed((1, 'done'))
+        event.emit(self.ws, event.emit_args(sid='lead', kind='run', ev='spawn', subject='W-1', worker=sid(1), model='opus', effort='low'))
+        self.cmd('state')
+        self.assertEqual([s[2:4] for s in self.spawns()], [('opus', 'low'), (OPUS, 'medium')])
 
     def test_a_worker_no_longer_listed_is_recorded_from_its_transcript(self):
         common.append(self.ws, 'lead', {'kind': 'run', 'ev': 'start', 'subject': 'export'})
@@ -1820,11 +1916,47 @@ class Confirm(Case):
         self.assertIn('W-1: worker W-1-worker ran on unknown at unknown', self.cmd('confirm', 'W-1'))
         self.cmd('confirm', 'W-1')
         self.assertEqual([e['worker'] for e in common.load_events(self.ws)[0] if e['ev'] == 'spawn' and e['kind'] == 'run'], ['W-1-worker'])
-        common.append(self.ws, 'lead', {'kind': 'run', 'ev': 'spawn', 'subject': 'W-2', 'worker': 'W-2-worker'})
+        self.assertIn('W-2-worker ran on', '\n'.join(run.record_spawns(run.Run(self.ws, 'export'), ['W-2'], closing=True)))
         report = self.ws / 'sessions/W-1/report.md'
         for seer, said in (('W-1-worker', 'proven only by the session that wrote it'), ('W-2-worker', 'a session the records do not show')):
             report.write_text('Committed 3f9c2ab on w-1-export.\n' + point.format(seer))
             self.assertIn(said, self.cmd('confirm', 'W-1', status=1))
+
+    def test_a_helper_recorded_by_hand_with_the_item_as_its_subject_is_another_reader(self):
+        ref = self.reviewed('Committed 3f9c2ab on w-1-export.\nAcceptance 2: PROVEN, the button shows. Evidence: screenshot a.png. '
+                            'Console errors: 0. Seen by: h1.\n')
+        self.slot('code-host', 'sim-check', ref, 'build', 'passed')
+        self.review_finished(ref)
+        with contextlib.redirect_stdout(io.StringIO()):
+            event.main(['emit', '--ws', str(self.ws), '--sid', 'lead', '--kind', 'run', '--ev', 'spawn', '--subject', 'W-1', '--worker', 'h1'])
+        self.assertIn('every row', self.cmd('confirm', 'W-1'))
+
+    def test_a_recording_that_fails_adds_one_line_to_confirm_and_leaves_its_verdict(self):
+        ref = self.reviewed('Committed 3f9c2ab on w-1-export.\n')
+        self.slot('code-host', 'sim-check', ref, 'build', 'passed')
+        self.review_finished(ref)
+        common.append(self.ws, 'lead', {'kind': 'run', 'ev': 'start', 'subject': 'export'})
+        plain = self.cmd('confirm', 'W-1').splitlines()
+        common.write_record(run.worker_marks(self.ws, 'W-1') / 'w1-session', '{}')
+        ledger = self.ws / 'telemetry/events/lead.jsonl'
+        before = ledger.read_bytes()
+        common.state_dir(self.ws).mkdir(parents=True, exist_ok=True)
+        real = run.record_spawns
+
+        def failing(what):
+            # the mock code host needs locks and the disk for its own answer
+            def record(*args, **more):
+                with broken(self.ws, what):
+                    return real(*args, **more)
+            return record
+        for what in BROKEN:
+            with self.subTest(what):
+                with mock.patch.object(run, 'record_spawns', failing(what)):
+                    said = self.cmd('confirm', 'W-1').splitlines()
+                self.assertEqual(said[:-1], plain)
+                self.assertIn('is not recorded now', said[-1])
+                self.assertEqual(ledger.read_bytes(), before)
+        self.assertIn('w1-session ran on', self.cmd('confirm', 'W-1'))
 
     def test_once_qa_passed_confirm_promotes_the_system_facts_the_worker_staged(self):
         (self.ws / 'runbooks/systems').mkdir(parents=True)

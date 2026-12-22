@@ -208,7 +208,7 @@ def replies(session):
     for raw in (common.pinned_transcript(session) or '').split('\n'):
         try:
             e = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         msg = e.get('message') if isinstance(e, dict) and e.get('type') == 'assistant' and not e.get('isSidechain') else None
         model = msg.get('model') if isinstance(msg, dict) else None
@@ -223,7 +223,8 @@ def emit(ws, a):
     why = emit_problem(ws, a)
     if why:
         sys.exit(why)
-    ev = {'kind': a.kind, 'ev': a.ev, **{k: getattr(a, k) for k in FIELDS}, 'who': identity(ws) or None}
+    ev = {'kind': a.kind, 'ev': a.ev, **{k: getattr(a, k) for k in FIELDS}, 'who': identity(ws) or None,
+          'dispatched': getattr(a, 'dispatched', None)}
     if a.goal_met:
         ev['goal_met'] = a.goal_met.strip()
     if a.ev in ('start', 'end', 'spawn'):

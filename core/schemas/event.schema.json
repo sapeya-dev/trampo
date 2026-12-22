@@ -225,6 +225,10 @@
       ],
       "description": "as model, for the effort"
     },
+    "dispatched": {
+      "type": "boolean",
+      "description": "on a spawn run.py wrote for a dispatched worker, from its transcript; no command takes it"
+    },
     "what": {
       "enum": [
         "direction",

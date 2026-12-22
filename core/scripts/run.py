@@ -748,6 +748,9 @@ MODEL = re.compile(rf"(?:{'|'.join(MODELS)}|(?:arn:|(?:[a-z][\w./-]*[./])?claude
 def worker_model(cfg):
     """(model, effort) a run's worker is started on, from the whole workspace.yaml; Refused when either is not valid."""
     team = cfg.get('run') or {}
+    # the reader of workspace.yaml gives an empty block written out as its text
+    if team in ('{}', 'null', '~'):
+        team = {}
     if not isinstance(team, dict):
         raise Refused('run: is not a block of settings in workspace.yaml, so what it says is not read')
     model, effort = team.get('model', 'opus'), team.get('effort', 'medium')
@@ -1560,34 +1563,45 @@ def record_merges(run):
 
 
 def record_spawns(run, items, closing=False):
-    """One spawn line in the run's ledger for each ended worker session of these items, with what it really ran on."""
+    """What was written of the ended workers of these items; a fault here is one more line and never the caller's."""
+    out = []
+    try:
+        if not os.environ.get(WORKER_ENV):
+            write_spawns(run, items, closing, out)
+    except (Exception, SystemExit) as e:
+        out.append(f'what a worker ran on is not recorded now ({shown(str(e) or type(e).__name__, 160)}): the next `run.py state` tries again')
+    return out
+
+
+def write_spawns(run, items, closing, out):
+    """One spawn line in the run's ledger per ended worker session and item, with what it really ran on."""
     import event
-    here, home, out, listing = claims.copy_of(run.ws), runtime.config_home(), [], functools.cache(runtime.listing)
-    if os.environ.get(WORKER_ENV):
-        return out
+    here, home, listing = claims.copy_of(run.ws), runtime.config_home(), functools.cache(runtime.listing)
     common.state_dir(run.ws).mkdir(parents=True, exist_ok=True)
     with (common.state_dir(run.ws) / 'spawns.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         events = common.load_events(run.ws)[0]
         opened = [e for e in events if (e.get('ev'), e.get('kind'), e.get('subject')) == ('start', 'run', run.name)]
-        known, since = {e.get('worker') for e in events if e.get('ev') == 'spawn'}, event.epoch(opened[0].get('ts')) or 0 if opened else 0
+        since = event.epoch(opened[0].get('ts')) or 0 if opened else 0
+        known = {(e.get('worker'), e.get('subject')) for e in events if e.get('dispatched')}
         for item, session, at, said in ((i, s, *mark) for i in items for s, mark in marked(run.ws, i).items()):
-            if session in known or at < since or said.get('copy', here) != here:
+            if (session, item) in known or at < since or said.get('copy', here) != here:
                 continue
             if not opened:
-                return [f'no ledger is open for the run {run.name}, so what its workers ran on is not recorded: open it through the session skill']
+                out.append(f'no ledger is open for the run {run.name}, so what its workers ran on is not recorded: open it through the session skill')
+                return
+            rows = listing()[0] if not closing and said.get('config', home) == home else None
+            row = next((r for r in rows or () if r['session'] == session), None)
+            if not closing and (rows is None or row and (row['process'] or row['state'] not in runtime.ENDED)):
+                continue
             used = collections.Counter(event.replies(session)).most_common()
-            if not closing:
-                rows = listing()[0] if said.get('config', home) == home else None
-                row = next((r for r in rows or () if r['session'] == session), None)
-                if rows is None or row and (row['process'] or row['state'] not in runtime.ENDED) or not (row or used):
-                    continue
+            if not (closing or row or used):
+                continue
             model, effort = used[0][0] if used else ('unknown', 'unknown')
             also = ', '.join(f'{m} at {e}' for (m, e), _ in used[1:])
             event.emit(run.ws, event.emit_args(sid=opened[-1]['sid'], kind='run', ev='spawn', subject=item, worker=session, model=model,
-                                               effort=effort, note=f'also {also}'[:event.NOTE_CAP] if also else None))
+                                               effort=effort, note=f'also {also}'[:event.NOTE_CAP] if also else None, dispatched=True))
             out.append(f'{item}: worker {session} ran on {model} at {effort}' + (f', also {also}' if also else ''))
-    return out
 
 
 def merge(run, item):
@@ -1672,9 +1686,9 @@ def confirm(run, item):
     lacks += [old] if old else []
     wrote = {e.get('sid') for e in events if e.get('ev') == 'start' and e.get('subject') == item}
     spawns = [e for e in events if e.get('ev') == 'spawn']
-    # a run's line that names an item is of the worker that wrote its code, never of a helper that looked at it
-    wrote |= {e.get('worker') for e in spawns if e.get('kind') == 'run' and e.get('subject') == item}
-    shown = {e.get('sid') for e in events} | {e.get('worker') for e in spawns if e.get('kind') != 'run' or not e.get('subject')}
+    # a helper recorded by hand may name the item too, and it did not write the code
+    wrote |= {e.get('worker') for e in spawns if e.get('dispatched') and e.get('subject') == item}
+    shown = {e.get('sid') for e in events} | {e.get('worker') for e in spawns if not e.get('dispatched')}
     for point, rest in SEEN_POINT.findall(said):
         if not SEEN_EVIDENCE.search(rest):
             continue
