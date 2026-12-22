@@ -131,7 +131,8 @@ flowchart TD
 
 Each person works in their own clone. A session commits only the paths it wrote and shares them through
 `core/scripts/sync.py`, which replays local commits onto the team branch in a throwaway worktree. The checkout
-itself is never pulled, stashed or rebased.
+itself is never pulled, stashed or rebased. A local commit whose every change origin already holds is not sent again.
+One the script cannot check is replayed.
 
 The stop hook holds a turn that leaves its own files, its session ledger or a file one of its shell commands wrote
 uncommitted or unshared, and names each. A session start syncs in the background and installs git's hooks in the workspace

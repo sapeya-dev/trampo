@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -780,7 +781,8 @@ class AdoptedCommit(Case):
         import contextlib, io, event
         self.commit('add an approver by hand', 'workspace.yaml', (self.ws / 'workspace.yaml').read_text() + 'caps:\n  file_words: 900\n')
         self.full = testenv.sh(self.ws, 'git', 'rev-parse', 'HEAD')
-        self.short = self.full[:8]
+        # bash reads digits right before a > as a file number, so an id of digits alone would leave the command
+        self.short = re.match(r'.{7,}?[a-f]', self.full)[0]
         self.sitting = f'{Path(self.tmp.name).name}-adopt'
         with contextlib.redirect_stdout(io.StringIO()):
             event.main(['open', '--ws', str(self.ws), '--kind', 'adhoc', '--subject', 'tidy-up', '--session', self.sitting])
