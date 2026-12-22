@@ -264,8 +264,14 @@ def read_yes(ws, text, key, also=(), action=()):
         return said
 
     def own(m):
-        path = os.path.join(ws, os.path.expanduser(m[0].rstrip('.!?')))
-        return m[0] if m[0].casefold().startswith(key.casefold()) or control_at(ws, path + 'x' * path.endswith('/')) == key else '_'
+        word = re.split('[#\u2026\u2014\u2019\u201d]', m[0].lstrip('@\u201c\u2018'))[0].rstrip('.!?')
+        path = os.path.join(ws, os.path.expanduser(word))
+        return m[0] if word.casefold().startswith(key.casefold()) or control_at(ws, path + 'x' * path.endswith('/')) == key else '_'
+    # the workspace's own path is read first: a space in it would cut it in two
+    tops, home = {str(ws), *checkouts(str(ws))}, os.path.expanduser('~')
+    tops |= {'~' + top[len(h):] for top in tops for h in (home, os.path.realpath(home)) if top.startswith(h + '/')}
+    spelled = '|'.join(re.escape(top).replace('\\ ', r'\\?\ ') for top in tops)
+    text = re.sub(rf"""(?<![^\s"'`(\[<*:,;@\u201c\u2018])(?:{spelled})/""", './', text, flags=re.I)
     return said if verdict(PATH_IN_TEXT.sub(own, text), key, also, action) == 'yes' else None
 
 

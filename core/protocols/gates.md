@@ -141,7 +141,8 @@ name does not say its effect is made strong by listing its name under `strong_ga
 - **storage: git.** The edit waits for an approver's yes naming the file (`workspace.yaml`, `.claude/settings.json`). A folder is named with its slash (`slots/`, `agents/`,
   `findings/`, `.claude/hooks/`, `.claude/agents/`) or by the path of the file in it: the folder's word alone does not count. A path in
   the yes that leads elsewhere (`code/app/AGENTS.md`, `~/.claude/settings.json`) names another file and opens nothing
-  here; the file's path from the top of the workspace, or in full, does. Its
+  here; the file's path from the top of the workspace, or in full, does. The workspace folder's name alone in front
+  (`team/AGENTS.md`) does not, since a code repository may have the same name. Its
   commit carries `Approved-by: <approver> <reference>`, where the reference is the id `event.py approvals` shows. A
   line that holds anything else, or no space between the two, covers nothing. The pre-push hook refuses a push to the
   team branch whose control-file changes lack that line, name someone the team's copy did not list before the push,
@@ -330,6 +331,8 @@ stop one that is trying. Known ways past, all confirmed on the system these hook
 - The stop hook sees files written with a file tool, the session's own ledger, and changed files that one of the
   session's shell commands, as the hook reads it, wrote onto. A file written in a way the reader does not
   recognise is not seen.
+- A yes that names a control file and gives the other folder apart from the name (`yes, change AGENTS.md in code/app`,
+  `yes, change code/app/ AGENTS.md`) counts as a yes for the workspace's own file.
 - A hook that times out or throws lets the call through.
 - Setup reads the founding yes only from the transcript the session start pinned for its sitting. Anything that can
   run the hook with a payload of its own before that sitting's first hook ran could pin a file of its own choosing; the

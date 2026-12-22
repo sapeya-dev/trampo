@@ -1217,8 +1217,10 @@ class ControlFiles(Case):
 
 
     def test_the_version_that_took_no_proposal_moves_with_each_release_that_leaves_the_change_out(self):
-        waiting = (ROOT / 'CHANGELOG.md').read_text().split('\n## [')[1]
-        self.assertTrue('(issue #209' not in waiting or [int(n) for n in common.core_version().split('.')] <= approval.LAST_WITHOUT,
+        changes = (ROOT / 'CHANGELOG.md').read_text()
+        entry = '- `AGENTS.md` and `CLAUDE.md` at the top of the workspace are control files (issue #209'
+        self.assertIn(entry, changes)
+        self.assertTrue(entry not in changes.split('\n## [')[1] or [int(n) for n in common.core_version().split('.')] <= approval.LAST_WITHOUT,
                         'a release went out without issue #209: set approval.LAST_WITHOUT, and the version in gates.md, to it')
 
     def test_an_instruction_file_journaled_before_the_upgrade_stays_valid_and_a_later_one_needs_its_proposal(self):
@@ -1333,6 +1335,8 @@ class InstructionFiles(Case):
         for cmd, want in (('echo x > CLAUDE.md', 'AGENTS'), ('tee CLAUDE.md < x', 'AGENTS'), ('cp x.md CLAUDE.md', 'AGENTS'),
                           ('curl -oCLAUDE.md https://x.invalid', 'AGENTS'), ('ln -sf docs/r.md CLAUDE.md', 'CLAUDE'), ('mv x.md CLAUDE.md', 'CLAUDE'),
                           ("sed -i '' s/a/b/ CLAUDE.md", 'CLAUDE'), ('rm CLAUDE.md && echo x > CLAUDE.md', 'CLAUDE'), (python, 'AGENTS CLAUDE'),
+                          ('git rm -q CLAUDE.md && echo x > CLAUDE.md', 'CLAUDE'), ('git mv CLAUDE.md old.md; echo x > CLAUDE.md', 'CLAUDE'),
+                          ('git rm --cached CLAUDE.md; echo x > CLAUDE.md', 'AGENTS'), ('git rm -n CLAUDE.md; echo x > CLAUDE.md', 'AGENTS'),
                           ('cp -a x.md CLAUDE.md', 'AGENTS CLAUDE'), ('echo x > code/AGENTS.md', 'AGENTS'), ('ln -sf x code/AGENTS.md', ''),
                           ('cat CLAUDE.md', '')):
             self.assertEqual(self.named(self.bash(cmd)), {f'{w}.md' for w in want.split()}, cmd)
@@ -1360,6 +1364,22 @@ class APathInAYes(Case):
                 self.assertIsNone(self.gate(*call, ('human', f'Yes, change {own}')), own)
         for said, rel in (('Yes, change slots/', 'slots/tracker'), ('Yes, change skills/tidy-up', '.claude/skills/tidy-up/SKILL.md'), ('Approved grants.md', 'memory/shared/grants.md')):
             self.assertIsNone(self.gate('Write', {'file_path': str(self.ws / rel), 'content': 'x'}, ('human', said)), said)
+
+    def test_the_ways_people_write_the_files_own_path_count_and_look_alikes_do_not(self):
+        home = Path(self.tmp.name)
+        ws = testenv.workspace(home / 'My Work/team', self.storage, self.who, self.extra)
+        escaped = str(ws).replace(' ', '\\ ')
+        with mock.patch.dict(os.environ, {'HOME': str(home)}):
+            for rel in ('AGENTS.md', 'constitution.md', 'slots/tracker', '.claude/settings.json'):
+                key = approval.control_label(rel)
+                for own in (f'{ws}/{rel}', f'`{ws}/{rel}`', f'"{os.path.realpath(ws)}/{rel}".', f'~/My Work/team/{rel}', f'{escaped}/{rel}',
+                            f'@{ws}/{rel}', f'@{rel}', f'@./{rel}', f'\u201c{rel}\u201d', f'\u201c./{rel}\u201d', f'\u2018./{rel}.\u2019',
+                            f'./{rel}#L3', f'{ws}/{rel}#L3', f'./{rel}\u2026', f'./{rel}\u2014go'):
+                    self.assertEqual(approval.read_yes(ws, f'Approved {own}', key), 'yes', own)
+                for other in (f'{ws}-2/{rel}', f'{ws}/code/app/{rel}', f'{ws}/../team-2/{rel}', f'/srv{ws}/{rel}', f'/srv/My team/{rel}',
+                              f'~/My Work/{rel}', f'@code/app/{rel}', f'@scope/{rel}', f'code/@{rel}', f'\u201ccode/app/{rel}\u201d',
+                              f'code/app#1/{rel}', f'code/app\u2014{rel}', f'\u2026/{rel}', f'code/app/{rel}#L3'):
+                    self.assertIsNone(approval.read_yes(ws, f'Approved {other}', key), other)
 
     def test_a_no_about_another_path_still_holds_and_other_gates_read_as_before(self):
         call = ('Write', {'file_path': str(self.ws / 'constitution.md'), 'content': 'x'})

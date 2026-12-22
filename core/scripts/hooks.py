@@ -450,11 +450,12 @@ def instruction_writes(ws, cmd, cwd):
         said = text is None and (shellread.ONLY_READS.search(' '.join(toks)) or shellread.COMMIT.search(' '.join(toks)))
         given = shellread.texts_to_run(toks)
         toks = [re.sub(r'\$\{?(\w+)\}?', lambda m: values.get(m[1], m[0]), t) for t in toks if t not in given and not (said and re.search(r'\s', t))]
-        program = os.path.basename((toks[shellread.program_at(toks):] or [''])[0])
+        words = toks[shellread.program_at(toks):] or ['']
+        program = os.path.basename(words[0])
         command = shellread.Split(' '.join(toks).replace(REDIRECT, '>')) if text is None else text
         for word, redirected in dict.fromkeys((m[0], n > 0 and toks[n - 1] == REDIRECT) for n, t in enumerate(toks) if folder for m in INSTRUCTION_PATH.finditer(t)):
             path = os.path.normpath(os.path.join(folder, os.path.expanduser(word)))
-            if program in ('rm', 'unlink', 'mv'):
+            if program in ('rm', 'unlink', 'mv') or words[:2] in (['git', 'rm'], ['git', 'mv']) and not {'--cached', '-n', '--dry-run'} & set(words):
                 gone.add(path)
             own = approval.control_at(ws, path)
             target = approval.control_at(ws, os.path.realpath(path)) or own
