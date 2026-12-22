@@ -1512,6 +1512,7 @@ def gate_why(data):
         return first(None, [('worker_reach_why', lambda: worker_reach_why(None, data, path)), ('unreadable', lambda: unreadable), runtime])
     guarded(ws, 'filed', lambda: filed(ws, data.get('session_id')))
     guarded(ws, 'gated', lambda: gated(ws, data.get('session_id')))
+    guarded(ws, 'mark_worker', lambda: mark_worker(data))
     try:
         card = worker_item(ws, data)
         if card and data.get('tool_use_id'):
@@ -1660,6 +1661,30 @@ def gated(ws, session):
             pass
 
 
+def worker_of(data):
+    """(workspace, item) when this session is a dispatched worker's, or None."""
+    import run
+    item = os.environ.get(run.WORKER_ENV, '')
+    if not run.ITEM_ID.fullmatch(item):
+        return None
+    cwd = data.get('cwd') or os.getcwd()
+    ws = common.find_workspace(cwd) or common.bound_workspace(cwd) or common.sitting_workspace(data.get('session_id'))
+    return (ws, item) if ws else None
+
+
+def mark_worker(data, prompted=False):
+    """Marks the session as its item's worker, dated at its last prompt, where no worker's sandbox can write."""
+    import claims
+    import run
+    import runtime
+    here, name = worker_of(data), re.sub(r'[^\w-]', '', str(data.get('session_id') or ''))
+    if here and name:
+        ws, item = here
+        mark = run.worker_marks(ws, item) / name
+        if prompted or not mark.exists():
+            common.write_record(mark, json.dumps({'copy': claims.copy_of(ws), 'config': runtime.config_home()}))
+
+
 def ledger_news(ws, rel):
     """Whether the ledger holds a line origin's copy lacks that is more than a prompt count. The count is appended at
     every prompt, so a ledger holding nothing else new waits for the next line that is."""
@@ -1708,12 +1733,9 @@ def worker_stopped(data):
     """Stop, in a dispatched worker: mark that its turn ended, for the controller's `run.py wait`. A background worker
     has no other way to tell its controller it finished or parked."""
     import run
-    item = os.environ.get(run.WORKER_ENV, '')
-    if not run.ITEM_ID.fullmatch(item):
-        return
-    cwd = data.get('cwd') or os.getcwd()
-    ws = common.find_workspace(cwd) or common.bound_workspace(cwd) or common.sitting_workspace(data.get('session_id'))
-    if ws:
+    here = worker_of(data)
+    if here:
+        ws, item = here
         mark = common.state_dir(ws) / f'worker-stop.{item}'
         mark.parent.mkdir(parents=True, exist_ok=True)
         mark.write_text(json.dumps({'at': run.now_stamp(), 'session': str(data.get('session_id') or '')}), encoding='utf-8')
@@ -1896,6 +1918,7 @@ def touch(data):
     gives it a cause. Counted here because a count typed at the close is a count forgotten. It never blocks a prompt.
     What this event prints is added to what the assistant reads, so it prints one thing only: that a sitting has no
     record yet, until it has had one."""
+    guarded(None, 'mark_worker', lambda: mark_worker(data, prompted=True))
     ws = common.find_workspace(data.get('cwd') or os.getcwd())
     here = ws and common.active(ws, data.get('session_id'))
     if not here:
