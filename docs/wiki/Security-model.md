@@ -95,6 +95,16 @@ branch rule on the code host. The same words typed again later are a new yes. A 
 must carry the text and the time of a message in the transcript, and a record a commit cites may not leave the ledger
 or change in it.
 
+Every commit in the push is read, the first commit of a merged branch included, and so is every kind of change: a
+deletion, a rename, a file mode, a link or a submodule in place of a file or of a whole control folder. A name counts in
+any letter case and with any characters in it. After a push the check allows, each control file reads as the team last
+shared it, or as an approver said yes to in a commit that already had the team's last change to that file in its history.
+A file whose name differs only in letter case from a control file is an exception on a disk that ignores case (#210).
+So a merge needs its own yes when its version is in no parent, or when it replaces what the team reads now by a version
+written without it: an approver the team removed doesn't come back through an edit approved on a branch that had not seen
+the removal. A merge needs none for bringing in approved changes, or for settling a conflict with the team's version,
+also when the team changes the file again before the push.
+
 Known limits: a copy that reached the team branch before this rule, or past the hook, with another time or none cannot
 be told from a second message. A merge yes is weaker: an exact copy of a used one opens no second merge, but a merge
 reads the ledger alone and never the transcript, so a record written by hand, a copy with another time included, does.
@@ -114,7 +124,9 @@ the yes the hook accepts, and of any whose changed paths git cannot list. So a c
 hook, or with it off, is seen within a tick. A person reverts it or approves it by name. `agent.py monitor <name>
 --dry-run` prints it as `would tell:`. The monitor counts a used yes by its record's id alone, so that commits already
 on the branch stay valid: it does not tell of a commit that cites a copied record. In a shallow clone it knows only the
-uses in the commits that clone holds.
+uses in the commits that clone holds. It always tells of a merged commit with no parent that holds a control file, since
+nothing there says who the approvers were. It does not tell of a merge that settled a conflict by keeping one side whole,
+since the history does not say which side was the team's.
 
 The gate hook also refuses a session's write to: the declared name and working areas in the machine's config
 folder, the git user name, the ask slot's records, the session ledger, the runtime's own transcripts (the one the

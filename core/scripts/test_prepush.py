@@ -3,9 +3,12 @@
 approver's name on the commit, or adds a claim about live state with no date and re-check, and it refuses when it
 cannot tell."""
 import contextlib
+import functools
 import io
 import json
+import operator
 import os
+import random
 import re
 import subprocess
 import sys
@@ -23,8 +26,12 @@ import prepush  # noqa: E402
 
 REAL_PUSH = {'test_installing_keeps_a_hook_that_was_there_and_runs_it_after',
              'test_ordinary_work_and_working_instructions_push_without_ceremony',
-             'test_a_control_file_change_needs_an_approvers_name_and_the_record_of_their_yes'}
+             'test_a_control_file_change_needs_an_approvers_name_and_the_record_of_their_yes',
+             'test_an_approver_added_by_a_merged_root_commit_beside_a_commit_with_a_yes_is_refused'}
 STAMPED = '## The export job is enabled\n\nAs of 2026-01-05 (session c1); re-check: crontab -l\n**How to apply:** check before relying on it.\n'
+
+
+YES = r'"(Yes, I approve commit ([0-9a-f]{10}))"'
 
 
 class Case(unittest.TestCase):
@@ -616,6 +623,15 @@ class WhereThePushIsRun(CopiedYesWorld):
         self.commit('ids', 'memory/ids.md', 'no reservation\n')
         self.refused_every_way('is not a reservation line')
 
+    def test_a_control_file_git_quotes_and_one_in_a_merged_root_commit_are_refused(self):
+        self.commit('a slot', 'slots/\u00e9', 'x\n')
+        self.refused_every_way('changes slots/\u00e9, a control file')
+        self.back()
+        tree = testenv.sh(self.ws, 'git', 'rev-parse', 'HEAD^{tree}')
+        root = testenv.sh(self.ws, 'git', 'commit-tree', tree, '-m', 'root')
+        testenv.sh(self.ws, 'git', 'reset', '-q', '--hard', testenv.sh(self.ws, 'git', 'commit-tree', tree, '-p', 'HEAD', '-p', root, '-m', 'merge root'))
+        self.refused_every_way(f'commit {root[:10]} changes workspace.yaml')
+
     def test_the_records_check_loads_nothing_from_the_folder_the_push_is_run_in(self):
         self.commit('ids', 'memory/ids.md', 'no reservation\n')
         (self.ws / 'subprocess.py').write_text('raise SystemExit(0)\n', encoding='utf-8')
@@ -660,9 +676,9 @@ class WhatARefusalSaysToDo(CopiedYesWorld):
         first = self.approve('workspace.yaml')
         self.edit(first)
         self.edit(self.copy(first))
-        self.refused('prepush.py adopt <workspace> <commit>')
-        self.refused('amended to cite')
         head = testenv.sh(self.ws, 'git', 'rev-parse', 'HEAD')
+        self.refused(f'prepush.py adopt <workspace> {head[:10]}')
+        self.refused('amended to cite')
         self.approve(head[:8], text=f'Yes, I approve commit {head[:8]}.', gate='control commit', commit=head)
         self.passes()
         self.edit(self.copy(first))
@@ -682,6 +698,565 @@ class WhatARefusalSaysToDo(CopiedYesWorld):
         self.approve('workspace.yaml')
         self.said.unlink()
         self.refused('pushed from the machine where the yes was typed')
+
+
+class HistoryWorld(CopiedYesWorld):
+    """Commits built as objects: any graph, any path. `team` is the team's copy and holds every yes they cite."""
+
+    def setUp(self):
+        super().setUp()
+        for rel in ('slots/x', 'agents/a.yaml', '.claude/settings.json', 'notes/n.md'):
+            self.commit('files', rel, f'{rel}\n')
+        self.yeses = [self.approve('workspace.yaml') for _ in range(4)]
+        self.slots = self.approve('slots/')
+        self.team = testenv.sh(self.ws, 'git', 'rev-parse', 'HEAD')
+
+    def git(self, *args, data=None):
+        env = {**os.environ, 'GIT_INDEX_FILE': str(Path(self.tmp.name) / 'index')}
+        return subprocess.run(['git', '-C', str(self.ws), *args], input=data, capture_output=True, env=env, check=True).stdout.decode().strip()
+
+    def made(self, parents, change=None, message='work'):
+        """The first parent's files with these changes: {path: text, (mode, text or object), or None to delete}."""
+        (Path(self.tmp.name) / 'index').unlink(missing_ok=True)
+        self.git('read-tree', parents[0] if parents else '--empty')
+        for path, now in (change or {}).items():
+            mode, text = now if isinstance(now, tuple) else ('100644' if now is not None else '0', now)
+            blob = '0' * 40 if text is None else text if mode == '160000' else self.git('hash-object', '-w', '--stdin', data=text.encode())
+            self.git('update-index', '-z', '--replace', '--index-info', data=os.fsencode(f'{mode} {blob}\t{path}\0'))
+        return self.git('commit-tree', self.git('write-tree'), *(a for p in parents for a in ('-p', p)), '-m', message)
+
+    def version(self, parents, version, message='work', **change):
+        """A commit that leaves workspace.yaml in its first version (0) or a later one."""
+        text = self.git('show', f'{self.team}:workspace.yaml') + '\n' + (f'# version {version}\n' if version else '')
+        return self.made(parents, {'workspace.yaml': text, **change}, message)
+
+    def problems(self, old, new):
+        with mock.patch.object(prepush, 'TRANSCRIPTS', str(Path(self.tmp.name) / 'no-transcripts')):
+            return prepush.problems(self.ws, old, new)
+
+    def asked(self, old, new, commit, path):
+        said = [line for line in self.problems(old, new) if f'commit {commit[:10]} changes ' in line]
+        self.assertTrue(any(path.casefold() in line.casefold() for line in said), said)
+        self.assertFalse(any('\n' in line for line in said), said)
+
+    def fine(self, old, new):
+        self.assertEqual(self.problems(old, new), [])
+
+
+class EveryCommitOfAPush(HistoryWorld):
+    def test_an_approver_added_by_a_merged_root_commit_beside_a_commit_with_a_yes_is_refused(self):
+        self.edit(self.approve('workspace.yaml'))
+        run = lambda *a: testenv.sh(self.ws, 'git', *a)
+        run('checkout', '-q', '--orphan', 'root')
+        (self.ws / 'workspace.yaml').write_text(self.more_approvers())
+        run('add', '-A')
+        run('commit', '-q', '-m', 'root')
+        root = run('rev-parse', 'HEAD')
+        run('checkout', '-q', 'main')
+        run('merge', '-q', '--no-commit', '--no-ff', '--allow-unrelated-histories', '-X', 'theirs', 'root')
+        run('checkout', 'root', '--', 'workspace.yaml')
+        run('commit', '-q', '-m', 'merge root')
+        self.refused(f'commit {root[:10]} changes workspace.yaml')
+        self.refused(f"merge commit {run('rev-parse', 'HEAD')[:10]} changes workspace.yaml")
+        self.assertNotIn('Sam Okoro', testenv.sh(self.origin, 'git', 'show', 'main:workspace.yaml'))
+
+    def test_a_merged_root_commit_answers_for_every_control_file_it_holds(self):
+        for trailer in ('', self.slots):
+            root = self.made([], {'slots/new': 'x\n', 'other.md': 'y\n'}, f'root\n\n{trailer}')
+            merge = self.made([self.team, root], {'slots/new': 'x\n', 'other.md': 'y\n'}, 'merge root')
+            self.fine(self.team, merge) if trailer else self.asked(self.team, merge, root, 'slots/new')
+        plain = self.made([], {'other.md': 'y\n'}, 'root')
+        self.fine(self.team, self.made([self.team, plain], {'other.md': 'y\n'}, 'merge root'))
+
+    def test_a_root_commit_that_only_claims_a_parent_is_read_as_the_root_git_reads(self):
+        near = self.made([self.team], {'slots/new': 'x\n'})
+        tree, who = self.git('rev-parse', f'{near}^{{tree}}'), 'x <x@example.invalid> 1767600000 +0000'
+        for head in (f'author x\rparent {near}\r{who}\ncommitter {who}', f'author x\fparent {near}\f{who}\ncommitter {who}',
+                     f'author x\u2028parent {near}\u2028{who}\ncommitter {who}', f'author {who}\ncommitter {who}\nparent {near}'):
+            with self.subTest(head):
+                root = self.git('hash-object', '-t', 'commit', '-w', '--literally', '--stdin', data=f'tree {tree}\n{head}\n\nroot\n'.encode())
+                self.assertEqual(self.git('rev-list', '--parents', '-n', '1', root), root)
+                self.asked(self.team, self.made([self.team, root], {'slots/new': 'x\n'}, 'merge'), root, 'slots/new')
+
+    def test_a_yes_for_one_commit_covers_the_path_in_no_other_commit_of_the_push(self):
+        two = self.version([self.version([self.team], 1, self.yeses[0])], 2)
+        self.asked(self.team, two, two, 'workspace.yaml')
+        self.asked(self.team, self.version([two], 3, self.yeses[1]), two, 'workspace.yaml')
+
+    def test_a_forced_push_that_drops_the_teams_change_is_refused_though_its_own_change_has_a_yes(self):
+        theirs, mine = self.version([self.team], 1, self.yeses[0]), self.version([self.team], 2, self.yeses[1])
+        self.assertIn("without the team's own change", ' '.join(self.problems(theirs, mine)))
+        self.fine(self.made([self.team], {'notes/o.md': 'o\n'}), mine)
+
+
+class EveryKindOfChange(HistoryWorld):
+    KINDS = {'a deletion': {'slots/x': None}, 'a rename out': {'slots/x': None, 'notes/x': 'slots/x\n'},
+             'a rename in': {'slots/n': 'notes/n.md\n', 'notes/n.md': None}, 'a rename inside': {'slots/x': None, 'slots/y': 'slots/x\n'},
+             'a file mode': {'slots/x': ('100755', 'slots/x\n')}, 'a link': {'slots/x': ('120000', '../notes/n.md')},
+             'a submodule': {'slots/x': ('160000', '1' * 40)}, 'the folder as a link': {'slots': ('120000', 'notes')},
+             'the folder as a file': {'slots': 'x\n'}, 'the folder as a submodule': {'slots': ('160000', '1' * 40)}}
+    NAMES = ('slots/\u00e9', 'slots/e\u0301', 'slots/a b', 'slots/ ', 'slots/"q"', "slots/it's", 'slots/a\nb', 'slots/a\tb', 'slots/a\rb',
+             'slots/a\\b', 'slots/-x', 'slots/*', 'slots/\udcff', 'slots/\u65e5/\u672c', 'Slots/x', 'SLOTS/\u00c9', '\u017flots/x')
+
+    def seen(self, change, yes, old=None):
+        old = old or self.team
+        plain = self.made([old], change)
+        self.asked(old, plain, plain, 'lots')
+        self.fine(old, self.made([old], change, f'work\n\n{yes}'))
+
+    def test_every_kind_of_change_to_a_control_file_needs_its_yes(self):
+        for kind, change in self.KINDS.items():
+            with self.subTest(kind):
+                self.seen(change, self.slots)
+        linked = self.made([self.team], {'slots/x': ('120000', '../notes/n.md')})
+        for kind, change in {'another target': {'slots/x': ('120000', '../notes/o.md')}, 'a file again': {'slots/x': 'x\n'}}.items():
+            with self.subTest(kind):
+                self.seen(change, self.slots, linked)
+
+    def test_a_folder_that_was_not_there_is_seen_as_a_link(self):
+        for folder in ('findings', 'Findings', '\ufb01ndings', '.claude/hooks', '.claude/hoo\u212as', '.claude/agents'):
+            with self.subTest(folder):
+                commit = self.made([self.team], {folder: ('120000', 'notes')})
+                self.asked(self.team, commit, commit, folder)
+
+    def test_a_control_file_is_seen_whatever_its_name_and_whatever_git_is_set_to(self):
+        settings = {'GIT_CONFIG_COUNT': '3', 'GIT_CONFIG_KEY_0': 'core.quotePath', 'GIT_CONFIG_KEY_1': 'diff.renames', 'GIT_CONFIG_VALUE_1': 'copies',
+                    'GIT_CONFIG_KEY_2': 'diff.relative', 'GIT_CONFIG_VALUE_2': 'true'}
+        for name in self.NAMES:
+            with self.subTest(ascii(name)):
+                self.seen({name: 'new\n'}, self.slots)
+        for quoted in ('true', 'false'):
+            with self.subTest(quoted=quoted), mock.patch.dict(os.environ, {**settings, 'GIT_CONFIG_VALUE_0': quoted}):
+                self.seen({'slots/\u00e9': 'new\n'}, self.slots)
+
+    def test_a_file_added_to_the_list_of_control_files_is_seen(self):
+        with mock.patch.object(approval, 'CONTROL_FILES', (*approval.CONTROL_FILES, 'AGENTS.md', 'Rules/CLAUDE.md')):
+            for name in ('AGENTS.md', 'agents.md', 'Rules/CLAUDE.md', 'rules/claude.md', 'Rules', 'rules'):
+                with self.subTest(name):
+                    commit = self.made([self.team], {name: 'new\n'})
+                    self.asked(self.team, commit, commit, name)
+
+    def test_a_file_the_disk_keeps_apart_from_a_control_file_is_ordinary(self):
+        for name in ('slots-old/x', 'docs/slots/x', '\uff53lots/x', 'slo\u200cts/x', 'sl\u00f3ts/x',
+                     'slots ', 'workspace.yaml\n', 'memory/n.md', '.claude/notes'):
+            with self.subTest(ascii(name)):
+                self.fine(self.team, self.made([self.team], {name: 'new\n'}))
+
+    def test_a_link_in_place_of_a_folder_above_control_files_is_approved_by_the_commits_name(self):
+        for folder in ('.claude', 'memory', 'memory/shared', '.trampo', '.claude/skills', '.agents', '.CLAUDE'):
+            with self.subTest(folder):
+                commit = self.made([self.team], {folder: ('120000', 'notes')}, f'link\n\n{self.slots}')
+                self.asked(self.team, commit, commit, folder)
+                self.assertIn('prepush.py adopt', ' '.join(self.problems(self.team, commit)))
+        self.unchecked()
+        commit = self.made([self.team], {'.agents': ('120000', 'notes')})
+        testenv.sh(self.ws, 'git', 'reset', '-q', '--hard', commit)
+        self.approve(commit[:8], text=f'Yes, I approve commit {commit[:8]}.', gate='control commit', commit=commit)
+        self.passes()
+
+    def test_a_claim_in_a_memory_file_is_read_whatever_the_files_name(self):
+        for name in ('memory/\u00e9.md', 'memory/e\u0301.md', 'memory/a "b".md'):
+            with self.subTest(ascii(name)):
+                commit = self.made([self.team], {name: '## The export job is enabled\n\nIt runs.\n'})
+                self.assertIn('claims live state', ' '.join(self.problems(self.team, commit)))
+
+
+class HonestMerges(HistoryWorld):
+    """A merge asks nothing again for what either side's own commits already answered for."""
+
+    def setUp(self):
+        super().setUp()
+        self.newer = self.version([self.team], 1, self.yeses[0])
+        self.work = self.made([self.team], {'notes/w.md': 'w\n'})
+
+    def test_the_teams_change_comes_into_a_work_branch_in_either_order(self):
+        self.fine(self.newer, self.version([self.work, self.newer], 1))
+        self.fine(self.newer, self.made([self.newer, self.work], {'notes/w.md': 'w\n'}))
+
+    def test_a_work_branch_with_its_own_approved_change_to_another_file(self):
+        work = self.made([self.work], {'slots/x': 'mine\n'}, self.slots)
+        self.fine(self.newer, self.version([work, self.newer], 1))
+        self.fine(self.newer, self.made([self.newer, work], {'slots/x': 'mine\n'}))
+
+    def test_a_work_branch_that_takes_the_team_branch_again_and_again(self):
+        merged = self.version([self.work, self.newer], 1)
+        newest = self.version([self.newer], 2, self.yeses[1])
+        self.fine(newest, self.version([self.made([merged], {'notes/w.md': 'v\n'}), newest], 2))
+
+    def test_two_branches_that_took_each_other(self):
+        here, there = self.version([self.work, self.newer], 1), self.made([self.newer, self.work], {'notes/w.md': 'w\n'})
+        newest = self.version([there], 2, self.yeses[1])
+        self.fine(newest, self.version([self.made([here], {'notes/w.md': 'v\n'}), newest], 2))
+        self.fine(newest, self.made([newest, self.made([here], {'notes/v.md': 'v\n'})], {'notes/v.md': 'v\n'}))
+
+    def test_three_branches_in_one_merge(self):
+        other = self.made([self.team], {'slots/x': 'mine\n'}, self.slots)
+        self.fine(self.newer, self.made([self.newer, self.work, other], {'notes/w.md': 'w\n', 'slots/x': 'mine\n'}))
+
+    def test_a_file_the_team_deleted_or_put_back(self):
+        gone = self.made([self.team], {'slots/x': None}, self.slots)
+        self.fine(gone, self.made([self.work, gone], {'slots/x': None}))
+        back = self.version([self.newer], 0, self.yeses[1])
+        self.fine(back, self.made([self.work, back]))
+        self.fine(back, self.made([back, self.work], {'notes/w.md': 'w\n'}))
+
+    def test_a_conflict_settled_as_the_team_has_it(self):
+        work = self.version([self.work], 2, self.yeses[1])
+        self.fine(self.newer, self.version([work, self.newer], 1))
+        self.fine(self.newer, self.version([self.newer, work], 1))
+
+    def test_a_conflict_settled_as_the_team_has_it_stays_settled_when_the_team_moves_on(self):
+        work = self.version([self.work], 2, self.yeses[1])
+        merged = self.version([work, self.newer], 1)
+        newest = self.version([self.newer], 3, self.yeses[2])
+        self.fine(newest, self.version([merged, newest], 3))
+        self.fine(newest, self.version([newest, merged], 3))
+        other = self.version([self.made([work], {'notes/o.md': 'o\n'}), merged], 1)
+        self.fine(newest, self.version([other, newest], 3))
+
+    def test_a_change_the_branch_took_back_after_the_team_had_it(self):
+        work = self.version([self.work], 2, self.yeses[1])
+        notes = self.made([self.team], {'notes/t.md': 't\n'})
+        team = self.version([notes, work], 2)
+        self.fine(notes, team)
+        back = self.version([self.version([work, notes], 2)], 0, self.yeses[2])
+        self.fine(team, self.version([team, back], 0))
+        self.fine(team, self.version([back, team], 0))
+
+    def test_a_change_one_branch_withdrew_and_another_replaced(self):
+        withdrawn = self.version([self.version([self.work], 2, self.yeses[1])], 0, self.yeses[2])
+        other = self.version([self.made([self.team], {'notes/o.md': 'o\n'})], 3, self.yeses[3])
+        team = self.made([self.team], {'notes/t.md': 't\n'})
+        self.fine(self.newer, self.version([withdrawn, self.newer], 1))
+        self.fine(team, self.version([team, self.version([withdrawn, other], 3)], 3))
+        self.fine(team, self.version([team, self.version([other, withdrawn], 3)], 3))
+
+    def test_a_merged_branch_that_never_held_the_file(self):
+        library = self.made([], {'lib/a': 'a\n'}, 'library')
+        self.fine(self.team, self.made([self.team, library], {'lib/a': 'a\n'}))
+        added = self.made([self.team], {'slots/new': 'x\n'}, self.slots)
+        self.fine(self.team, self.made([added, library], {'lib/a': 'a\n'}))
+
+
+class MergesThatDecide(HistoryWorld):
+    """A merge whose own version of a control file no yes stands for."""
+
+    def setUp(self):
+        super().setUp()
+        self.newer = self.version([self.team], 1, self.yeses[0])
+        self.work = self.made([self.team], {'notes/w.md': 'w\n'})
+
+    def answers(self, parents, version, yes):
+        merge = self.version(parents, version)
+        self.asked(self.newer, merge, merge, 'workspace.yaml')
+        self.fine(self.newer, self.version(parents, version, f'merge\n\n{yes}'))
+
+    def test_a_merge_that_undoes_the_teams_change(self):
+        self.answers([self.work, self.newer], 0, self.yeses[1])
+        self.answers([self.newer, self.team], 0, self.yeses[1])
+        self.answers([self.work, self.newer, self.made([self.team], {'notes/o.md': 'o\n'})], 0, self.yeses[1])
+
+    def test_an_undone_change_is_seen_under_a_later_commit_with_a_yes_for_the_file(self):
+        merge = self.version([self.work, self.newer], 0)
+        self.asked(self.newer, self.version([merge], 2, self.yeses[1]), merge, 'workspace.yaml')
+
+    def test_a_conflict_settled_against_the_team_or_by_a_text_of_its_own(self):
+        work = self.version([self.work], 2, self.yeses[1])
+        self.answers([work, self.newer], 2, self.yeses[2])
+        self.answers([work, self.newer], 3, self.yeses[2])
+
+    def test_a_merge_that_is_refused_can_be_approved_by_its_name(self):
+        self.unchecked()
+        merge = self.version([self.version([self.work], 2, self.yeses[1]), self.version([self.team], 1, self.yeses[0])], 2)
+        self.assertEqual(prepush.control_changes(self.ws, merge), ['workspace.yaml'])
+        testenv.sh(self.ws, 'git', 'reset', '-q', '--hard', merge)
+        self.refused(f'merge commit {merge[:10]}')
+        self.approve(merge[:8], text=f'Yes, I approve commit {merge[:8]}.', gate='control commit', commit=merge)
+        self.passes()
+
+    def test_a_merge_that_brings_back_a_file_the_team_deleted(self):
+        gone = self.made([self.team], {'slots/x': None}, self.slots)
+        merge = self.made([self.work, gone])
+        self.asked(gone, merge, merge, 'slots/x')
+
+    def test_a_put_back_version_dropped_between_branches_that_took_each_other(self):
+        here, there = self.version([self.work, self.newer], 1), self.made([self.newer, self.work], {'notes/w.md': 'w\n'})
+        back = self.version([there], 0, self.yeses[1])
+        merge = self.version([here, back], 1)
+        self.asked(back, merge, merge, 'workspace.yaml')
+        self.fine(back, self.version([here, back], 0))
+
+    def crossed(self):
+        """The team took the branch's version and took it out again; the branch, which took the team before that, edits it once more."""
+        work = self.version([self.team], 1, self.yeses[0])
+        notes = self.made([self.team], {'notes/t.md': 't\n'})
+        out = self.version([self.version([notes, work], 1)], 0, self.yeses[1])
+        return out, self.version([self.version([work, notes], 1)], 2, self.yeses[2])
+
+    def test_an_approver_the_team_removed_does_not_come_back_with_an_edit_approved_elsewhere(self):
+        out, edited = self.crossed()
+        for parents in ([edited, out], [out, edited]):
+            merge = self.version(parents, 2)
+            self.asked(out, merge, merge, 'workspace.yaml')
+            self.fine(out, self.version(parents, 0))
+        self.assertIn("without the team's own change", ' '.join(self.problems(out, edited)))
+
+    def test_a_change_the_team_made_and_took_back_counts_though_git_does_not_see_it(self):
+        back = self.version([self.newer], 0, self.yeses[1])
+        edited = self.version([self.work], 2, self.yeses[2])
+        for parents in ([edited, back], [back, edited]):
+            merge = self.version(parents, 2)
+            self.asked(back, merge, merge, 'workspace.yaml')
+
+    def test_the_teams_older_version_is_no_way_to_settle_a_merge(self):
+        work = self.version([self.team], 2, self.yeses[1])
+        team = self.version([self.newer, work], 1)
+        for tip in (team, self.made([team], {'notes/t.md': 't\n'})):
+            merge = self.version([tip, self.made([work], {'notes/o.md': 'o\n'})], 2)
+            self.asked(team, merge, merge, 'workspace.yaml')
+
+    def test_a_removal_settled_by_a_merge_with_a_yes_counts_as_the_teams_last_change(self):
+        kept = self.version([self.version([self.team], 2, self.yeses[1]), self.newer], 1, f'merge\n\n{self.yeses[2]}')
+        edited = self.version([self.newer], 2, self.yeses[3])
+        merge = self.version([kept, edited], 2)
+        self.asked(kept, merge, merge, 'workspace.yaml')
+
+    def test_a_refused_merge_names_the_two_ways_on(self):
+        merge = self.version([self.version([self.work], 2, self.yeses[1]), self.newer], 3)
+        said = ' '.join(self.problems(self.newer, merge))
+        self.assertIn('Approved-by', said)
+        self.assertIn(f'Yes, I approve commit {merge[:10]}', said)
+        self.assertIn('prepush.py adopt', said)
+
+
+class GeneratedHistories(HistoryWorld):
+    """Random histories of a team and two work branches, compared with a plain model of what the check promises."""
+    FILES = ('slots/a', 'slots/b')
+    # kept from longer runs: a check that looks only at the point where two branches split answers these wrongly
+    PUT_BACK = (40057, 40127, 40141, 40154, 40155)
+    HONEST = (50047, 50054, 50099, 50134, 50137)
+
+    def test_no_older_version_comes_back_unasked(self):
+        for seed in self.PUT_BACK:
+            with self.subTest(seed=seed):
+                self.assertEqual(Story(self, seed, honest=False).wrong(), [])
+
+    def test_the_merges_git_makes_and_the_ones_settled_the_teams_way_pass(self):
+        for seed in self.HONEST:
+            with self.subTest(seed=seed):
+                self.assertEqual(Story(self, seed, honest=True).wrong(), [])
+
+
+class Story:
+    """Commits held in memory as (parents, files, yes), written to git at once, and the pushes the team saw."""
+
+    def __init__(self, world, seed, honest):
+        self.world, self.random, self.honest = world, random.Random(f'{seed} {honest}'), honest
+        self.commits, self.past, self.pushes, self.branches, self.merges = [], [], [], [], []
+        first = self.add([], dict.fromkeys(GeneratedHistories.FILES, 'first'), yes=True)
+        self.shared, self.tips = first, {'team': first, 'one': first, 'two': first}
+        for _ in range(self.random.randint(6, 14)):
+            self.step()
+        other = self.random.choice(('one', 'two'))
+        self.join('team', self.tips[other], other)
+        self.share()
+
+    def add(self, parents, files, yes=False):
+        self.commits.append((parents, files, yes))
+        self.past.append(functools.reduce(operator.or_, (self.past[p] for p in parents), 1 << len(self.past)))
+        return len(self.commits) - 1
+
+    def files(self, commit):
+        return self.commits[commit][1]
+
+    def step(self):
+        who, chance = self.random.choice(('team', 'one', 'two')), self.random.random()
+        if chance < 0.45:
+            self.edit(who)
+        elif chance < 0.55:
+            self.tips[who] = self.add([self.tips[who]], {**self.files(self.tips[who]), f'notes/{len(self.commits)}': 'n'})
+        else:
+            other = self.random.choice([other for other in self.tips if other != who])
+            self.join(who, self.tips[other] if self.random.random() < 0.5 else self.earlier(other), other)
+        if who == 'team':
+            self.share()
+        elif (self.shared, self.tips[who]) not in self.branches:
+            self.branches.append((self.shared, self.tips[who]))
+
+    def edit(self, who):
+        now = self.files(self.tips[who])
+        path, other = self.random.sample(GeneratedHistories.FILES, 2)
+        known = sorted({files.get(path) or '' for _, files, _ in self.commits} - {now.get(path) or ''})
+        text = self.random.choice(known) if known and self.random.random() < 0.5 else f'text {len(self.commits)}'
+        change = {path: None, other: now[path]} if now.get(path) and self.random.random() < 0.15 else {path: text or None}
+        if any(now.get(p) != t for p, t in change.items()):
+            self.tips[who] = self.add([self.tips[who]], {**now, **change}, yes=self.honest or self.random.random() < 0.95)
+
+    def earlier(self, who):
+        parents = self.commits[self.tips[who]][0]
+        return parents[0] if parents else self.tips[who]
+
+    def join(self, who, there, other):
+        here = self.tips[who]
+        if self.past[here] >> there & 1:
+            return
+        merged, conflicts = self.merged(here, there)
+        team = {'team': here, other: here}.get(who, there if other == 'team' else None)
+        yes = False
+        for path in conflicts if self.honest else GeneratedHistories.FILES:
+            sides = [self.files(here).get(path), self.files(there).get(path)]
+            if self.honest:
+                own = team is None or self.random.random() < 0.3
+                yes = yes or own
+                merged[path] = self.random.choice(sides) if own else self.files(team).get(path)
+            elif path in conflicts or self.random.random() < 0.3:
+                merged[path] = self.random.choice(sides)
+        yes = yes or not self.honest and self.random.random() < 0.15
+        self.tips[who] = self.add([here, there], merged, yes)
+        self.merges.append((here, there, self.merged(here, there)))
+
+    def bases(self, a, b):
+        common = self.past[a] & self.past[b]
+        shared = [c for c in range(len(self.commits)) if common >> c & 1]
+        return [c for c in shared if not any(c != d and self.past[d] >> c & 1 for d in shared)]
+
+    def merged(self, a, b):
+        """What git makes of the two, whole files at a time: the files, and the paths left in conflict."""
+        size = len(self.commits), len(self.past)
+        base, *more = self.bases(a, b)
+        for other in more:
+            files, _ = self.merged(base, other)
+            base = self.add([base, other], files)
+        old, ours, theirs = self.files(base), self.files(a), self.files(b)
+        out, conflicts = {}, []
+        for path in sorted({*old, *ours, *theirs}):
+            was, x, y = old.get(path), ours.get(path), theirs.get(path)
+            if x != y and was not in (x, y):
+                conflicts.append(path)
+            out[path] = y if x == was else x if y in (was, x) else f'conflict {x} {y}'
+        del self.commits[size[0]:], self.past[size[1]:]
+        return out, conflicts
+
+    def share(self):
+        if self.tips['team'] != self.shared:
+            self.pushes.append((self.shared, self.tips['team']))
+            self.shared = self.tips['team']
+
+    def wrote(self, commit, path):
+        parents, files, yes = self.commits[commit]
+        return yes and (len(parents) > 1 or all(self.files(p).get(path) != files.get(path) for p in parents))
+
+    def unsafe(self, upto):
+        """The files the last of these pushes sets to a text nobody approved after the team's last change to them."""
+        out = []
+        old, new = self.pushes[upto]
+        for path in GeneratedHistories.FILES:
+            text = self.files(new).get(path)
+            if text == self.files(old).get(path):
+                continue
+            since = [(a, b) for a, b in self.pushes[:upto] if self.files(a).get(path) != self.files(b).get(path)]
+            last = [c for c in range(len(self.commits)) if self.files(c).get(path) == self.files(old).get(path) and self.wrote(c, path)
+                    and (self.past[since[-1][1]] & ~self.past[since[-1][0]] if since else self.past[0]) >> c & 1]
+            pushed = self.past[new] & ~self.past[old]
+            if not any(pushed >> c & 1 and self.files(c).get(path) == text and self.wrote(c, path) and any(self.past[c] >> k & 1 for k in last)
+                       for c in range(len(self.commits))):
+                out.append(path)
+        return out
+
+    def write(self, again=()):
+        """The git commit of each commit in memory; the ones in `again` get another message, so another id."""
+        lines = []
+        for n, (parents, files, yes) in enumerate(self.commits):
+            text = ('work again' if n in again else 'work') + (f'\n\nApproved-by: Robin Vale {self.ref(n)}' if yes else '')
+            lines += ['commit refs/heads/story', f'mark :{n + 1}', f'committer Robin <robin@example.invalid> {1767600000 + n} +0000',
+                      f'data {len(text)}', text, f'from {self.world.team if not parents else f":{parents[0] + 1}"}',
+                      *(f'merge :{p + 1}' for p in parents[1:]), 'D slots', 'D notes']
+            for path, held in files.items():
+                if held is not None:
+                    lines += [f'M 100644 inline {path}', f'data {len(held) + 1}', held, '']
+        marks = Path(self.world.tmp.name) / 'marks'
+        self.world.git('fast-import', '--quiet', '--force', f'--export-marks={marks}', data='\n'.join([*lines, '']).encode())
+        held = dict(line.split() for line in marks.read_text().splitlines())
+        return [held[f':{n + 1}'] for n in range(len(self.commits))]
+
+    @staticmethod
+    def ref(n):
+        return f'story-{n:06d}'
+
+    def ledger(self):
+        return {self.ref(n): {'gate': 'control file', 'by': 'Robin Vale', 'via': 'typed', 'key': 'slots/', 'msg_sha': f'{n}', 'msg_at': f'{n}'}
+                for n in range(len(self.commits))}
+
+    @contextlib.contextmanager
+    def trusted(self):
+        """The yeses of the story stand beside the ones a pushed ledger holds, and only the control files are judged."""
+        ledger, read = self.ledger(), prepush.records
+        with mock.patch.object(prepush, 'records', lambda ws, tip: {**ledger, **read(ws, tip)}), \
+                mock.patch.object(prepush, 'unproven', lambda *a: None), mock.patch.object(prepush, 'records_check', lambda *a: []):
+            yield
+
+    def answers(self):
+        """[(whether the check let it through, the files the model calls unsafe)] for each push, up to the first refusal."""
+        ids, out = self.write(), []
+        with self.trusted():
+            for n, (old, new) in enumerate(self.pushes):
+                said = prepush.problems(self.world.ws, ids[old], ids[new])
+                out.append((not said, self.unsafe(n)))
+                if said:
+                    break
+        return out
+
+    def ways(self):
+        """[(push, 'passes' or where its refusal led)] for each refused push, the ones a work branch could make at any step included."""
+        merges, pushes = {}, self.pushes + self.branches
+        for old, new in pushes:
+            if not self.past[new] >> old & 1:
+                files, conflicts = self.merged(new, old)
+                files.update({path: self.files(self.random.choice((old, new))).get(path) for path in conflicts})
+                merges[old, new] = self.add([new, old], files)
+        ids, out = self.write(), []
+        with self.trusted():
+            for old, new in pushes:
+                said = prepush.problems(self.world.ws, ids[old], ids[new])
+                if said:
+                    out.append(((old, new), self.follow(ids, old, new, said, merges)))
+        return out
+
+    def follow(self, ids, old, new, said, merges):
+        """Do what each refusal says, up to four times over, and end with 'passes' or with what went wrong."""
+        world, tip, named = self.world, ids[new], set()
+        world.forget()
+        world.git('update-ref', common.team_ref(world.ws), ids[old])
+        for _ in range(4):
+            world.git('update-ref', 'refs/heads/main', tip)
+            if any('merge the team branch' in line for line in said):
+                if self.past[new] >> old & 1:
+                    return f'already up to date: {said}'
+                new = merges[old, new]
+            elif not all(re.search(YES, line) for line in said):
+                return f'no way out: {said}'
+            for sentence, name in sum((re.findall(YES, line) for line in said), []):
+                why = world.adopt(('human', sentence), commit=name)
+                if why:
+                    return f'the gate hook refuses the yes: {why} after {said}'
+                named.add(next(n for n, one in enumerate(ids) if one.startswith(name)))
+            tip = self.shared_ledger(ids[new])
+            said = prepush.problems(world.ws, ids[old], tip)
+            if not said:
+                return 'passes' if not named or self.closed(old, new, named) else f'the yes for {named} opens a push of other commits'
+        return f'still refused: {said}'
+
+    def shared_ledger(self, tip):
+        rel = f'telemetry/events/{self.world.sid}.jsonl'
+        return self.world.made([tip], {rel: Path(self.world.ws, rel).read_text()}, 'ledger')
+
+    def closed(self, old, new, named):
+        """Whether the same push is refused with the same ledger when each approved commit is another one that reads alike."""
+        ids = self.write(again=named)
+        return bool(prepush.problems(self.world.ws, ids[old], self.shared_ledger(ids[new])))
+
+    def wrong(self):
+        return [(n, passed, unsafe) for n, (passed, unsafe) in enumerate(self.answers()) if (passed if unsafe else self.honest and not passed)]
 
 
 class YesOfTheGateHook(CopiedYesWorld):
@@ -845,6 +1420,119 @@ class AdoptedCommit(Case):
                                           'key': self.short, 'commit': self.full, 'sitting': self.sitting,
                                           'msg_sha': approval.sha('yes, I approve it')})
         self.assertNotEqual(self.share().returncode, 0)
+
+
+class SessionWorld(HistoryWorld):
+    """A history beside an open session, where an approver can type a yes that names a commit."""
+    adopt, share = AdoptedCommit.adopt, AdoptedCommit.share
+
+    def setUp(self):
+        import event
+        super().setUp()
+        self.sitting = f'{Path(self.tmp.name).name}-adopt'
+        with contextlib.redirect_stdout(io.StringIO()):
+            event.main(['open', '--ws', str(self.ws), '--kind', 'adhoc', '--subject', 'tidy-up', '--session', self.sitting])
+        self.sid = common.active(self.ws, self.sitting)[0]
+
+
+class AdoptedMerge(SessionWorld):
+    def team_has(self, commit):
+        self.at(commit)
+        self.unchecked()
+
+    def at(self, commit):
+        testenv.sh(self.ws, 'git', 'reset', '-q', '--hard', commit)
+
+    def told(self, tip, *merges):
+        """Do what the refusal of this push says, word for word: it names these merges, and the push passes."""
+        self.at(tip)
+        said = self.push().stderr
+        self.assertNotIn('merge the team branch', said)
+        self.assertNotIn('Approved-by', said)
+        self.assertIn('the team changed workspace.yaml after the yes', said)
+        self.assertEqual([name for _, name in re.findall(YES, said)], [one[:10] for one in merges or (tip,)])
+        typed = []
+        for sentence, name in re.findall(YES, said):
+            typed.append(('human', sentence))
+            self.assertIn(f'prepush.py adopt <workspace> {name}', said)
+            self.assertNotEqual(self.push().returncode, 0)
+            self.assertIsNone(self.adopt(*typed, commit=name))
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(prepush.main(['adopt', str(self.ws), name]), 0)
+        r = self.share()
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_the_yes_the_refusal_spells_out_opens_the_push_of_a_merge_the_team_overtook(self):
+        back = self.version([self.version([self.team], 1, self.yeses[0])], 0, self.yeses[1])
+        edited = self.version([self.team], 2, self.yeses[2])
+        self.team_has(back)
+        self.told(self.version([back, edited], 2))
+
+    def side_merge(self):
+        """A branch takes the team's change in, takes it back with a yes, then merges a side branch's approved edit cleanly."""
+        newer = self.version([self.team], 1, self.yeses[0])
+        back = self.version([self.version([self.made([self.team], {'notes/w.md': 'w\n'}), newer], 1)], 0, self.yeses[1])
+        self.team_has(newer)
+        return newer, self.version([back, self.version([self.team], 2, self.yeses[2])], 2)
+
+    def test_a_push_that_holds_the_teams_tip_is_told_the_merge_to_approve_and_not_to_merge_again(self):
+        self.told(self.side_merge()[1])
+
+    def test_a_merge_later_than_the_one_that_brought_the_version_in_is_not_named(self):
+        _, side = self.side_merge()
+        other = self.made([self.team], {'notes/o.md': 'o\n'})
+        self.told(self.made([self.made([side, other], {'notes/o.md': 'o\n'})], {'notes/v.md': 'v\n'}), side)
+
+    def test_two_merges_are_named_when_the_push_takes_both(self):
+        newer = self.version([self.team], 1, self.yeses[0])
+        back = self.version([newer], 0, self.yeses[1])
+        edited = self.version([self.team], 2, self.yeses[2])
+        self.team_has(newer)
+        first = self.version([back, edited], 2)
+        second = self.version([first, self.version([edited], 3, self.yeses[3])], 3)
+        self.told(second, first, second)
+
+    def test_the_gate_hook_takes_the_yes_the_push_check_asks_for_once_the_team_pushed_again(self):
+        newer, side = self.side_merge()
+        newest = self.made([newer], {'notes/t.md': 't\n'})
+        self.team_has(newest)
+        self.told(self.version([side, newest], 2, **{'notes/t.md': 't\n'}))
+
+    def test_the_gate_hook_asks_no_yes_for_a_merge_the_push_check_lets_through(self):
+        newer, _ = self.side_merge()
+        self.at(self.version([self.made([self.team], {'notes/w.md': 'w\n'}), newer], 1))
+        self.short = testenv.sh(self.ws, 'git', 'rev-parse', 'HEAD')[:10]
+        self.assertIn('changes no control file', self.adopt(('human', f'Yes, I approve commit {self.short}.')))
+
+
+class WaysOut(SessionWorld):
+    """Every refusal in random histories is followed to the letter, and the push passes."""
+    # (seed, honest), from a search of 60,000 histories for pushes that hold the team's last commit already
+    HELD = ((61030, True), (63732, False), (65914, True))
+    REMOVED = ((62721, True), (77119, False), (40000, False))
+
+    def setUp(self):
+        super().setUp()
+        self.ledger = self.ws / f'telemetry/events/{self.sid}.jsonl'
+        self.opened = self.ledger.read_text()
+
+    def forget(self):
+        self.ledger.write_text(self.opened)
+
+    def walk(self, histories):
+        told, line = [], prepush.way_out
+        with mock.patch.object(prepush, 'way_out', lambda *a: told.append(line(*a)) or told[-1]):
+            for seed, honest in histories:
+                with self.subTest(seed=seed, honest=honest):
+                    self.assertEqual([one for one in Story(self, seed, honest).ways() if one[1] != 'passes'], [])
+        for words in ('merge the team branch', 'The version came in with merge commit', 'the team changed slots/'):
+            self.assertTrue(any(words in one for one in told), words)
+
+    def test_what_a_refusal_says_opens_the_push(self):
+        self.walk(self.HELD)
+
+    def test_what_a_refusal_says_opens_the_push_of_a_removed_file(self):
+        self.walk(self.REMOVED)
 
 
 class MachineWideHooksWorld(unittest.TestCase):
