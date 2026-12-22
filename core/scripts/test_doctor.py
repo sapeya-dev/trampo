@@ -104,6 +104,12 @@ class Basics(Case):
         self.assertIn_any('memory.md has', warns)
         self.assertIn_any('memory/shared/unlisted.md is in no index', warns)
 
+    def test_settings_too_long_to_read_beside_another_file_warn(self):
+        f = self.ws / 'workspace.yaml'
+        self.assertNotIn('over the', ' '.join(doctor.check(self.ws)[1]))
+        f.write_text(f.read_text() + '# x\n' * doctor.common.SETTINGS_CAP)
+        self.assertIn(f'over the {doctor.common.SETTINGS_CAP}', ' '.join(doctor.check(self.ws)[1]))
+
     def test_a_claim_about_live_state_needs_its_stamp(self):
         self.put('memory/shared/tools.md', '## The night export is disabled (2026-01-05, billing-export)\n\nOff.\n**How to apply:** ask.\n')
         self.assertIn_any('claims live state', self.check()[0])

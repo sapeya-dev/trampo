@@ -6,6 +6,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -606,3 +607,221 @@ class RefusedWorktree(Case):
         self.assertEqual(code, 2, text)
         self.assertIn('already waiting', text)
         self.assertTrue(kept.is_dir())
+
+
+class Names(Case):
+    AWKWARD = ('notes/ação.md', 'notes/two words.md', ' edge spaces ', 'notes/"quoted" \'name\'.md', 'notes/a\ttab.md',
+               'notes/line\nbreak.md', '-dash.md', 'notes/back\\slash.md', '[n]otes.md', ':(top)magic.md', 'notes/plain.md')
+    SYNC_LIMIT = 60
+
+    def sync(self, *mode):
+        def late(*_):
+            raise AssertionError(f'the sync did not end in {self.SYNC_LIMIT} s')
+        before = signal.signal(signal.SIGALRM, late)
+        signal.alarm(self.SYNC_LIMIT)
+        try:
+            return super().sync(*mode)
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, before)
+
+    def record(self, repo, message):
+        testenv.sh(repo, 'git', 'add', '-A')
+        testenv.sh(repo, 'git', 'commit', '-q', '-m', message)
+
+    def write(self, repo, name, data):
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_bytes(data)
+
+    def on_origin(self, name):
+        r = subprocess.run(['git', '-C', str(self.origin), 'cat-file', 'blob', f'main:{name}'], capture_output=True)
+        return r.stdout if r.returncode == 0 else None
+
+    def both_hold(self, name, data):
+        self.assertEqual(self.on_origin(name), data)
+        self.assertEqual((self.ws / name).read_bytes() if (self.ws / name).exists() else None, data)
+
+    def sent(self, message):
+        code, text = self.sync()
+        self.assertEqual(code, 0, text)
+        self.assertTrue(self.level(), text)
+        self.assertIn(message, testenv.sh(self.ws, 'git', 'log', '--format=%s').splitlines())
+
+    def shared(self, files):
+        for name, data in files.items():
+            self.write(self.ws, name, data)
+        self.record(self.ws, 'shared before')
+        self.assertEqual(self.sync()[0], 0)
+        testenv.sh(self.other, 'git', 'pull', '-q')
+
+    def push_theirs(self, message):
+        self.record(self.other, message)
+        testenv.sh(self.other, 'git', 'push', '-q')
+
+    def lives_through_every_change(self, name):
+        moved = f'{name} moved'
+        for step in ('add', 'edit', 'rename', 'delete'):
+            message = f'{step} {self.AWKWARD.index(name) if name in self.AWKWARD else "raw"}'
+            self.theirs(f'theirs before {message}', **{'theirs.md': f'{message}\n'})
+            if step == 'add':
+                self.write(self.ws, name, b'one\n')
+            elif step == 'edit':
+                self.write(self.ws, name, b'one\ntwo\n')
+            elif step == 'rename':
+                (self.ws / name).rename(self.ws / moved)
+            else:
+                (self.ws / moved).unlink()
+            self.record(self.ws, message)
+            self.sent(message)
+            self.both_hold(name, {'add': b'one\n', 'edit': b'one\ntwo\n'}.get(step))
+            self.both_hold(moved, b'one\ntwo\n' if step == 'rename' else None)
+
+    def test_a_commit_is_replayed_whatever_its_only_file_is_named(self):
+        for name in self.AWKWARD:
+            with self.subTest(name=name):
+                self.lives_through_every_change(name)
+
+    def test_a_commit_whose_only_file_has_a_name_that_is_not_utf8_is_replayed(self):
+        name = os.fsdecode(b'notes/\xff.md')
+        try:
+            self.write(self.ws, name, b'')
+        except OSError:
+            self.skipTest('this file system takes UTF-8 names only')
+        self.lives_through_every_change(name)
+
+    def test_changes_origin_holds_squashed_and_in_other_context_are_not_sent_again(self):
+        for name in self.AWKWARD:
+            with self.subTest(name=name):
+                old, gone = f'{name} old', f'{name} gone'
+                self.shared({name: b'one\n', old: b'old\n', gone: b'gone\n'})
+                self.write(self.other, name, b'zero\none\ntwo\n')
+                (self.other / old).rename(self.other / f'{name} new')
+                (self.other / gone).unlink()
+                self.push_theirs('squashed')
+                self.write(self.ws, name, b'one\ntwo\n')
+                self.record(self.ws, 'edit')
+                (self.ws / old).rename(self.ws / f'{name} new')
+                self.record(self.ws, 'rename')
+                (self.ws / gone).unlink()
+                self.record(self.ws, 'delete')
+                before = self.rev('refs/heads/main', self.origin)
+                code, text = self.sync()
+                self.assertEqual(code, 0, text)
+                self.assertNotIn('replaying', text)
+                self.assertEqual(self.rev('refs/heads/main', self.origin), before)
+                self.assertTrue(self.level())
+                self.both_hold(name, b'zero\none\ntwo\n')
+
+    def test_a_commit_cherry_picked_onto_origin_is_not_sent_again(self):
+        for name in self.AWKWARD:
+            with self.subTest(name=name):
+                self.write(self.ws, name, b'one\n')
+                self.record(self.ws, 'mine')
+                self.theirs('theirs first', **{'theirs.md': f'{self.AWKWARD.index(name)}\n'})
+                testenv.sh(self.other, 'git', 'fetch', '-q', str(self.ws), 'main')
+                testenv.sh(self.other, 'git', 'cherry-pick', 'FETCH_HEAD')
+                testenv.sh(self.other, 'git', 'push', '-q')
+                before = self.rev('refs/heads/main', self.origin)
+                code, text = self.sync()
+                self.assertEqual(code, 0, text)
+                self.assertNotIn('replaying', text)
+                self.assertEqual(self.rev('HEAD'), before)
+                self.assertEqual(self.rev('refs/heads/main', self.origin), before)
+
+    def test_a_change_that_shows_no_plain_added_line_is_still_replayed(self):
+        self.shared({'image.bin': b'\0one\n', 'list.md': b'one\n', 'tool.sh': b'one\n', 'was.md': b'same\n', 'empty.md': b''})
+        self.write(self.other, 'is.md', b'same\n')
+        self.push_theirs('a copy under the new name')
+        changes = {
+            'binary': lambda: self.write(self.ws, 'image.bin', b'\0two\n'),
+            'plus signs': lambda: self.write(self.ws, 'list.md', b'one\n++ two\n'),
+            'mode': lambda: (self.ws / 'tool.sh').chmod(0o755),
+            'rename': lambda: (self.ws / 'was.md').rename(self.ws / 'is.md'),
+            'empty file deleted': lambda: (self.ws / 'empty.md').unlink(),
+        }
+        for message, change in changes.items():
+            with self.subTest(message):
+                self.theirs(f'theirs before {message}', **{'theirs.md': f'{message}\n'})
+                change()
+                self.record(self.ws, message)
+                self.sent(message)
+        self.both_hold('image.bin', b'\0two\n')
+        self.both_hold('list.md', b'one\n++ two\n')
+        self.both_hold('was.md', None)
+        self.both_hold('empty.md', None)
+        self.assertTrue(testenv.sh(self.origin, 'git', 'ls-tree', 'main', 'tool.sh').startswith('100755'))
+
+    def test_a_persons_colour_setting_does_not_hide_a_change(self):
+        testenv.sh(self.ws, 'git', 'config', 'color.ui', 'always')
+        self.theirs('theirs', **{'theirs.md': 'theirs\n'})
+        self.commit(self.ws, 'mine', **{'notes.md': 'one\ntwo\n'})
+        self.sent('mine')
+        self.both_hold('notes.md', b'one\ntwo\n')
+
+    def test_a_commit_that_cannot_be_checked_is_not_held(self):
+        self.theirs('theirs', **{'notes.md': 'zero\none\ntwo\n'})
+        self.commit(self.ws, 'mine', **{'notes.md': 'one\ntwo\n'})
+        testenv.sh(self.ws, 'git', 'fetch', '-q')
+        s, real = sync.Sync(self.ws), sync.git
+        self.assertTrue(s.held_on_origin('HEAD'))
+        for broken in ('diff-tree', 'ls-tree', 'cat-file', 'diff'):
+            def git(cwd, *args, broken=broken):
+                return subprocess.CompletedProcess(args, 128, b'', b'') if broken in args else real(cwd, *args)
+            with self.subTest(broken), unittest.mock.patch.object(sync, 'git', git):
+                self.assertFalse(s.held_on_origin('HEAD'))
+
+    def test_two_writers_of_one_ledger_with_such_a_name_both_keep_their_lines(self):
+        for n, name in enumerate(('telemetry/events/ação.jsonl', 'telemetry/events/[s]1.jsonl', 'telemetry/events/a\nb.jsonl')):
+            with self.subTest(name=name):
+                self.shared({name: b'{"n": 1}\n'})
+                self.write(self.other, name, b'{"n": 1}\n{"n": 2}\n')
+                self.push_theirs('theirs')
+                self.write(self.ws, name, b'{"n": 1}\n{"n": 3}\n')
+                self.record(self.ws, f'mine {n}')
+                self.sent(f'mine {n}')
+                self.both_hold(name, b'{"n": 1}\n{"n": 2}\n{"n": 3}\n')
+
+    def test_a_merged_ledger_git_did_not_take_waits_for_a_person(self):
+        ledger, real = 'telemetry/events/s1.jsonl', sync.git
+        self.theirs('theirs', **{ledger: '{"n": 1}\n{"n": 2}\n'})
+        self.commit(self.ws, 'mine', **{ledger: '{"n": 1}\n{"n": 3}\n'})
+
+        def git(cwd, *args):
+            return subprocess.CompletedProcess(args, 0, b'', b'') if 'add' in args and ledger in args else real(cwd, *args)
+        with unittest.mock.patch.object(sync, 'git', git), unittest.mock.patch.object(self, 'SYNC_LIMIT', 20):
+            code, text = self.sync()
+        self.assertEqual(code, 2, text)
+        self.assertIn(f'conflicted: {ledger}', text)
+
+    def test_an_uncommitted_ledger_with_such_a_name_is_carried_across_the_move(self):
+        name = 'telemetry/events/ação.jsonl'
+        self.shared({name: b'{"n": 1}\n'})
+        self.write(self.other, name, b'{"n": 1}\n{"n": 2}\n')
+        self.push_theirs('theirs')
+        self.write(self.ws, name, b'{"n": 1}\n{"n": 3}\n')
+        code, text = self.sync()
+        self.assertEqual(code, 0, text)
+        self.assertEqual((self.ws / name).read_bytes(), b'{"n": 1}\n{"n": 2}\n{"n": 3}\n')
+
+    def test_a_name_that_reads_as_a_pattern_never_touches_another_files_uncommitted_work(self):
+        self.shared({'[n]otes.md': b'one\n'})
+        self.write(self.other, '[n]otes.md', b'one\ntwo\n')
+        self.push_theirs('theirs')
+        self.write(self.ws, '[n]otes.md', b'one\ntwo\n')
+        self.write(self.ws, 'notes.md', b'one\nnot committed\n')
+        code, text = self.sync()
+        self.assertEqual(code, 0, text)
+        self.assertEqual((self.ws / 'notes.md').read_bytes(), b'one\nnot committed\n')
+
+    def test_a_waiting_conflict_names_its_file_and_holds_every_file_of_the_commit(self):
+        self.shared({name: b'one\n' for name in self.AWKWARD})
+        self.theirs('theirs', **{'notes/ação.md': 'theirs\n'})
+        for name in self.AWKWARD:
+            self.write(self.ws, name, b'mine\n')
+        self.record(self.ws, 'mine')
+        code, text = self.sync()
+        self.assertEqual(code, 2, text)
+        self.assertIn('conflicted: notes/ação.md\n', text)
+        replay = Path(text.split('worktree: ')[1].split('\n')[0])
+        self.assertEqual([n for n in self.AWKWARD if not (replay / n).is_file()], [])
+        self.assertEqual(self.sync('--abort')[0], 0)

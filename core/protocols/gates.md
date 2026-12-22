@@ -53,14 +53,24 @@ Three things open a gate, and the assistant can write none of them.
    followed on the same line by the sentence that names it. It is a no when the sentence naming the subject, or the
    next sentence on its line, holds a refusal word (no, not, don't, wait, hold, stop) or a condition (if, unless,
    until, once, after, when, before, only, first, but, yet), or when the message holds a refusal of fewer than four
-   other words. A refusal about another point, in a sentence that does not name the subject, is not read. A message
-   that is neither is ignored, and the latest message that is one or the other decides, so a later no wins. When in
-   doubt it is a no. It counts only when the person at the keyboard, as the machine names them, is an approver.
-   Otherwise the assistant hands over the exact draft, says who can approve, and parks.
+   other words. A subject's own whole name that holds one of these words is not read for them, so a yes to
+   `stop-loss` can stand, unless the name is only such a word or is all the message says. A refusal about another
+   point, in a sentence that does not name the subject, is not read. A message that is neither is ignored, and the
+   latest message that is one or the other decides, so a later no wins. When in doubt it is a no. It counts only when
+   the person at the keyboard, as the machine names them, is an approver. Otherwise the assistant hands over the
+   exact draft, says who can approve, and parks.
+
+   A message typed while the assistant is working counts too, from the moment the runtime delivers it, and each message
+   counts once. The order is by when it was typed: a yes that waited in the queue does not outrank a no typed after it.
+   A yes typed during a turn must name the subject, even where a yes sent between turns may use other words, because it
+   may have been typed before the ask. A short refusal typed during a turn ("no, stop") needs no name: it holds back
+   every action whose yes is read after it, a merge too, whatever else is waiting, until a newer yes names the subject.
+   It does not take back a standing grant, or a merge yes already on record for the same head. Text queued as a shell
+   command, and a message from another agent or a notification, never counts.
 
    For a file change that waits outside the workspace the subject is the file's name. While that write is the only
-   one waiting in the sitting, a yes typed after it was refused may also name it by the words of its file name the
-   hook printed (a code such as `acct-77` whole, a word of five letters or more by its start). With two or more
+   one waiting in the sitting, a yes typed after it was refused may also name it by the words of its file name
+   (a code such as `acct-77` whole, a word of five letters or more by its start). With two or more
    waiting, the yes names the file. When the file's path matches one of the team's `gated_commands` patterns, the
    approval is recorded under that gate's name.
 2. **A bare yes through the ask-a-person slot.** The command ends with `# ask-yes <reply id>`. The reply must be the
@@ -184,8 +194,9 @@ put in a session record, in a checkout or above the workspace can add a refusal 
 
 - **A workspace inside another.** Both are asked, so a gated command needs a session open in each. To work in the inner
   one on its own, move it out.
-- **One that fails is passed over by itself.** Beside another, a file that is broken, no plain file or over 256 KB gives
-  no answer, and one whose check takes longer than its even share of the time is stopped. The others still answer.
+- **One that fails is passed over by itself.** Beside another, a file that is broken or no plain file gives no answer.
+  One over 64 KB is not opened (the seeded file is about 12 KB), and the health check warns of it. One whose check takes
+  longer than its even share of the time is stopped, and gets what time is left once the others have answered.
 - **More than 5 folders with such a file** above one call: the call is refused, and a person removes the ones that do not
   belong. Leaving some out could leave out the real one.
 - **Stop checks, the QA note and the prompt count** go by the folders above the session's folder in the same way. The
@@ -234,6 +245,16 @@ after it still run. The one check that refuses when unsure is git's pre-push hoo
 A hook reads typed text and the session's own records. It stops an assistant that lost track of a rule; it does not
 stop one that is trying. Known ways past, all confirmed on the system these hooks were ported from:
 
+- A shell command with a line that ends in a backslash is read both ways: as written, then, when that lets it through, with
+  each such line joined to the next. The second reading knows no quotes, comments or heredocs, and it can only add a
+  refusal. It may refuse text bash keeps on two lines, such as a quoted note that names a control file. One case passes
+  that the text as written refuses: a gated command with its item on the next line (`./send.sh \` and then the item), when
+  the item has its yes and the command holds no quote, `#`, backtick, `$`, `<<` or unusual space. PowerShell text and
+  code in another language are read only as written.
+  What the one-line form of a command gets past a check, its split form may too: some checks miss a command in a group, a
+  loop or a function, such as `{ claude --bg x; }`. A command after a comment that ends in a backslash is missed by the
+  `secret-read` check. A second reading that is not done 10 seconds into the hook is dropped, so a very long command
+  that only this reading would refuse goes through.
 - A hook that reads a command is passed by rewording it: quoting, a variable, a wrapper script, a function, command
   substitution, a tool the wiring does not list.
 - The stop hook sees files written with a file tool, the session's own ledger, and changed files that one of the
@@ -246,10 +267,17 @@ stop one that is trying. Known ways past, all confirmed on the system these hook
 - The transcript and the bridge records a yes is read from are ordinary files on the machine, and so is git's hook
   file with the transcript folder written in it. The guard on them is a hook that reads commands: a folder copied
   or moved into place, a path reached after a `cd`, and a write from another language all get past it.
+- A no typed while a call is running is seen only once the runtime delivers it, when that call ends. A gated call
+  that was already let through is not stopped by it: a person interrupts the turn for that.
 - A machine where no session has run has no pre-push hook, and a person can skip it.
-- One repository has one push check, and it reads the settings of the workspace it was installed for. A session started in
-  another folder of the repository that holds a `workspace.yaml` leaves it in place and says so. Only the workspace at the
-  top of the repository, when the team's copy holds its `workspace.yaml`, takes the place of another that still stands.
+- One repository has one push check. It asks the workspace the last session started in, and each other one a session
+  started in, or below, while that folder still holds a `workspace.yaml`, one that cannot be read included. A refusal by
+  any stands, so the order of the session starts does not matter. A refusal by another than the last one says whose it
+  is. If that folder is no workspace, a person removes its file and the next push no longer asks it.
+- A file removed on disk alone does not end that while the team branch still holds it, so the workspace's own check stays
+  on. A person removes a file that does not belong from the team branch too. Two gaps stay open: with the file gone the
+  check takes the team branch to be `main`, so it says nothing for a team on another branch, and a folder that is gone or
+  renamed is not asked until a session starts in it again.
 - The hook is installed only in the workspace repository's own hooks folder. A repository whose own `core.hooksPath`
   a person set to another folder gets no hook until they unset it, and the session start says so.
 

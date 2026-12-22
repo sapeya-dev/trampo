@@ -16,6 +16,7 @@ session's uncommitted files. The checkout moves only by `reset --keep`, which re
 """
 import fnmatch
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -30,6 +31,9 @@ PUSH_ATTEMPTS = 3
 EVENT_LOGS = 'telemetry/events/*.jsonl'
 LINE_LOGS = ('.jsonl', '.tsv')
 NAME = 'trampo-sync'
+FILE_MODES = {'000000', '100644', '100755'}
+# without it git reads a name such as [a].md as a pattern, which matches other files too
+LITERAL = '--literal-pathspecs'
 
 
 class Stop(Exception):
@@ -54,11 +58,28 @@ def run(cwd, *args, binary=False):
     return r.returncode, r.stdout if binary else r.stdout.decode('utf-8', 'replace')
 
 
-def out(cwd, *args):
-    code, text = run(cwd, *args)
+def raw(cwd, *args):
+    code, data = run(cwd, *args, binary=True)
     if code:
         raise Stop(1, f'git {" ".join(args[:3])} failed')
-    return text.strip()
+    return data
+
+
+def out(cwd, *args):
+    return raw(cwd, *args).decode('utf-8', 'replace').strip()
+
+
+def fields(cwd, *args):
+    """What a git call made with -z prints, split at each NUL: git quotes and escapes names without it."""
+    return os.fsdecode(raw(cwd, *args)).split('\0')[:-1]
+
+
+def shown(path):
+    return path if path.isprintable() else ascii(path)
+
+
+def lines_of(data):
+    return data.removesuffix(b'\n').split(b'\n') if data else []
 
 
 def ok(cwd, *args):
@@ -176,11 +197,11 @@ class Sync:
         return out(cwd or self.ws, 'rev-parse', 'HEAD')
 
     def unmerged(self):
-        return [p for p in out(self.w, 'diff', '--name-only', '--diff-filter=U').splitlines() if p]
+        return fields(self.w, 'diff', '--name-only', '-z', '--diff-filter=U')
 
     def stop_on_conflict(self):
         lines = [f'conflict replaying local commits onto {self.origin}. The branch is untouched.', f'worktree: {self.w}',
-                 *[f'  conflicted: {p}' for p in self.unmerged()],
+                 *[f'  conflicted: {shown(p)}' for p in self.unmerged()],
                  f"resolve there, 'git -C {self.w} add <path>', then: sync.py {self.ws} --continue  (or --abort)"]
         raise Stop(2, '\nsync: '.join(lines))
 
@@ -188,21 +209,38 @@ class Sync:
     # worktree and committed again in the checkout has other context, so its replay conflicts on its own lines.
     # Origin holds a commit when it has every line the commit adds and none it removes.
     def held_on_origin(self, c):
-        if not ok(self.ws, 'rev-parse', '-q', '--verify', f'{c}~1'):
+        try:
+            return self.has_every_change(c)
+        except Stop:
             return False
-        for path in out(self.ws, 'diff', '--name-only', f'{c}~1', c).splitlines():
-            theirs = blob(self.ws, f'{self.origin}:{path}')
-            if theirs is None:
-                if ok(self.ws, 'cat-file', '-e', f'{c}:{path}'):
-                    return False
+
+    def has_every_change(self, c):
+        changes = fields(self.ws, 'diff-tree', '-r', '-z', '--no-renames', f'{c}~1', c)
+        entries = (e.split('\t', 1) for e in fields(self.ws, 'ls-tree', '-r', '-z', '--full-tree', self.origin))
+        origin = {path: meta.split() for meta, path in entries}
+        for meta, path in zip(changes[::2], changes[1::2]):
+            old_mode, mode, old, new, status = meta[1:].split()
+            if status == 'D' and path not in origin:
                 continue
-            have = set(theirs.decode('utf-8', 'replace').split('\n'))
-            diff = run(self.ws, 'diff', '-U0', f'{c}~1', c, '--', path)[1].split('\n')
-            added = [l[1:] for l in diff if l.startswith('+') and not l.startswith('+++ ')]
-            removed = [l[1:] for l in diff if l.startswith('-') and not l.startswith('--- ')]
-            if any(l not in have for l in added) or any(l in have for l in removed):
+            if status == 'D' or path not in origin:
+                return False
+            their_mode, _, theirs = origin[path]
+            if (their_mode, theirs) == (mode, new):
+                continue
+            if not {old_mode, mode, their_mode} <= FILE_MODES or mode not in (old_mode, their_mode):
+                return False
+            have = set(lines_of(raw(self.ws, 'cat-file', 'blob', theirs)))
+            removed, added = self.changed_lines(None if status == 'A' else old, new)
+            if not have.issuperset(added) or have.intersection(removed):
                 return False
         return True
+
+    def changed_lines(self, old, new):
+        if old is None:
+            return [], lines_of(raw(self.ws, 'cat-file', 'blob', new))
+        diff = raw(self.ws, 'diff', '-U0', '--text', '--no-color', '--no-ext-diff', '--no-textconv', old, new).split(b'\n')
+        first = next((n for n, l in enumerate(diff) if l.startswith(b'@@')), len(diff))
+        return tuple([l[1:] for l in diff[first:] if l.startswith(sign)] for sign in (b'-', b'+'))
 
     def git_dir(self):
         return Path(out(self.w, 'rev-parse', '--absolute-git-dir'))
@@ -233,21 +271,18 @@ class Sync:
         return merged
 
     def resolve_appends(self):
-        done = True
         for path in self.unmerged():
-            stages = [l.split()[2] for l in out(self.w, 'ls-files', '-u', '--', path).splitlines()]
+            stages = [l.split()[2] for l in fields(self.w, LITERAL, 'ls-files', '-u', '-z', '--', path)]
             if not self.is_append_only(path) or sorted(s for s in stages if s in '23') != ['2', '3']:
-                done = False
                 continue
             sides = [(run(self.w, 'show', f':{n}:{path}')[1] if str(n) in stages else '').splitlines() for n in (1, 2, 3)]
             merged = self.union_of_appends(*sides)
             if merged is None:
-                done = False
                 continue
             (self.w / path).write_text(''.join(l + '\n' for l in merged), encoding='utf-8')
-            out(self.w, 'add', '--', path)
-            say(f"kept both sides' appended lines, origin's first: {path}")
-        return done
+            out(self.w, LITERAL, 'add', '--', path)
+            say(f"kept both sides' appended lines, origin's first: {shown(path)}")
+        return not self.unmerged()
 
     def continue_replay(self):
         gd = self.git_dir()
@@ -316,8 +351,8 @@ class Sync:
     # lost: origin holds every byte or every line of it, or what origin lacks is copied under the git folder and put
     # back after the branch moves.
     def clear_overlaps(self):
-        changed = set(out(self.ws, 'diff', '--name-only', 'HEAD', self.origin).splitlines())
-        entries = run(self.ws, 'status', '--porcelain', '-z', '--untracked-files=all')[1].split('\0')
+        changed = set(fields(self.ws, 'diff', '--name-only', '-z', 'HEAD', self.origin))
+        entries = fields(self.ws, 'status', '--porcelain', '-z', '--untracked-files=all')
         untracked, tracked, superseded, carried, kept, blockers = [], [], [], [], [], []
         skip = False
         for entry in entries:
@@ -351,8 +386,8 @@ class Sync:
                 blockers.append(path)
         # refuse before setting anything aside: a refusal skips the reset, so a restored file would stay at the older copy
         if blockers:
-            raise Stop(1, ''.join(f'  {p}\n' for p in blockers) + f"uncommitted edits above differ from {self.origin}'s change to the "
-                       'same path; commit or resolve them first. The branch is untouched.')
+            raise Stop(1, ''.join(f'  {shown(p)}\n' for p in blockers) + 'uncommitted edits above differ from '
+                       f"{self.origin}'s change to the same path; commit or resolve them first. The branch is untouched.")
         if carried:
             self.carry = self.aside('carry')
             for path, lines in carried:
@@ -372,17 +407,17 @@ class Sync:
                 shutil.move(str(self.ws / path), str(aside / path))
             say(f'set aside {len(superseded)} draft(s) origin landed after they were written: {aside}')
         if tracked:
-            out(self.ws, 'restore', '--source=HEAD', '--staged', '--worktree', '--', *tracked)
+            out(self.ws, LITERAL, 'restore', '--source=HEAD', '--staged', '--worktree', '--', *tracked)
 
     def origin_held(self, path, have):
         """Whether origin's history ever held exactly this copy of the file."""
         if not have:
             return False
-        log = run(self.ws, 'log', '--raw', '--no-abbrev', '--no-renames', '--format=', self.origin, '--', path)[1]
+        log = run(self.ws, LITERAL, 'log', '--raw', '--no-abbrev', '--no-renames', '--format=', self.origin, '--', path)[1]
         return any(len(l.split()) > 3 and l.split()[3] == have for l in log.splitlines())
 
     def landed_after_written(self, path):
-        landed = run(self.ws, 'log', '-1', '--format=%ct', self.origin, '--', path)[1].strip()
+        landed = run(self.ws, LITERAL, 'log', '-1', '--format=%ct', self.origin, '--', path)[1].strip()
         f = self.ws / path
         return bool(landed) and f.is_file() and f.stat().st_mtime < int(landed)
 
@@ -489,10 +524,12 @@ class Sync:
             with os.fdopen(fd, 'w', encoding='utf-8') as f:
                 f.write(SETTING_UP + '\n')
         # a full checkout per sync fills the disk on a large workspace: only the paths the local commits touch are needed
-        paths = sorted({'/' + p for c in self.local if ok(self.ws, 'rev-parse', '-q', '--verify', f'{c}~1')
-                        for p in out(self.ws, 'diff', '--name-only', '--no-renames', f'{c}~1', c).splitlines()})
-        subprocess.run(['git', '-C', str(self.w), 'sparse-checkout', 'set', '--no-cone', '--stdin'], input='\n'.join(paths) + '\n',
-                       text=True, capture_output=True)
+        paths = {p for c in self.local if ok(self.ws, 'rev-parse', '-q', '--verify', f'{c}~1')
+                 for p in fields(self.ws, 'diff', '--name-only', '-z', '--no-renames', f'{c}~1', c)}
+        # a pattern cannot hold a line break, and ? stands for any one byte
+        patterns = sorted('/' + re.sub(r'[\\*?\[\s]', '?', p, flags=re.ASCII) for p in paths)
+        subprocess.run(['git', '-C', str(self.w), 'sparse-checkout', 'set', '--no-cone', '--stdin'],
+                       input=os.fsencode('\n'.join(patterns) + '\n'), capture_output=True)
         out(self.w, 'checkout', '-q')
 
     def start_replay(self):

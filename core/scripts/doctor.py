@@ -502,6 +502,10 @@ def check(ws, rebuild=False):
     fails, warns = [], []
     if not (ws / 'workspace.yaml').exists():
         return [f'no workspace.yaml in {ws}'], []
+    size = (ws / 'workspace.yaml').stat().st_size
+    if size > common.SETTINGS_CAP:
+        warns.append(f'workspace.yaml is {size} bytes, over the {common.SETTINGS_CAP} the hooks read when another folder above a '
+                     'call holds one too: its gates say nothing on that call, so a person shortens it')
     cfg = config(ws)
     storage, caps = cfg.get('storage'), cfg.get('caps') if isinstance(cfg.get('caps'), dict) else {}
     if storage not in ('files', 'git'):

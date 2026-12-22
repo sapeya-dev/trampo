@@ -65,7 +65,8 @@ def parse_yaml(text):
             item = scalar(line.strip()[2:].strip())
             nested = out.get(key) if isinstance(out.get(key), dict) else {}
             if sub in nested and (nested[sub] == '' or isinstance(nested[sub], list)):
-                nested[sub] = [*(nested[sub] or []), item]
+                nested[sub] = nested[sub] or []
+                nested[sub].append(item)
                 continue
             if not isinstance(out.get(key), list):
                 out[key] = []
@@ -112,17 +113,25 @@ def workspaces_above(*starts):
     return list(found.values())
 
 
-# many times a real one, and small enough to read several within a hook's time
-SETTINGS_CAP = 262144
+# many times a real one, and small enough to read several times within a hook's time
+SETTINGS_CAP = 65536
 
 
-def readable_settings(ws):
-    """A workspace.yaml as settings, or None when it is no plain file, over SETTINGS_CAP bytes or not readable."""
+def small_settings(ws):
+    """Whether its workspace.yaml is a plain file of at most SETTINGS_CAP bytes, told without opening it."""
     try:
         f = os.stat(Path(ws) / 'workspace.yaml')
-        return config(ws) if stat.S_ISREG(f.st_mode) and f.st_size <= SETTINGS_CAP else None
+        return stat.S_ISREG(f.st_mode) and f.st_size <= SETTINGS_CAP
     except (OSError, ValueError):
-        return None
+        return False
+
+
+def names_a_workspace(ws):
+    """Whether its workspace.yaml reads as Trampo's: with neither key it is another tool's file of that name."""
+    try:
+        return bool({'storage', 'approvers'} & set(config(ws)))
+    except (OSError, ValueError):
+        return False
 
 
 # dispatch names each binding by a hash of its worktree's path, so a file of another name was never a binding
@@ -609,6 +618,21 @@ def session_ledger(ws, sid):
     return [e for e in events if e.get('sid') == sid], bad
 
 
+def ledger_kind(events):
+    """The kind one ledger was opened with, from all its events in time order: its first start's, or with no start its first
+    line's that is not a spawn, whose kind is the helper's. None when neither says."""
+    said = [(e.get('ev'), e['kind']) for e in events if e.get('kind') and e.get('ev') != 'spawn']
+    return next((kind for ev, kind in said if ev == 'start'), said[0][1] if said else None)
+
+
+def ledger_kinds(events):
+    """{sid: ledger_kind} of the events of many ledgers, which must not be cut to a window first."""
+    by_sid = {}
+    for e in events:
+        by_sid.setdefault(e.get('sid'), []).append(e)
+    return {sid: ledger_kind(es) for sid, es in by_sid.items()}
+
+
 def session_events(ws, sid):
     return session_ledger(ws, sid)[0]
 
@@ -629,8 +653,17 @@ def append(ws, sid, event, ts=None):
     return event
 
 
+# the checks already logged for a call the gate reads twice, or None
+LOGGED = None
+
+
 def hook_log(ws, row):
     """One line per hook decision, so a check's hit rate can be read before, and after, it is allowed to block."""
+    if LOGGED is not None:
+        check = (str(ws), row.get('hook'), row.get('skipped'))
+        if check in LOGGED:
+            return
+        LOGGED.add(check)
     try:
         state_dir(ws).mkdir(parents=True, exist_ok=True)
         with (state_dir(ws) / 'hook-log.jsonl').open('a', encoding='utf-8') as fh:
