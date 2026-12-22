@@ -958,7 +958,9 @@ def item_hosts(run, item):
 DOMAIN = '## Domain values'
 
 
-OPEN_ANSWERS = ('tbc', 'tbd', 'to confirm', 'to be confirmed', 'assumed', 'unknown')
+OPEN_RULE = ('that is empty, `?` or unknown, or that starts with TBC, TBD, to confirm, to be confirmed or assumed (a hyphen or '
+             'slash that joins the marker to the next word, as in `assumed-role`, makes it an ordinary word)')
+OPEN_START = re.compile(r'[\W_]*(?:TBC|TBD|to\s+confirm|to\s+be\s+confirmed|assumed)(?![-/_]?[^\W_])', re.I)
 
 
 def item_entries(run, item):
@@ -986,10 +988,10 @@ def item_entries(run, item):
 
 
 def left_open(entry):
-    """Whether the entry's whole answer is a marker or nothing: the same word inside an answer is part of the answer."""
+    """Whether the entry's answer is open under OPEN_RULE."""
     answer = re.sub(r'^[^:]*:(?!//)', '', entry, count=1).strip()
     answer = re.sub(r'(?<=\S)(?:\s*[(\[][^()\[\]]*[)\]])+[\s.,*_]*$', '', answer)
-    return not answer.strip(' ?.,-') or ' '.join(re.sub(r'^\W+|\W+$', '', answer).lower().split()) in OPEN_ANSWERS
+    return not answer.strip(' ?.,-') or bool(OPEN_START.match(answer)) or re.sub(r'^\W+|\W+$', '', answer).lower() == 'unknown'
 
 
 def domain_problem(run, item):
@@ -1001,7 +1003,7 @@ def domain_problem(run, item):
                 f'<value>: <answer>; <value>: <answer>" for each value its criteria leave open, or "- {item}: none"')
     loose = next((e for e in entries if left_open(e)), None)
     return loose and (f'the domain values of {item} under {DOMAIN} leave "{shown(loose, 80)}" open: answer it in the readiness '
-                      'ask or state its default')
+                      f'ask or state its default. Open is an answer {OPEN_RULE}')
 
 
 PROBES = '## Probes'
