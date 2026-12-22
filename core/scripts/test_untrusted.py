@@ -108,17 +108,17 @@ class BadFiles(unittest.TestCase):
                 self.assertEqual(events, [self.good])
                 self.assertEqual([b.split(': ')[0] for b in bad], ['bad.jsonl'])
                 self.assertIn('A person', bad[0])
-                events, why = common.whole_ledger(self.ws)
-                self.assertEqual(events, [])
-                self.assertIn('bad.jsonl', why)
+                with self.assertRaises(SystemExit) as cm:
+                    common.whole_ledger(self.ws)
+                self.assertIn('bad.jsonl', str(cm.exception.code))
                 self.assertEqual(common.session_ledger(self.ws, 'bad'), ([], bad))
                 mend()
-        self.assertEqual(common.whole_ledger(self.ws), ([self.good], ''))
+        self.assertEqual(common.whole_ledger(self.ws), [self.good])
 
     def test_a_pipe_is_skipped_and_never_waited_on(self):
         os.mkfifo(self.bad)
         self.assertEqual(common.load_events(self.ws)[0], [self.good])
-        self.assertTrue(common.whole_ledger(self.ws)[1])
+        self.assertEqual(len(common.skipped_files(common.load_events(self.ws)[1])), 1)
 
     def test_a_file_that_disappears_while_the_ledger_is_read_is_skipped_by_name(self):
         self.bad.write_text('')
@@ -137,7 +137,7 @@ class BadFiles(unittest.TestCase):
         for raw in (b'', b'\xff\xfe\n', b'not json\n'):
             with self.subTest(raw):
                 self.bad.write_bytes(raw)
-                self.assertEqual(common.whole_ledger(self.ws), ([self.good], ''))
+                self.assertEqual(common.whole_ledger(self.ws), [self.good])
 
 
 if __name__ == '__main__':

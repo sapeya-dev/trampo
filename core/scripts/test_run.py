@@ -2203,10 +2203,10 @@ class Confirm(Case):
         self.assertEqual(release_gate.other_review(self.ws, 'W-1', ref, head), (True, ''))
         self.assertIn('every row', self.cmd('confirm', 'W-1'))
         mend = testenv.spoil(self.ws / 'telemetry/events/w0.jsonl', 'folder')
-        counts, why = release_gate.other_review(self.ws, 'W-1', ref, head)
-        self.assertFalse(counts)
-        self.assertIn('w0.jsonl', why)
-        self.assertIn('w0.jsonl', self.cmd('confirm', 'W-1', status=1))
+        for ask in (lambda: release_gate.other_review(self.ws, 'W-1', ref, head), lambda: self.cmd('confirm', 'W-1')):
+            with self.assertRaises(SystemExit) as cm:
+                ask()
+            self.assertIn('w0.jsonl', str(cm.exception.code))
         self.assertIn('w0.jsonl', '\n'.join(run.record_spawns(run.Run(self.ws, 'export'), ['W-1'])))
         mend()
         self.assertIn('every row', self.cmd('confirm', 'W-1'))

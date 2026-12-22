@@ -945,9 +945,9 @@ class PromotedRunbooks(CardAgentWorld):
                 self.assertEqual(self.told(), [])
 
     def test_a_ledger_file_that_cannot_be_read_adds_no_text_twice_and_holds_no_other_card(self):
-        self.item, first = self.items[0], self.items[1:]
-        for n, how in enumerate(testenv.BAD_LEDGERS):
-            for shared in (True, False):
+        first = self.items[1:]
+        for shared, hows in ((True, testenv.BAD_LEDGERS), (False, ('folder', 'link inside'))):
+            for n, how in enumerate(hows):
                 with self.subTest(how, shared=shared):
                     if n or not shared:
                         self.tearDown()

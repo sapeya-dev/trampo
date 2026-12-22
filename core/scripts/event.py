@@ -354,7 +354,9 @@ def open_session(ws, a):
                  'working under it. Never overwrite it, or the prompt hook files this work under the other subject')
     starts = [e for e in events if e.get('ev') == 'start' and e.get('subject') == a.subject]
     last = starts[-1]['sid'] if starts else None
-    left_open = last and not any(e.get('ev') == 'end' for e in events if e.get('sid') == last)
+    # its own file holds its end, and takes its next line
+    lost = last and common.skipped_files(common.session_ledger(ws, last)[1])
+    left_open = last and not lost and not any(e.get('ev') == 'end' for e in events if e.get('sid') == last)
     if left_open:
         sid, said = last, f'resumed {last} {a.kind} (left open, nothing written)'
     else:
@@ -659,7 +661,10 @@ def merge_yes(ws, review):
     """The newest approver's yes to merging this review request that no merge has used, or None. It carries the head commit
     the approver saw."""
     import approval
-    events = [e for e in load_events(ws)[0] if common.same(e.get('key'), review)]
+    events, bad = load_events(ws)
+    if common.skipped_files(bad):
+        return None
+    events = [e for e in events if common.same(e.get('key'), review)]
     ids = {e.get('approval') for e in events if e.get('ev') == 'spend'}
     spent = {mark for e in events if e.get('ev') == 'approve' and e.get('gate') == MERGE_GATE and e.get('event_id') in ids
              for mark in approval.marks_of(e)}
@@ -976,7 +981,7 @@ def promoted_whole(ws, rel, made, in_head):
     return 'it holds text no promotion wrote', set()
 
 
-def told_once(ws, key, text, research=''):
+def told_once(ws, key, text, research='', sender='runbooks'):
     """Tell a person through the ask slot, once per key, from where agents keep their state so no worker can silence it. A
     store that cannot be read tells again rather than stay silent; a worker's own close cannot write there, and leaves the
     telling to the tick or the controller."""
@@ -989,7 +994,7 @@ def told_once(ws, key, text, research=''):
     if not isinstance(told, dict) or key in told:
         return
     try:
-        sent = notify(ws, 'runbooks', text, research)
+        sent = notify(ws, sender, text, research)
     except OSError:
         return
     if sent:
@@ -1455,15 +1460,25 @@ def replay(events):
 
 
 def journal_write(ws, sid, rel, new_text, extra=None, prior_from_journal=False):
-    target = Path(ws) / rel
+    target, extra = Path(ws) / rel, extra or {}
+    if str(extra.get('note')).startswith(PROMOTION):
+        events, bad = load_events(ws)
+        if common.skipped_files(bad) or any(e.get('ev') == 'write' and e.get('note') == extra['note'] for e in events):
+            raise OSError('this text was promoted before, or a skipped ledger file may say so')
+    old = target.read_bytes() if target.is_file() else None
     prior = replay(load_events(ws)[0])[0].get(rel) if prior_from_journal else (target.read_text(encoding='utf-8') if target.exists() else None)
-    base = {'path': rel, 'prev_sha': sha(prior), 'who': identity(ws) or None, **(extra or {})}
+    base = {'path': rel, 'prev_sha': sha(prior), 'who': identity(ws) or None, **extra}
     if new_text is None:
         target.unlink(missing_ok=True)
-        return append(ws, sid, {**base, 'ev': 'remove'})
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(new_text, encoding='utf-8')
-    return append(ws, sid, {**base, 'ev': 'write', 'text': new_text})
+    else:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(new_text, encoding='utf-8')
+    try:
+        return append(ws, sid, {**base, 'ev': 'remove'} if new_text is None else {**base, 'ev': 'write', 'text': new_text})
+    except (OSError, SystemExit):
+        # with no line on record the next promotion would add the same text again
+        target.unlink(missing_ok=True) if old is None else target.write_bytes(old)
+        raise
 
 
 def control_approval(ws, sid, rel, approval):
@@ -1485,7 +1500,7 @@ def journal(ws, a):
     if why:
         sys.exit(why)
     rel = Path(a.path).as_posix()
-    held = replay(load_events(ws)[0])[0]
+    held = replay(common.whole_ledger(ws) if a.diff or a.adopt or a.restore else load_events(ws)[0])[0]
     kept, disk = held.get(rel), Path(ws) / rel
     now = disk.read_text(encoding='utf-8') if disk.exists() else None
     if a.diff:
