@@ -3,6 +3,7 @@
 standing grant. Nothing the assistant writes counts as a yes, and the files that decide who may say it are guarded."""
 import contextlib
 import io
+import itertools
 import json
 import os
 import random
@@ -1123,6 +1124,10 @@ class TeamSlotWrites(Case):
                     'cd slots; cd ..; X="$(./slots/process mark-released R-1)"'):
             self.assertIn('through the slot runner', self.bash(cmd, cwd=self.ws) or '', cmd)
         self.assertIsNone(self.bash('python3 core/scripts/slot.py . process release'))
+        for cmd in ('{ cd slots; ./process mark-released R-1; }', '(cd slots && ./process release)', 'if :; then slots/process release; fi; cd ..'):
+            self.assertIn('is a slot program run directly', self.bash(cmd) or '', cmd)
+        for cmd in ('(./build.sh); cd slots && ls', 'if ./build.sh; then ls; fi; cd slots', 'for i in 1; do ./build.sh; done; cd slots; ls'):
+            self.assertIsNone(self.bash(cmd), cmd)
         self.assertIsNone(self.bash('cat slots/process'))
         for doc in ('core/protocols/slots.md', 'docs/wiki/Slots-and-adapters.md'):
             text = ' '.join((ROOT / doc).read_text().split())
@@ -1386,6 +1391,100 @@ class ANameThatHoldsARefusalWord(unittest.TestCase):
         self.assertIn('"Yes, go ahead with stop-loss"', hooks.opener('stop-loss', ['send']))
         self.assertNotIn('Yes, go ahead', hooks.opener('stop', ['send']))
         self.assertIn('send', hooks.opener('stop', ['send']))
+
+
+class PushesThatRunNoHook(Case):
+    """The gate hook on a push git runs no pre-push hook for, or one told of another place, in the workspace's repository only."""
+
+    def setUp(self):
+        super().setUp()
+        self.code = testenv.workspace(self.ws / 'code')
+        (self.code / 'workspace.yaml').unlink()
+        self.elsewhere = testenv.workspace(Path(self.tmp.name) / 'elsewhere')
+        (self.elsewhere / 'workspace.yaml').unlink()
+        self.linked = Path(self.tmp.name) / 'linked'
+        testenv.sh(self.ws, 'git', 'add', 'workspace.yaml')
+        testenv.sh(self.ws, 'git', 'commit', '-q', '-m', 'workspace')
+        testenv.sh(self.ws, 'git', 'worktree', 'add', '-q', '-b', 'side', str(self.linked))
+
+    # A stands for the act, C for a code repository in the workspace, E for one elsewhere, L for a linked worktree
+    PLACES = {
+        'workspace': ('A', 'cd C && cd .. && A', '(cd C); A', '(cd C && git status); A', 'cd C | cat; A', 'if true; then A; fi', '{ A; }', '! A', 'for i in 1; do A; done',
+                      'cd -- . && A', "sh -c 'A'", "(cd C; ls); bash -c 'A'", 'bash <<EOF\nA\nEOF', 'if cd C; then cd ..; A; fi', 'cd L && A', 'pushd L && A'),
+        'code': ('cd C && A', 'pushd C && A', 'cd -- C && A', '(cd C; A)', 'if cd C; then A; fi', '{ cd C && A; }', "cd C && sh -c 'A'", '(cd C && bash <<EOF\nA\nEOF\n)',
+                 'cd E && A', 'pushd E && A && popd', '(cd E && A)', 'while cd E; do A; break; done'),
+        'unknown': ('cd "$X" && A', 'pushd C; popd; A', 'false || cd C; A', 'if x; then cd C; fi; A')}
+    ACTS = {'skip': 'git send-pack x main', 'mark': 'TRAMPO_PASS_PRE_PUSH=1 git push', 'place': 'git --work-tree=.. push', 'set': 'git config core.hooksPath .githooks',
+            'unset': 'git config --local --unset core.hooksPath', 'read': 'git config --get-all core.hooksPath ".*"'}
+
+    def line(self, form, act):
+        names = {'A': act, 'C': 'code', 'E': str(self.elsewhere), 'L': str(self.linked)}
+        return re.sub(r'\b[ACEL]\b', lambda m: names[m[0]], form)
+
+    def machine_hooks(self):
+        conf, shared = Path(self.tmp.name) / 'machine.conf', Path(self.tmp.name) / 'shared'
+        shared.mkdir()
+        conf.write_text(f'[core]\n\thooksPath = {shared}\n')
+        return mock.patch.dict(os.environ, {'GIT_CONFIG_GLOBAL': str(conf)})
+
+    def test_the_folder_a_command_runs_in_decides(self):
+        with self.machine_hooks():
+            for (place, forms), (kind, act) in itertools.product(self.PLACES.items(), self.ACTS.items()):
+                for line in (self.line(form, act) for form in forms):
+                    with self.subTest(line):
+                        self.assertEqual('skips' in (self.bash(line) or ''), place == 'workspace' and kind != 'read')
+
+    def test_a_config_file_is_the_repository_it_belongs_to(self):
+        for form in ('--file F', '-f F', '--file=F', '-fF', 'set --file F'):
+            for file, refused in (('.git/config', True), (f'{self.ws}/.git/config', True), ('code/.git/config', False), (f'{self.elsewhere}/.git/config', False),
+                                  ('code/.gitconfig', False), ('$X/config', False)):
+                line = f'git config {form.replace("F", file)} core.hooksPath hooks'
+                with self.subTest(line):
+                    self.assertEqual('skips' in (self.bash(line) or ''), refused)
+
+    def test_unsetting_the_hooks_folder_is_refused_only_where_the_machine_has_its_own(self):
+        lines = ('git config --unset core.hooksPath', 'git config unset core.hooksPath', 'git config --unset-all core.hooksPath ".*"')
+        self.assertEqual([self.bash(line) for line in lines], [None] * 3)
+        with self.machine_hooks():
+            for line in lines:
+                self.assertIn('skips', self.bash(line) or '', line)
+            self.assertIsNone(self.bash('git config --global --unset core.hooksPath'))
+
+    def test_each_is_refused_in_the_workspaces_repository(self):
+        for cmd in ('git send-pack origin main', 'git-send-pack ../origin.git main', '"$(git --exec-path)/git-send-pack" ../origin.git main',
+                    'git add . && git send-pack ../origin.git main', "sh -c 'git send-pack ../origin.git main'", 'git http-push https://x.invalid/r main',
+                    'git -C . send-pack ../origin.git main', "git se'nd-pa'ck ../origin.git main", 'cd code && cd .. && git send-pack ../origin.git main',
+                    'git -c alias.p=send-pack p ../origin.git main', 'cd code; git -C .. send-pack ../origin.git main',
+                    'git --work-tree=.. push', 'git --work-tree .. push origin main', 'GIT_WORK_TREE=.. git push', 'export GIT_WORK_TREE=..; git push',
+                    'env GIT_WORK_TREE=.. git push', 'git --git-dir=.git --work-tree=.. push', f'cd code && git --git-dir={self.ws}/.git push',
+                    'GIT_COMMON_DIR=code/.git git push', 'TRAMPO_PASS_PRE_PUSH=1 git push', 'export TRAMPO_PASS_PRE_PUSH=1 && git push origin main',
+                    'env TRAMPO_PASS_PRE_PUSH=1 git push', 'TRAMPO_PASS_PRE_PUSH=1; export TRAMPO_PASS_PRE_PUSH; git push',
+                    'declare -x TRAMPO_PASS_PRE_PUSH=1; git push', 'git config core.hooksPath .githooks', 'git config --local core.hookspath /x',
+                    'GIT_WORK_TREE=..; git status; git push', 'git status; env A=1 TRAMPO_PASS_PRE_PUSH=1 git push', '{ export GIT_WORK_TREE=..; git push; }',
+                    'TRAMPO_PASS_PRE_PUSH=1 bash -c "git push"', 'git -c alias.a=b -c alias.b=send-pack A ../origin.git main', 'git config set core.hooksPath get'):
+            with self.subTest(cmd):
+                self.assertIn('skips', self.bash(cmd) or '')
+        self.assertIn('skips', self.bash('git send-pack ../origin.git side', cwd=self.linked) or '')
+
+    def test_ordinary_pushes_and_a_code_repositorys_own_pass(self):
+        code, linked = self.code, self.linked
+        for cwd, cmd in ((self.ws, 'git push'), (self.ws, 'git push -u origin HEAD'), (self.ws, 'git push --force-with-lease origin side'),
+                         (self.ws, 'git push --tags'), (self.ws, 'git push origin v1'), (self.ws, 'git push origin --delete side'), (self.ws, 'git push origin :side'),
+                         (linked, 'git push -u origin HEAD'), (self.ws, f'git -C {linked} push'), (self.ws, 'git -C code push'), (code, 'git push origin main'),
+                         (self.ws, 'cd code && git push -u origin HEAD'), (self.ws, f'git --git-dir={code}/.git --work-tree=code push'),
+                         (self.ws, 'git -C code --work-tree=. push'), (self.ws, 'cd code && GIT_WORK_TREE=. git push'), (self.ws, 'git -C code send-pack x main'),
+                         (self.ws, 'git --work-tree=.. status'), (self.ws, 'git --work-tree=. stash push'), (self.ws, 'git help send-pack'),
+                         (self.ws, 'git commit -m "never git send-pack"'), (self.ws, 'grep -rn "git send-pack" docs'), (self.ws, 'git log --grep send-pack'),
+                         (self.ws, 'git config --get core.hooksPath'), (self.ws, 'git config core.hooksPath || true'),
+                         (self.ws, 'git config --local --unset core.hooksPath'), (self.ws, 'git -C code config core.hooksPath .githooks'),
+                         (self.ws, 'git merge --no-ff -m "GIT_WORK_TREE=.. is checked" side && git push'), (self.ws, 'git notes add -m "TRAMPO_PASS_PRE_PUSH=1" && git push'),
+                         (self.ws, 'git stash push -m "GIT_WORK_TREE=.. try" && git push'), (self.ws, 'gh pr comment 1 --body "TRAMPO_PASS_PRE_PUSH=1 is gone" && git push'),
+                         (self.ws, 'docker run -e GIT_WORK_TREE=/x img && git push'), (self.ws, 'GIT_WORK_TREE=. git status && git push'),
+                         (self.ws, 'export GIT_WORK_TREE=.; git status; unset GIT_WORK_TREE; git push'), (self.ws, './git-send-pack.sh'),
+                         (self.ws, 'git send-pack --help'), (self.ws, 'git send-pack -h'), (self.ws, 'git --work-tree=.. push --help'),
+                         (self.ws, 'git config --get core.hooksPath ".*"'), (self.ws, 'git config get core.hooksPath --all'), (self.ws, 'git -c alias.sp=send-pack log')):
+            with self.subTest(cmd):
+                self.assertIsNone(self.bash(cmd, cwd=cwd))
 
 
 class Tripwire(Case):

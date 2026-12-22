@@ -11,6 +11,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import testenv  # noqa: E402,F401
+import hooks  # noqa: E402
 import shellread as sr  # noqa: E402
 
 NAMES = ['approvals.jsonl']
@@ -402,6 +403,131 @@ class ContinuedLines(unittest.TestCase):
             with self.subTest(text):
                 self.assertIsNone(sr.CONFUSES.search(sr.joined(text)))
                 self.assertEqual(runs(sr.joined(text)), runs(text))
+
+
+class Grouped(unittest.TestCase):
+    """The words and brackets that group, repeat, choose, negate or time a command are taken off it, in one place."""
+    RUN = ('{ X; }', '{ X & }', '( X )', '(X)', '((X); :)', '! X', '! { X; }', 'time X', 'time -p { X; }', 'time -p (X)', 'coproc X', 'coproc { X; }',
+           'coproc N { X; }', 'coproc N ( X )', 'for i in 1; do X; done', 'for ((i=0;i<1;i++)); do X; done', 'for i in 1; { X; }',
+           'for i in 1\ndo\n  X\ndone', 'while X; do break; done', 'while :; do X; break; done', 'until X; do break; done',
+           'until false; do X; break; done', 'select i in 1; do X; break; done <<< 1', 'if X; then :; fi', 'if :; then X; fi',
+           'if false; then :; elif X; then :; fi', 'if false; then :; elif :; then X; fi', 'if false; then :; else X; fi',
+           'f() { X; }; f', 'f () { X; }; f', 'f()\n{\n  X\n}\nf', 'f() ( X ); f', 'function f { X; }; f', 'function f() { X; }; f',
+           'case a in a) X;; esac', 'case a in (a) X;; esac', 'case a in b|a) X;; esac', 'case a in (b|a) X;; esac',
+           'case a in b) :;; a) X;; esac', 'case a in\n  a)\n    X\n    ;;\nesac', '( case a in a) X;; esac )',
+           'if :; then case a in (a) X;; esac; fi', ': && { X; }', 'false || ( X )', ': | { X; }', ': ; { X; }', ': & { X; }',
+           ': $(X)', ': "$(X)"', ': `X`', 'a=$( { X; } )', ': "$(if :; then X; fi)"', 'cat <<E\n$(X)\nE', '{ ( X ) }',
+           '{ X; } > /dev/null', '{ :; X; :; }')
+    TEXT = ('echo do X', 'echo { X }', 'echo then X', "echo '{ X; }'", 'echo "( X )"', 'git log --grep "( X )"', '# { X; }', ': # do X',
+            "cat <<'E'\n{ X; }\nE", 'cat <<E\n( X )\nE', 'a=(X)', '{ a=(X); }', 'a+=(b X)', 'ls do {X} then', 'echo {X,b}', 'ls (b|X)',
+            '[[ ( X ) ]]', 'if [[ ( X ) ]]; then :; fi', 'echo \\( X \\)')
+    PUSH = ['git', 'push']
+
+    def test_each_form_gives_the_command_it_runs(self):
+        for form in self.RUN:
+            for outer in ('X', '{ X\n}', '( X\n)', 'if :; then X\nfi', 'g() { X\n}; g'):
+                cmd = outer.replace('X', form).replace('X', 'say a "b c"')
+                with self.subTest(cmd):
+                    self.assertIn(['say', 'a', 'b c'], sr.words(cmd))
+
+    def test_bash_runs_the_command_in_each_form(self):
+        for form in self.RUN:
+            with self.subTest(form):
+                script = 'exec 9>&1 >/dev/null 2>&1\nsay() { printf "[%s]" "$@" >&9; }\n' + form.replace('X', 'say a "b c"') + '\nwait'
+                said = subprocess.run(['bash', '-c', script], capture_output=True, text=True).stdout
+                self.assertIn(said, ('[a][b c]', '') if form.startswith('coproc') else ('[a][b c]',))  # bash 3.2 has no coproc
+
+    def test_words_that_only_look_like_a_group_stay_text(self):
+        for form in self.TEXT:
+            with self.subTest(form):
+                self.assertNotIn(['say', 'a'], sr.words(form.replace('X', 'say a')))
+
+    def test_a_push_outside_a_group_is_read_once_in_its_own_folder(self):
+        for cmd in ('cd a && git push > /dev/null; cd b && git push', 'cd a && { x; }; cd b && git push', '(cd a && x); git push'):
+            with self.subTest(cmd):
+                self.assertEqual(*([w for w in read(cmd) if w[:2] == self.PUSH] for read in (sr.words, sr.typed_words)))
+
+    def test_the_folder_a_group_enters_comes_before_the_push_in_it(self):
+        for cmd in ('{ cd a; git push; }', '(cd a && git push)', 'if cd a; then git push; fi'):
+            with self.subTest(cmd):
+                self.assertEqual(sr.words(cmd)[-2:], [['cd', 'a'], self.PUSH])
+
+    def test_the_checks_answer_as_they_do_for_the_command_alone(self):
+        for cmd in ('git update-ref refs/remotes/origin/main HEAD', 'git branch -D -r origin/main', 'git remote set-url origin x', 'git status'):
+            for form in self.RUN:
+                with self.subTest(form.replace('X', cmd)):
+                    self.assertEqual(sr.moves_team_copy(form.replace('X', cmd)), sr.moves_team_copy(cmd))
+        for form in self.RUN:
+            with self.subTest(form):
+                self.assertTrue(sr.sets_git_name(form.replace('X', 'git config user.name A')))
+                self.assertFalse(sr.sets_git_name(form.replace('X', 'git config --get user.name')))
+                self.assertTrue(hooks.spawn_why(form.replace('X', 'claude --bg x'), HERE))
+                self.assertIsNone(hooks.spawn_why(form.replace('X', 'echo claude --bg x'), HERE))
+
+
+class Folders(unittest.TestCase):
+    """placed() gives each command the folder it runs in: a group's `cd` stays or ends with the group, as in bash."""
+    # @ is a stand-in that says its folder; the words after the bar are the folders, in the order the text has them
+    STATES = {
+        'cd b; (@); @': 'b b', '(@); cd b; @': '. b', '(cd b; @); @': 'b .', '(cd b); (@)': '.', '(cd a; @); (cd b; @)': 'a b', '((cd b); @); @': '. .',
+        '{ @; }; cd b; @': '. b', '{ cd b; @; }; @': 'b b', 'cd b; { @; }; @': 'b b',
+        'if :; then @; fi; cd b': '.', 'if :; then cd b; @; fi; @': 'b b', 'if cd b; then @; fi; @': 'b b', 'if false; then cd a; else @; fi; { @; }': '. ?',
+        'if false; then cd a; elif :; then cd b; @; fi; { @; }': 'b ?', 'if :; then @; else cd b; @; fi': '. b',
+        'for i in 1; do @; done; cd b; @': '. b', 'for i in 1; do cd b; @; done; @': 'b b', 'while cd b; do @; break; done; @': 'b b',
+        'case a in a) @;; esac; cd b': '.', 'case a in b) cd a;; a) @;; esac': '.', 'case a in (a) cd b; @;; esac; @': 'b b', '(case a in a) cd b;; esac); @': '.',
+        'f() { @; }; f; cd b; @': '? b', 'f() { @; }; cd b; f': '?', 'cd b; f() { @; }; f': 'b', 'f() { cd b; @; }; f; { @; }': 'b ?', 'f() ( cd b; @ ); f; @': 'b .',
+        'f() { (:); cd b; }; (@)': '?', 'f() { (@); cd b; @; }; f; { @; }': '. b ?', '{ (:); cd b; }; (@)': 'b',
+        'function f { @; }; cd b; f': '?', ': $(@); cd b; @': '. b', ': "$(cd b; @)"; @': 'b .', 'cd b; : `@`; @': 'b b', 'a=$(cd b; @); { @; }': 'b .',
+        '{ cd b; @; } | cat; @': 'b .', ': | { cd b; @; }; @': 'b .', 'cd b | cat; @': '.', 'cd b & @': '.', ': && cd b & @': '.', 'cd a && { cd b; } & @': '.',
+        'cd b || :; @': 'b', 'false || cd b; { @; }': '?', 'case a in a) cd b;; *) cd a;; esac; (@)': '?', 'if :; then cd b; else cd b; fi; (@)': 'b', 'cd "b" 2>/dev/null; (@)': 'b', 'cd -P b; (@)': 'b', 'cd -- b; (@)': 'b', 
+        '! cd b; @': 'b', 'time -p (cd b; @); @': 'b .', 'cd a; cd ../b; (@)': 'a/../b'}
+
+    TOP = '/w'
+
+    def numbered(self, text):
+        """The text with each @ made a call that says its own number."""
+        parts = text.split('@')
+        return parts[0] + ''.join(f'say {n}{p}' for n, p in enumerate(parts[1:]))
+
+    def told(self, cmd):
+        return {int(toks[1]): folder for folder, toks, _ in sr.placed(cmd, self.TOP) if toks[0] == 'say'}
+
+    def bash(self, cmd):
+        script = f'exec 9>&1 >/dev/null 2>&1\nHERE={self.TOP}\nsay() {{ echo "$1 $HERE" >&9; }}\ncd() {{ HERE="$HERE/${{@: -1}}"; }}\n{cmd}\nwait'
+        said = subprocess.run(['bash', '-c', script], capture_output=True, text=True).stdout
+        return {int(n): folder for n, folder in (line.split(' ', 1) for line in said.splitlines())}
+
+    def test_each_state_has_its_folder(self):
+        for text, want in self.STATES.items():
+            with self.subTest(text):
+                cmd = self.numbered(text)
+                self.assertEqual([self.told(cmd)[n] for n in range(text.count('@'))],
+                                 [None if w == '?' else self.TOP if w == '.' else f'{self.TOP}/{w}' for w in want.split()])
+
+    def test_bash_runs_each_command_in_the_folder_it_is_given(self):
+        rng = random.Random(236)
+        forms = ('{ X; }', '( X )', 'if :; then X; fi', 'if false; then X; else X; fi', 'for i in 1; do X; done', 'f() { X; }; f', 'f() ( X ); f',
+                 ': $(X)', ': "$(X)"', 'case a in (b) X;; (a) X;; esac', '{ X; } | cat', ': | { X; }', 'X || X', 'X && X', '! X')
+
+        def text(depth):
+            parts = [rng.choice(('@', '@', 'cd a', 'cd b', 'cd ..')) if not depth or rng.random() < .4 else
+                     ''.join(text(depth - 1) if ch == 'X' else ch for ch in rng.choice(forms)) for _ in range(rng.randint(1, 3))]
+            return '; '.join(parts)
+        lines = [*self.STATES, *(text(2) for _ in range(150))]
+        for line in lines:
+            cmd = self.numbered(line)
+            with self.subTest(cmd):
+                told = self.told(cmd)
+                for n, folder in self.bash(cmd).items():
+                    self.assertIn(told[n], (None, folder))
+
+    def test_a_line_with_no_group_is_read_as_typed(self):
+        rng = random.Random(237)
+        parts = ('cd a', 'git push', 'x "( y )"', "x '{ y; }'", 'echo do x', 'x > f', 'a=(b c)', 'x {a,b}', 'x # ( y )')
+        for _ in range(200):
+            cmd = ''.join(rng.choice(parts) + rng.choice(('; ', ' && ', ' | ', ' || ', '\n')) for _ in range(rng.randint(1, 5)))
+            with self.subTest(cmd):
+                self.assertEqual(sr.words(cmd), sr.typed_words(cmd))
 
 if __name__ == '__main__':
     unittest.main()

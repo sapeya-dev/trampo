@@ -8,6 +8,7 @@ check). The known ways around are tests in test_shellread.py, class Ceilings, an
 """
 import bisect
 import functools
+import os
 import re
 import shlex
 from collections import deque
@@ -195,6 +196,11 @@ TOKEN = r'''["']?[^\s;&|<>"']*'''
 
 
 def words(cmd):
+    """typed_words(), then each command that placed() says a group holds or moved. The order says no folder: placed() does."""
+    return typed_words(cmd) + [toks for _, toks, grouped in placed(cmd) if grouped]
+
+
+def typed_words(cmd):
     """The command as the arguments of each part, with the comments dropped: what a command line says it runs on, as
     opposed to every character in it."""
     out = []
@@ -565,7 +571,7 @@ def run(cmd):
         text = MESSAGE.sub(' ', seg) if COMMIT.search(seg) else seg
         if not fed and RECORDS.search(seg) and not HANDS_ON.search(QUOTED.sub('', seg)):
             text = QUOTED.sub(lambda q: q.group(0) if re.search(r'\$\(|`', q.group(0)) or not re.search(r'\s', q.group(0)) else ' ', text)
-        toks = words(text)
+        toks = typed_words(text)
         if toks:
             out.append((' '.join(toks[0]), [w for command in commands(seg) for w in command]))
     return out
@@ -632,9 +638,64 @@ def unquoted_word(raw):
     return QUOTED_PIECE.sub(plain, raw)
 
 
+# the shell's own words in front of a command, and what each adds to the number of groups open after it
+GROUPING = {'{': 1, 'if': 1, 'while': 1, 'until': 1, '}': -1, 'fi': -1, 'done': -1, 'esac': -1, '!': 0, 'then': 0, 'elif': 0, 'else': 0,
+            'do': 0, 'time': 0, 'coproc': 0, 'function': 0}
+HEADERS = ('for', 'select', 'case')
+OPERATOR = re.compile(r';;&?|;&|&&|\|[|&]?|[;&\n]')
+
+
 class Command(list):
-    """The words of one command, and in `writes` whether its standard output goes to a file."""
-    writes = False
+    """Its words, whether it writes a file, how many words stand before the end of its last ( ), and how many take() took."""
+    writes, body, taken = False, 0, 0
+
+
+class Opened:
+    """A bracket, a substitution or a heredoc body that opens after `count` words of `toks`; bash runs what it holds or not."""
+
+    def __init__(self, opener, runs, function, toks):
+        self.opener, self.runs, self.function, self.toks, self.count, self.body = opener, runs, function, toks, len(toks), toks.body
+
+
+class Closed:
+    def __init__(self, opener):
+        self.opener = opener
+
+
+class Level:
+    """The folder in a group: now, where its line, its pipeline and its branch began, and where earlier branches ended."""
+
+    def __init__(self, here, function=False, body=False, case=False):
+        self.function, self.body, self.case, self.start, self.ends = function, body, case, here, []
+        self.moved = False
+        self.begin(here)
+
+    def begin(self, here):
+        self.here = self.line = self.pipe = self.base = here
+        self.piped, self.failed, self.empty = False, [], False
+
+    def branch(self):
+        self.ends.append(self.here)
+        self.begin(self.base)
+        self.empty = True
+
+    def operator(self, op):
+        if op.startswith((';;', ';&')):
+            return self.branch()
+        if op in ('|', '|&'):
+            self.here, self.piped = self.pipe, True
+            return None
+        here = self.line if op == '&' else self.pipe if self.piped else self.here
+        # what stands after || may not have run
+        self.pipe = self.here = None if self.failed and here != self.failed[0] else here
+        self.piped, self.failed = False, [self.here] if op == '||' else []
+        self.line = self.line if op in ('&&', '||') else self.here
+        return None
+
+    def end(self):
+        """The folder after the group, or None when its branches end in different ones or a function's body moves."""
+        ends = {*self.ends, *([] if self.empty else [self.here])}
+        return ends.pop() if len(ends) == 1 and (not self.body or ends == {self.start}) else None
 
 
 class Expanded(str):
@@ -683,8 +744,8 @@ class Endings:
 
 
 def read_shell(text):
-    """(its commands, its heredocs as (opener, where the body starts and ends, where the closing line ends)), by bash's rules."""
-    out, heredocs, outer, waiting, endings = [], [], [], deque(), Endings(text)
+    """(commands, heredocs as (opener, body start, body end, closing line's end), commands with what stands between), by bash's rules."""
+    out, heredocs, steps, outer, waiting, endings = [], [], [], [], deque(), Endings(text)
     toks, word, start, to_file, sums = Command(), None, 0, None, False
     in_body = in_double = isinstance(text, Expanded)
     limit, i = len(text), 0
@@ -710,10 +771,12 @@ def read_shell(text):
         end_word()
         if toks:
             out.append(toks)
+            steps.append(toks)
         toks, to_file = Command(), None
 
-    def enter(opener, summing=False, body=False):
+    def enter(opener, summing=False, body=False, runs=True, function=False):
         nonlocal toks, word, to_file, sums, in_body, in_double, waiting
+        steps.append(Opened(opener, runs, function, toks))
         outer.append((opener, toks, word, start, to_file, sums, in_body, in_double, waiting, limit))
         toks, word, to_file, sums, in_body, in_double = Command(), None, None, summing, body, body
         waiting = deque() if body else waiting
@@ -723,6 +786,7 @@ def read_shell(text):
         if not in_body:
             end_command()
         opener, toks, word, start, to_file, sums, in_body, in_double, waiting, limit = outer.pop()
+        steps.append(Closed(opener))
         return opener
 
     while True:
@@ -787,15 +851,18 @@ def read_shell(text):
                 to_file = run.group(0) if stdout else ''
             i = run.end()
         elif ch == '(':
+            starts = word is None and (len(toks) == toks.body or toks[-1] in GROUPING or toks[-2:-1] == ['coproc'] or toks[-2:] == ['time', '-p'])
             end_word()
             to_file = None
-            enter('(', summing=sums or two == '((')
+            enter('(', summing=sums or two == '((', runs=starts, function=toks.body > 0)
             i += 1
         elif ch == ')':
             if outer and outer[-1][0] == '(':
                 leave()
+                toks.body = len(toks) if word is None else toks.body
             else:
                 end_command()
+                steps.append(Closed('('))
             i += 1
         elif ch == '\n' and waiting and not sums:
             end_command()
@@ -811,7 +878,8 @@ def read_shell(text):
                     i, limit = i + 1, closing[0]
         elif ch in SEPARATORS:
             end_command()
-            i += 1
+            steps.append(OPERATOR.match(text, i, limit).group(0))
+            i += len(steps[-1])
         elif ch.isspace():
             end_word()
             i += 1
@@ -828,12 +896,95 @@ def read_shell(text):
             i = run.end() if run else i + 1
     if not in_body:
         end_command()
-    return out, heredocs
+    return out, heredocs, steps
 
 
 def commands(text):
     """The words of each command as bash quotes them, substitutions included, without comments and redirect files."""
     return read_shell(text)[0]
+
+
+LONGEST_PATH = 4096
+
+
+def moved_to(here, args):
+    """The folder `cd` leads to, spelled as typed."""
+    to = os.path.expanduser(next((a for a in args if not re.fullmatch(r'-[LPe@]+|--', a)), '~'))
+    known = os.path.isabs(to) or here is not None and len(here) < LONGEST_PATH
+    return os.path.join(here or '', to) if known else None
+
+
+def take(toks, count, levels, header):
+    """Takes the shell's own words off the first `count` words of a command, opening and closing the groups they name."""
+    while toks.taken < count and (toks.taken < header or toks[toks.taken] in GROUPING):
+        at, level = toks.taken, levels[-1]
+        word = toks[at]
+        change = GROUPING.get(word, word in HEADERS)
+        if change > 0:
+            body = at > 0 and word == '{' and (at == header or toks[at - 2:at - 1] == ['function'])
+            level.empty = False
+            levels.append(Level(level.here, level.function or body, body, word == 'case'))
+        elif change < 0 and len(levels) > 1:
+            around, ended = levels[-2], levels.pop().end()
+            around.here, around.moved = ended, around.moved or ended != around.here
+        elif word == 'then':
+            level.begin(level.here)
+        elif word in ('elif', 'else'):
+            level.branch()
+            level.empty = False
+        elif word == 'coproc':
+            level.piped = True
+        named = word == 'function' or word == 'coproc' and toks[at + 2:at + 3] == ['{'] or toks[at:at + 2] == ['time', '-p']
+        toks.taken += 2 if named else 1
+
+
+@functools.lru_cache(maxsize=8)
+def placed(text, cwd=''):
+    """(folder or None when the text can't tell it, words, in a group or after one that moved) of each command that bash runs."""
+    out, bodies, inside = [], [], [(None, True, [Level(cwd)])]
+    for step in read_shell(text)[2]:
+        opener, runs, levels = inside[-1]
+        if isinstance(step, str):
+            levels[-1].operator(step)
+        elif isinstance(step, Opened):
+            take(step.toks, step.count, levels, step.body)
+            inside.append((step.opener, step.runs, [Level(levels[-1].here, levels[-1].function or step.function)]))
+        elif isinstance(step, Closed):
+            # the ) after a pattern of a case closes nothing
+            if step.opener == opener and not (opener == '(' and levels[-1].case):
+                inside.pop()
+            elif step.opener != '(' and step.opener in (o for o, _, _ in inside):
+                while inside.pop()[0] != step.opener:
+                    pass
+        else:
+            take(step, len(step), levels, step.body)
+            rest, level = step[step.taken:], levels[-1]
+            level.empty = level.empty and not rest
+            if rest and rest[0] in HEADERS:
+                levels.append(Level(level.here, level.function, case=rest[0] == 'case'))
+            elif rest and runs:
+                out.append([level.here, rest, bool(opener or step.taken or len(levels) > 1 or level.moved)])
+                bodies += [out[-1]] if level.function else []
+                said = unwrapped(rest)
+                if said[:1] in (['cd'], ['pushd'], ['popd']):
+                    # a function runs where it is called, which a later cd may move
+                    for entry in [] if level.function else bodies:
+                        entry[0] = None
+                    bodies = bodies if level.function else []
+                    level.here = moved_to(level.here, said[1:]) if said[0] != 'popd' else None
+    return out
+
+
+def placed_within(text, cwd, depth=0):
+    """(folder, words) of each command of the text and of the texts it hands to a shell, eval, trap or a heredoc."""
+    out = [(folder, toks) for folder, toks, _ in placed(text, cwd)]
+    if depth == RUN_TEXT_DEPTH:
+        return out
+    inner = [(folder, t) for folder, toks in out for t in texts_to_run(toks)]
+    bodies = split_heredocs(text, carried)[1] if '<<' in text else []
+    # the text doesn't say which command reads a heredoc: the last one's folder stands for it
+    inner += [(out[-1][0] if out else cwd, b) for b in bodies if '<<' in b or not isinstance(b, Expanded)]
+    return out + [found for folder, t in inner for found in placed_within(t, folder, depth + 1)]
 
 
 TO_GIT = re.compile(r'^git\s+(?:commit|tag|add)\b')
@@ -1004,13 +1155,13 @@ def write_texts(cmd):
     line = ''.join(shell)
     if UNMODELLED.search(line) or comment_or_open_quote(line):
         cmd = joined_outputs_split(cmd)
-        return Split(cmd + '\n' + '\n'.join(' '.join(w) for w in words(cmd)) + downloads)
+        return Split(cmd + '\n' + '\n'.join(' '.join(w) for w in typed_words(cmd)) + downloads)
     out = []
     for seg, into_pipe in zip(segments(line), feeds_a_pipe(line)):
         if piped or into_pipe or WRITES_FILE.search(UNQUOTED(seg)) or OUTPUT_OPTION.search(seg) or not ONLY_READS.search(seg) \
                 or RUNS_INSIDE.search(seg) or RUNS_TEXT.search(seg):
             seg = joined_outputs_split(seg)
-            out.extend([seg, *(' '.join(w) for w in words(seg))])
+            out.extend([seg, *(' '.join(w) for w in typed_words(seg))])
     return Split('\n'.join(out + [joined_outputs_split(b) for b in bodies]) + downloads)
 
 
