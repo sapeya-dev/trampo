@@ -195,8 +195,8 @@ class EveryControlPath(Case):
             self.assertIn('control file', self.gate('Write', {'file_path': str(self.ws / rel), 'content': 'x'}) or '', rel)
 
     def test_the_labels(self):
-        self.assertEqual([approval.control_label(p) for p in ('workspace.yaml', 'slots/a/b.md', '.claude/hooks/x', '.claude/hooks-old/x', 'agents.md')],
-                         ['workspace.yaml', 'slots/', '.claude/hooks/', None, None])
+        self.assertEqual([approval.control_label(p) for p in ('workspace.yaml', 'slots/a/b.md', '.claude/hooks/x', '.claude/hooks-old/x', 'agents.yaml', 'agents.md', 'code/AGENTS.md')],
+                         ['workspace.yaml', 'slots/', '.claude/hooks/', None, None, 'AGENTS.md', None])
 
 
 class WritesInOtherLanguages(Case):

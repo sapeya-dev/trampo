@@ -67,9 +67,11 @@ unanswered ask is a no.
 
 - **The team's gated commands.** `gated_commands:` in `workspace.yaml` maps a plain name to a pattern over the
   words of a shell command. A matching command waits for a yes.
-- **Control files.** `workspace.yaml`, `constitution.md`, `memory/shared/grants.md`,
+- **Control files.** `AGENTS.md` and `CLAUDE.md` at the top of the workspace, `workspace.yaml`, `constitution.md`, `memory/shared/grants.md`,
   `memory/shared/approval-gates.md`, `.claude/settings.json`, and everything under `slots/`, `agents/`,
-  `findings/`, `.claude/hooks/`, `.claude/agents/` and `.claude/skills/`. They decide what the assistant may do. `modes/` is
+  `findings/`, `.claude/hooks/`, `.claude/agents/` and `.claude/skills/`. They decide what the assistant may do, or
+  what every session is told. `AGENTS.md` and `CLAUDE.md` anywhere else, such as in a code repository, are ordinary files, and a yes naming
+  one by its path (`code/app/AGENTS.md`) does not open the workspace's own; that holds for every control file. `modes/` is
   not on the list: working instructions are edited directly. The assistant writes a control file only on an
   approver's yes that names it. A file at the workspace root is named by its name (`workspace.yaml`). The settings
   file is named as `.claude/settings.json`. A control folder is named by its path with the slash (`slots/`,
@@ -302,6 +304,10 @@ These are stated in `core/protocols/gates.md` as known ways past the hooks.
   zsh's own forms `repeat 3 { }`, `=( )`, `{x}` with no spaces and `if [[ ]] { }`.
 - A hook that reads a command is passed by rewording it: quoting, a variable, a wrapper script, a function,
   command substitution, a tool the wiring does not list.
+- A shell write to the workspace's own `AGENTS.md` or `CLAUDE.md` passes the gate hook when the text can't tell which
+  file it is, such as `echo x > "$DIR/CLAUDE.md"`; the pre-push check still refuses its commit. A file one of them imports
+  or links to, other than `constitution.md`, and the other files the runtime loads (`CLAUDE.local.md`,
+  `.claude/CLAUDE.md`, `.claude/rules/`) change with no yes: a reviewer reads those.
 - A hook that times out or throws lets the call through. Every hook lets the call through when it cannot tell.
   Inside the gate, each check runs on its own: one that throws is skipped, and the checks after it still run and may
   refuse. The skip is logged by name in the workspace's `.trampo/state/hook-log.jsonl` when the call is in a workspace

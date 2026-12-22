@@ -1035,6 +1035,14 @@ class NeverList(NeverListWorld):
         self.assertIn(one, self.research())
         self.assertIn(two, self.research())
 
+    def test_an_instruction_file_at_the_top_counts_and_one_of_the_same_name_below_does_not(self):
+        told = [self.commit(name, 'rules\n') for name in ('AGENTS.md', 'CLAUDE.md')]
+        self.commit('code/AGENTS.md', 'rules\n')
+        self.mon()
+        self.mon()
+        self.assertEqual(len([n for n in self.notes() if 'no agent may change' in n]), 2)
+        self.assertTrue(all(sha in self.research() for sha in told))
+
     def test_a_trial_tick_says_it_and_remembers_nothing(self):
         sha = self.commit('constitution.md', 'rules\n')
         word, notes = agent.monitor(self.watch, 'agents-monitor', dry=True)

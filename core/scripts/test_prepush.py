@@ -968,8 +968,8 @@ class EveryKindOfChange(HistoryWorld):
                 self.seen({'slots/\u00e9': 'new\n'}, self.slots)
 
     def test_a_file_added_to_the_list_of_control_files_is_seen(self):
-        with mock.patch.object(approval, 'CONTROL_FILES', (*approval.CONTROL_FILES, 'AGENTS.md', 'Rules/CLAUDE.md')):
-            for name in ('AGENTS.md', 'agents.md', 'Rules/CLAUDE.md', 'rules/claude.md', 'Rules', 'rules'):
+        with mock.patch.object(approval, 'CONTROL_FILES', (*approval.CONTROL_FILES, 'TIDES.md', 'Rules/TIDES.md')):
+            for name in ('AGENTS.md', 'agents.md', 'CLAUDE.md', 'TIDES.md', 'tides.md', 'Rules/TIDES.md', 'rules/tides.md', 'Rules', 'rules'):
                 with self.subTest(name):
                     commit = self.made([self.team], {name: 'new\n'})
                     self.asked(self.team, commit, commit, name)
@@ -1428,6 +1428,81 @@ class YesOfTheGateHook(CopiedYesWorld):
         self.refused()
         self.back()
         self.edit(self.allowed(yes, yes))
+        self.passes()
+
+
+class InstructionFiles(YesOfTheGateHook):
+    """AGENTS.md and CLAUDE.md at the top of the workspace are pushed with a yes on record, each on its own."""
+    test_one_message_behind_two_edits_covers_one_commit_and_the_same_words_typed_again_cover_another = None
+
+    def test_each_needs_its_own_yes_and_the_same_name_elsewhere_needs_none(self):
+        for name, other in (approval.INSTRUCTIONS, approval.INSTRUCTIONS[::-1]):
+            with self.subTest(name):
+                self.edit('', name)
+                self.refused(f'changes {name}, a control file, and carries no "Approved-by:')
+                self.back()
+                self.edit(self.approve(other), name)
+                self.refused(f'is for {other}, not {name}')
+                self.back()
+                self.edit(self.approve(name), name)
+                self.passes()
+                self.edit('', f'code/{name}')
+                self.passes()
+
+    def test_a_yes_about_another_repositorys_file_covers_no_push(self):
+        for name in ('AGENTS.md', 'constitution.md'):
+            self.edit(self.approve(name, text=f'Yes, change code/app/{name}'), name)
+            self.refused('typed message')
+            self.back()
+
+    def test_the_yes_the_gate_asks_for_at_a_link_covers_its_push(self):
+        import hooks
+        (self.ws / 'AGENTS.md').write_text('rules\n')
+        (self.ws / 'CLAUDE.md').symlink_to('AGENTS.md')
+        testenv.sh(self.ws, 'git', 'add', 'AGENTS.md', 'CLAUDE.md')
+        testenv.sh(self.ws, 'git', 'commit', '-q', '-m', 'link')
+        self.unchecked()
+        for n, (cmd, name) in enumerate((('echo x > CLAUDE.md', 'AGENTS.md'), ('ln -sf notes.md CLAUDE.md', 'CLAUDE.md'),
+                                         ('rm CLAUDE.md && echo x > CLAUDE.md', 'CLAUDE.md'))):
+            with self.subTest(cmd):
+                testenv.sh(self.ws, 'git', 'fetch', '-q', 'origin')
+                self.back()
+                said = [('human', 'hello')] * n + [('human', f'Approved {name}')]
+                self.assertIsNone(hooks.gate_why({'tool_name': 'Bash', 'tool_input': {'command': cmd}, 'cwd': str(self.ws), 'session_id': self.sitting,
+                                                  'transcript_path': testenv.sitting(self.ws, self.sitting, *said)}))
+                ref = [e for e in common.session_events(self.ws, self.sid) if e.get('ev') == 'approve'][-1]['event_id']
+                self.commit('ledger', f'telemetry/events/{self.sid}.jsonl', None)
+                testenv.sh(self.ws, 'sh', '-c', cmd)
+                testenv.sh(self.ws, 'git', 'commit', '-qam', f'change\n\nApproved-by: Robin Vale {ref}')
+                self.passes()
+
+    def test_a_merge_brings_in_an_approved_change_and_no_other(self):
+        for trailer, fine in ((None, False), (self.approve('CLAUDE.md'), True)):
+            testenv.sh(self.ws, 'git', 'checkout', '-q', '-b', f'side-{fine}')
+            self.edit(trailer or '', 'CLAUDE.md')
+            testenv.sh(self.ws, 'git', 'checkout', '-q', 'main')
+            self.commit('main work', f'other-{fine}.md', 'y\n')
+            testenv.sh(self.ws, 'git', 'merge', '-q', '--no-ff', '-m', 'merge', f'side-{fine}')
+            self.passes() if fine else self.refused('CLAUDE.md, a control file')
+            testenv.sh(self.ws, 'git', 'reset', '-q', '--hard', 'HEAD^1')
+
+    def test_after_an_upgrade_old_commits_stand_and_an_unpushed_one_is_approved_by_its_name(self):
+        import hooks
+        for name in approval.INSTRUCTIONS:
+            self.edit('', name)
+        self.unchecked()
+        testenv.sh(self.ws, 'git', 'fetch', '-q', 'origin')
+        self.commit('work', 'notes.md', 'x\n')
+        self.passes()
+        testenv.sh(self.ws, 'git', 'fetch', '-q', 'origin')
+        self.edit('', 'AGENTS.md')
+        r = self.push()
+        self.assertNotEqual(r.returncode, 0)
+        yes, commit = re.search(YES, r.stderr).groups()
+        cmd = f'python3 prepush.py adopt {self.ws} {commit}'
+        self.assertIsNone(hooks.gate_why({'tool_name': 'Bash', 'tool_input': {'command': cmd}, 'cwd': str(self.ws), 'session_id': self.sitting,
+                                          'transcript_path': testenv.sitting(self.ws, self.sitting, ('human', yes))}))
+        self.commit('ledger', f'telemetry/events/{self.sid}.jsonl', None)
         self.passes()
 
 

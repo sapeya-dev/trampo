@@ -412,7 +412,7 @@ def control_patterns(ws):
     component, at the start of a word, after ./ or after the workspace's own path."""
     roots = '|'.join(f'(?<={re.escape(str(r))}/)' for r in {Path(ws), Path(os.path.realpath(ws))})
     out = []
-    for rel in approval.CONTROL_FILES:
+    for rel in (f for f in approval.CONTROL_FILES if f not in approval.INSTRUCTIONS):
         out.append((approval.control_label(rel), rf'(?i:(?<![\w.-]){re.escape(rel if rel.startswith(".") else Path(rel).name)})'))
     for d in approval.CONTROL_DIRS:
         start = r'(?<![\w.-])' if d.startswith('.') else rf'(?:(?<=[\s"\'=<>(])|(?<=\./)|{roots})'
@@ -424,11 +424,55 @@ def control_patterns(ws):
 SKILL_PATH = re.compile(r'(?i)(?<![\w.-])\.(?:claude|agents)/skills/[^\s;&|<>"\']*')
 
 
-def written_controls(ws, cmd):
+INSTRUCTION_PATH = re.compile(rf'(?i)[^\s;&|<>"\'=(),]*(?<![\w.-])(?:{"|".join(map(re.escape, approval.INSTRUCTIONS))})(?![\w-]|\.\w)')
+
+
+# what a program does to a link it writes onto: opens the file it leads to, or puts another file in its place
+OPENS, REPLACES = ('tee', 'truncate', 'dd', 'curl', 'wget', 'cp'), ('ln', 'mv', 'install', 'rsync', 'sed', 'perl')
+REDIRECT = '\1'
+
+
+def instruction_writes(ws, cmd, cwd):
+    """For each write onto an instruction file, the labels its commit may need: two when the text can't tell which."""
+    bare = re.sub(r"""[\\"']""", '', cmd).casefold()
+    if not any(f.casefold() in bare for f in approval.INSTRUCTIONS):
+        return []
+    # a redirect stands as a word of its own, since placed_within() leaves redirects out
+    line = re.sub(r'[&<]?>+[|&]?(?!\()', f' {REDIRECT} ', shellread.joined_outputs_split(cmd) + shellread.downloads_spelled_out(cmd))
+    whole = shellread.write_texts(cmd)
+    placed = [(folder, toks, whole if shellread.PIPED_TO_A_RUNNER.search(cmd) else None) for folder, toks in shellread.placed_within(line, str(cwd))]
+    # a heredoc may hold another language: its paths count from the last folder
+    placed += [(placed[-1][0] if placed else str(cwd), [body], whole) for body in shellread.split_heredocs(line)[1]]
+    values, gone, out = {}, set(), []
+    for folder, toks, text in placed:
+        values.update([('PWD', folder or '$PWD'), *(t.split('=', 1) for t in toks if re.match(r'\w+=', t))])
+        # what a shell is given is judged on its own, and what is printed or recorded is no command
+        said = text is None and (shellread.ONLY_READS.search(' '.join(toks)) or shellread.COMMIT.search(' '.join(toks)))
+        given = shellread.texts_to_run(toks)
+        toks = [re.sub(r'\$\{?(\w+)\}?', lambda m: values.get(m[1], m[0]), t) for t in toks if t not in given and not (said and re.search(r'\s', t))]
+        words = toks[shellread.program_at(toks):] or ['']
+        program = os.path.basename(words[0])
+        command = shellread.Split(' '.join(toks).replace(REDIRECT, '>')) if text is None else text
+        for word, redirected in dict.fromkeys((m[0], n > 0 and toks[n - 1] == REDIRECT) for n, t in enumerate(toks) if folder for m in INSTRUCTION_PATH.finditer(t)):
+            path = os.path.normpath(os.path.join(folder, os.path.expanduser(word)))
+            if program in ('rm', 'unlink', 'mv') or words[:2] in (['git', 'rm'], ['git', 'mv']) and not {'--cached', '-n', '--dry-run'} & set(words):
+                gone.add(path)
+            own = approval.control_at(ws, path)
+            target = approval.control_at(ws, os.path.realpath(path)) or own
+            if not target or not shellread.shell_write(command, [rf'(?<![^\s;&|<>"\'=(,]){re.escape(word)}(?![\w-]|\.\w)'], raw=True):
+                continue
+            onto = redirected or program in OPENS and not (program == 'cp' and any(re.match(r'-\w*[adPR]|--', t) for t in toks))
+            replaced = path in gone or program in REPLACES and not redirected
+            out.append({own} if replaced else {target} if onto else {own, target})
+    return [labels - {None} for labels in out if labels != {None}]
+
+
+def written_controls(ws, cmd, cwd=None):
     """(labels, why): the label of every control path the command writes, or why it is refused outright. A note fed
     to cat or handed to the event script may name a control path."""
+    instructions = instruction_writes(ws, cmd, cwd or ws)
     cmd = shellread.write_texts(cmd)
-    labels = {l for l, pat in control_patterns(ws) if shellread.shell_write(cmd, [pat], raw=True)}
+    labels = {l for l, pat in control_patterns(ws) if shellread.shell_write(cmd, [pat], raw=True)}.union(*instructions)
     for path in {m.group(0) for m in SKILL_PATH.finditer(cmd)}:
         if not shellread.shell_write(cmd, [rf'(?<![\w.-]){re.escape(path)}(?![^\s;&|<>"\'])'], raw=True):
             continue
@@ -437,7 +481,7 @@ def written_controls(ws, cmd):
         label = approval.control_label(path)
         if label:
             labels.add(label)
-    if len(labels) > 1:
+    if len(labels) > 1 and labels not in instructions:
         return labels, (f'this command changes more than one control file ({", ".join(sorted(labels))}). Each changes on its '
                         'own yes: one command for each')
     return labels, None
@@ -447,17 +491,18 @@ FOLDER_HINT = ' (with its slash, or the path of the file: the folder\'s word alo
 
 
 def control_why(ws, data, cmd, path):
-    label, rel = None, None
+    labels, rel = set(), None
     if path and inside(path, ws):
         rel = within(path, ws).as_posix()
-        label = approval.control_label(rel)
+        labels = {approval.control_label(rel)} - {None}
     elif cmd:
-        labels, why = written_controls(ws, cmd)
+        labels, why = written_controls(ws, cmd, data.get('cwd'))
         if why:
             return why
-        label = next(iter(labels), None)
-    if not label:
-        return None
+    return '\n'.join(filter(None, [label_why(ws, data, cmd, rel, label) for label in sorted(labels)])) or None
+
+
+def label_why(ws, data, cmd, rel, label):
     if approval.skill_problem(label):
         return approval.skill_problem(label)
     if common.storage_of(ws) == 'files':

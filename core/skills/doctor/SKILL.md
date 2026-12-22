@@ -34,7 +34,7 @@ sending, run `telemetry.py . off` and read out what it prints. `TELEMETRY.md` at
 - A memory file over the team's word cap: split first, compress only with a person's yes.
 - A memory file no index routes to: add its row.
 - `constitution.md` that nothing loads at a session's start, so the team's own rules are not in force: add the line the
-  warning names to `CLAUDE.md`.
+  warning names to `CLAUDE.md`, with an approver's yes naming that file, since it is a control file.
 - `.claude/settings.json` without the `claudeMdExcludes` line, so a session would take instructions from a file left in a
   record: add the line the warning names, with an approver's yes, since it is a control file.
 - A gated action with no backstop named in `workspace.yaml`: ask an approver what stops it outside the hook.
