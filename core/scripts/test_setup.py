@@ -620,7 +620,7 @@ class FindingsSetup(Case):
     def test_answers_with_a_line_that_fits_nowhere_are_refused_by_its_number(self):
         self.answers_with('security')
         text = self.answers.read_text().rstrip('\n') + '\n'
-        self.answers.write_text(text + 'gated_commands:\n  send: s\n  - FAKE\n')
+        self.answers.write_text(text + 'extra:\n  send: s\n  - FAKE\n')
         with self.assertRaises(setup.Refused) as e:
             setup.answers_of(self.answers)
         self.assertIn(f'line {text.count(chr(10)) + 3} of the answers', str(e.exception))
