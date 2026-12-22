@@ -110,6 +110,9 @@ fingerprint, failure as one plain line, evidence as the sha256 of an evidence fi
 false). You never fix it, and you put your reasons in the evidence file, never in the list.
 A refusal stops the item: when a hook, the sandbox or a permission refuses a command, park with the exact command.
 Never reach the same effect through another tool, a script, a peer or a plugin or MCP tool, which run outside the sandbox.
+When "git commit" exits 0 and prints "Unable to create ... packed-refs.lock: Operation not permitted", that line is harmless
+and no refusal: go on, and never filter it out by its name. After a rebase, look at "git status": git may still say you are
+cherry-picking and refuse an amend or a merge, so make a new commit and say so in your report.
 You never read production: a step that needs a production read is an ask in your report, never attempted.
 Done when the item's "Done when" is stated with its evidence, or a clean park is stated:
 what is missing, who owns it, and what resumes it.

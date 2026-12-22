@@ -2410,6 +2410,14 @@ class Rails(Case):
         self.assertIn('recursively on a path that starts with a variable', brief)
         self.assertIn('by pattern', brief)
 
+    def test_a_worker_is_told_which_git_warning_is_no_refusal_and_never_to_filter_it(self):
+        root = HERE.parent.parent
+        prompt = (root / 'docs/agents.md').read_text().split('The worker prompt')[1].split('```')[1]
+        for name, text in (('brief', (root / 'modules/mode-run/templates/brief.md').read_text()), ('worker prompt', prompt)):
+            text = ' '.join(text.split())
+            for words in ('packed-refs.lock', 'exits 0', 'harmless and no refusal', 'never filter it out by its name', 'After a rebase'):
+                self.assertIn(words, text, name)
+
 
 class Guard(Case):
     def setUp(self):

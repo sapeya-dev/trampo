@@ -25,6 +25,9 @@ The files to read before anything else: the item's session record, `modes/card.m
 - A refusal stops the item. When a hook, the sandbox or a permission refuses a command, park with the exact command
   and the words of the refusal. Never reach the same effect another way: not another tool, a script, a peer or a
   plugin or MCP tool, which run outside the sandbox.
+- When `git commit` exits 0 and prints `Unable to create ... packed-refs.lock: Operation not permitted`, that line is
+  harmless and no refusal: go on, and never filter it out by its name. After a rebase, look at `git status`: git may
+  still say you are cherry-picking and refuse an amend or a merge, so make a new commit and say so in your report.
 - You never read production. A step that needs a production read is an ask in your report, never attempted: a
   person reads production through the redacting monitoring slot, in their own session.
 - Never delete recursively on a path that starts with a variable, and never stop processes by pattern: name the
