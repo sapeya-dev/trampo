@@ -563,43 +563,45 @@ def removals(folder, toks):
 
 
 def controls_in(ws):
-    """A function from a folder to {name in it, in one letter case: (its path, the labels of the control files there now that go with it)}."""
-    held = []
-    for top in dict.fromkeys(approval.checkouts(str(ws))):
-        skills = [f'{d}/{name}' for d in approval.SKILL_DIRS if os.path.isdir(os.path.join(top, d)) for name in os.listdir(os.path.join(top, d))]
-        held += [(top, os.path.join(top, rel), approval.control_label(rel if rel not in approval.CONTROL_DIRS else rel + '/x'))
-                 for rel in (*approval.CONTROL_FILES, *approval.CONTROL_DIRS, *skills) if os.path.lexists(os.path.join(top, rel))]
-
+    """A function from a folder and one part of a path to [(path, the labels of the control files there now that go with it)]."""
+    readable_names = lambda folder: [name for found in next(os.walk(folder), ())[1:] for name in found]
+    tops = dict.fromkeys([os.path.abspath(ws), *approval.checkouts(str(ws))])
+    held = [(top, os.path.join(top, rel), approval.control_label(rel + '/x' * (rel in approval.CONTROL_DIRS))) for top in tops for rel in
+            (*approval.CONTROL_FILES, *approval.CONTROL_DIRS, *(f'{d}/{name}' for d in approval.SKILL_DIRS for name in readable_names(os.path.join(top, d)))) if os.path.lexists(os.path.join(top, rel))]
+    labels_of = lambda path: {approval.control_label(path[len(top) + 1:]) for top in tops if path.casefold().startswith(top.casefold() + '/')} - {None}
     @functools.lru_cache(maxsize=None)
-    def inside_of(folder):
-        start, out = folder.rstrip('/') + '/', {}
+    def inside_of(start, wild):
+        out = {name.casefold(): (start + name, labels_of(start + name)) for name in (readable_names(start) if wild and labels_of(start + 'x') else ())}
         for top, path, label in held:
             if path.casefold().startswith(start.casefold()):
                 name = path.split('/')[start.count('/')]
                 # the workspace's own folder and those above it carry no label
                 out.setdefault(name.casefold(), (start + name, set()))[1].update({label} if start.count('/') > top.count('/') else ())
-        label = None if out else approval.control_at(ws, start + 'x')
-        # os.walk() has no names for a file or a folder that can't be read
-        names = [name for found in next(os.walk(folder), ())[1:] for name in found] if label else []
-        return out or {name.casefold(): (start + name, {label}) for name in names}
-    return inside_of
+        return out
+    def reached(folder, part):
+        start, wild = folder.rstrip('/') + '/', part == '.' or bool(re.search(r'[*?\[]', part))
+        names = inside_of(start, wild)
+        if not wild:
+            return [names.get(part.casefold()) or (start + part, labels_of(start + part))] if os.path.lexists(start + part) else []
+        # reading a pattern takes the square of its length, so one longer than any name counts as matching them all
+        pattern = '*' if part == '.' or len(part) > 255 else part.casefold().replace('[^', '[!')
+        return [names[name] for name in fnmatch.filter(names, pattern) if part[0] == '.' or name[0] != '.']
+    return reached
 
 
 def removed_controls(ws, cmd, cwd):
     """The labels of the control files the command removes or moves away: by name, with their folder or by a pattern."""
-    commands = shellread.placed_within(cmd, cwd) + shellread.placed_if_cd_fails(cmd, cwd)
-    paths = dict.fromkeys(found for folder, toks in commands for found in removals(folder, toks))
-    inside_of, real, labels = controls_in(ws) if paths else None, functools.lru_cache(maxsize=None)(os.path.realpath), set()
+    paths = dict.fromkeys(found for read in (shellread.placed_within, shellread.placed_if_cd_fails) for folder, toks in read(cmd, cwd) for found in removals(folder, toks) if found[1])
+    reached, real, labels = controls_in(ws) if paths else None, functools.lru_cache(maxsize=None)(os.path.realpath), set()
     for folder, path in paths:
-        head, rest = re.match(r'(?s)((?:[^*?\[]*/)?)(.*)', os.path.expanduser(path).rstrip('/')).groups()
+        head, rest = re.match(r'(?s)((?:[^*?\[]*/)?(?:\.\.\Z)?)(.*)', os.path.expanduser(path).rstrip('/')).groups()
         head = os.path.join(os.path.normpath(folder) if folder else '', head)
-        if not os.path.isabs(head) or len(head) >= shellread.LONGEST_PATH or not os.path.isdir(head):
-            continue
-        found = [(real(head), ())]
-        for part in os.path.normpath(rest).casefold().split('/'):
-            found = [names[name] for names in (inside_of(at) for at, _ in found) for name in ([part] if part in names else fnmatch.filter(names, part))
-                     if part[:1] == '.' or name[0] != '.']
-        labels.update(*(gone for _, gone in found))
+        if os.path.isabs(head) and len(head) < shellread.LONGEST_PATH and os.path.isdir(head):
+            # as typed too: a control folder may be a link that leads out of the workspace
+            found = [(at, ()) for at in {os.path.normpath(head), real(head)}]
+            for part in os.path.normpath(rest).split('/'):
+                found = [f for at, _ in found for f in reached(at, part)]
+            labels.update(*(gone for _, gone in found))
     return labels
 
 

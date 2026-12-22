@@ -151,7 +151,7 @@ class Removals(test_approval.Case):
         (self.ws / 'many').mkdir()
         size = 200_000
         shapes = {'names': 'rm ' + ' '.join(f'a{n}' for n in range(size // 7)), 'folders': 'rm ' + ' '.join(f'{n}/x' for n in range(size // 8)), 'patterns': 'rm ' + ' '.join(f'*{n}' for n in range(size // 7)),
-                  'deep patterns': 'rm ' + ' '.join(f'*/*{n}' for n in range(size // 9)), 'one word': 'rm ' + 'a/' * (size // 2), 'stars': 'rm ' + '*a' * (size // 2), 'commands': 'rm b;' * (size // 5),
+                  'deep patterns': 'rm ' + ' '.join(f'*/*{n}' for n in range(size // 9)), 'one word': 'rm ' + 'a/' * (size // 2), 'one name': 'rm ' + 'a' * size, 'commands': 'rm b;' * (size // 5),
                   'moves': 'cd a;rm b;' * (size // 10), 'listing': 'rm ' + 'many/* ' * (size // 7),
                   'short brackets': 'rm ' + ('[' * 250 + ' ') * (size // 251), 'distinct brackets': 'rm ' + ' '.join('[' * 240 + str(n) for n in range(size // 245)),
                   'short stars': 'rm ' + ' '.join('*t' * 120 + str(n) for n in range(size // 245)), 'bracket parts': 'rm ' + ('[' * 250 + '/') * (size // 251), 'not': 'rm ' + ' '.join(f'[^{n}]z*' for n in range(size // 10))}
