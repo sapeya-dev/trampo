@@ -964,7 +964,6 @@ def sid(n):
 
 
 OPUS = 'claude-opus-5-6'
-claims_stamp = claims.stamp
 ORDERS = int(os.environ.get('ORDERS', 15))
 
 
@@ -1522,7 +1521,7 @@ class DeadWorker(DispatchWorld):
         self.go()
         self.assertIn('A worker before you may have left work', (self.ws / 'sessions/export/workers/W-1.goal').read_text())
 
-    def test_a_claim_of_another_copy_holds_the_item_at_coding_and_not_a_parked_one(self):
+    def test_a_claim_of_another_copy_holds_the_item_at_coding_and_parked_until_somebody_says_the_worker_is_gone(self):
         self.coding(1)
         self.listed((1, 'failed'))
         with mock.patch.object(claims, 'copy_of', lambda ws: 'another-copy'):
@@ -1816,15 +1815,16 @@ class DeadWorker(DispatchWorld):
 
     def away(self, key='app', at=None):
         """Another copy of the workspace claims a work area for W-1, as it does for a worker of its own."""
-        with mock.patch.object(claims, 'copy_of', lambda ws: 'another-copy'), mock.patch.object(claims, 'stamp', lambda: at or claims_stamp()):
+        stamp = claims.stamp()
+        with mock.patch.object(claims, 'copy_of', lambda ws: 'another-copy'), mock.patch.object(claims, 'stamp', lambda: at or stamp):
             self.assertIsNone(claims.take(self.ws, 'area', key, 'W-1', 'run export'))
 
     def test_the_word_that_a_worker_is_gone_covers_no_claim_made_after_it(self):
         self.go()
-        self.away('before', '2026-01-05T10:00:00Z')
+        self.away('before')
         self.cell('gone')
         self.assertIn('its worker is gone', run.worker_next(run.Run(self.ws, 'export'), 'W-1', *self.fate()))
-        self.away('after')
+        self.away('after', '2026-01-05T10:00:00Z')
         for phase in ('Coding', 'parked'):
             self.to(phase)
             self.refused('another copy of the workspace holds a claim', without=['"parked"'])
@@ -1841,7 +1841,6 @@ class DeadWorker(DispatchWorld):
             with mock.patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': config} if config else {}):
                 self.prompt(n)
             self.assertIn('then dispatch W-1 again', run.start_why(self.ws, line))
-            time.sleep(1)
             self.cell('gone')
 
     def test_an_item_closed_before_it_reached_coding_still_asks_for_the_worker_it_was_dispatched_to(self):
@@ -1976,8 +1975,6 @@ class DeadWorker(DispatchWorld):
             elif step == 'gone' and not live() and not away:
                 typed(run.cell_command(run.Run(self.ws, 'export'), 'W-1', 'gone').strip('`'))
         self.rows = listed
-        if 'claim' in trail:
-            time.sleep(1)
         for _ in range(6):
             passed, said = dispatch()
             self.assertFalse(passed and (live() or away), trail)

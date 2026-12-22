@@ -576,7 +576,7 @@ def record_left(run, item):
     return {'end': 'closed', 'block': 'parked'}.get(said)
 
 
-GONE = re.compile(r'gone (\S+) by (.+)')
+GONE = re.compile(r'gone (\S+) by (.+?)(?: \(claims seen: ([0-9a-f ]+)\))?')
 
 
 def seconds(stamped):
@@ -593,9 +593,16 @@ def started(ws, item, since):
 
 
 def last_word(run, item):
-    """(when, who) of the word in the worker cell that the item's worker is gone; (0, '') without one."""
+    """(when, who, the claims of other copies seen then) of the word in the worker cell that the item's worker is gone, or zeros."""
     said = GONE.fullmatch(run.ledger().get(item, {}).get('worker') or '')
-    return (seconds(said[1]), said[2]) if said else (0, '')
+    return (seconds(said[1]), said[2], set((said[3] or '').split())) if said else (0, '', set())
+
+
+def claimed_away(run, item):
+    """The claims other copies of the workspace hold for the item, each as a short digest: two machines' clocks say no order."""
+    here = claims.copy_of(run.ws)
+    return {hashlib.sha256(f"{n} {r.get('at')}".encode()).hexdigest()[:8] for n, r in claims.shared(run.ws)
+            if r.get('item') == item and r.get('copy') != here}
 
 
 def said_gone(run, item):
@@ -606,7 +613,8 @@ def said_gone(run, item):
     if session and fate != 'ended':
         raise Refused(f'{item} is not said to be gone: {worker_next(run, item, fate, why, session)}')
     who = cell(shown(common.identity(run.ws), 40)).replace('`', "'")
-    return f"gone {now_stamp()} by {who or 'someone with no name set'}"
+    seen = ' '.join(sorted(claimed_away(run, item)))
+    return f"gone {now_stamp()} by {who or 'someone with no name set'}" + (f' (claims seen: {seen})' if seen else '')
 
 
 def cell_command(run, item, worker):
@@ -634,7 +642,7 @@ def worker_fate(run, item, listing):
     # closing an item removes its binding, and its goal file still says that it was dispatched
     since, tree = last or (max((f.stat().st_mtime for f in (Path(run.ws) / 'sessions').glob(f'*/workers/{item}.goal')), default=0), None)
     begun = max([since, *(seconds(at) for at, i, _, to, _ in run.moves() if i == item and to in WORKED)])
-    said, who = last_word(run, item)
+    said, who, seen = last_word(run, item)
     gone = said >= begun and not any(at > said for at, _ in marks.values()) and said
     rows, unread = listing() if known or since else ([], '')
     record = Path(os.path.realpath(Path(run.ws) / 'sessions' / item))
@@ -673,8 +681,7 @@ def worker_fate(run, item, listing):
             return 'unsure', f'{says}, a word not known here. End it with `claude stop {session}` and ask again', session
         if max(r['started'], marks.get(session, (0,))[0]) >= since and (not shared or session in marks or fits(r)):
             ended.append((r['started'], says, session))
-    unchecked = ['another copy of the workspace holds a claim for it'] if any(
-        r.get('item') == item and r.get('copy') != here and not 0 < seconds(r.get('at')) < int(gone) for _, r in claims.shared(run.ws)) else []
+    unchecked = ['another copy of the workspace holds a claim for it'] if claimed_away(run, item) - (seen if gone else set()) else []
     if gone and not unchecked:
         return 'gone', f'{who} said so at {datetime.fromtimestamp(said, timezone.utc).strftime(common.TS)}', None
     unchecked += [unread] if rows is None else []
