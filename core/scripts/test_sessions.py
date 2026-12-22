@@ -668,6 +668,29 @@ class PersonsSession(RecoveryWorld):
                         self.assertEqual(len(self.launched.read_text().splitlines()), 2)
         self.assertEqual(fresh, [(a, b) for a in ('failed', 'gone') for b in ('working', 'failed', 'gone')])
 
+    def test_a_resume_that_fails_at_every_tick_tells_a_person_once_a_day(self):
+        self.opened(self.a)
+        (self.top / 'resume-fails').write_text('')
+        reads, real, now = [], runtime.sessions, int(time.time())
+        self.raw(worker(1, 'failed'))
+
+        def listed(rt='claude'):
+            launches = len(self.launched.read_text().splitlines()) if self.launched.exists() else 0
+            if launches > len(reads):
+                reads.append(launches)
+                self.raw(worker(1, 'working'))
+            else:
+                self.raw(worker(1, 'failed'))
+            return real(rt)
+        with mock.patch.object(runtime, 'sessions', listed):
+            for n in range(9):
+                self.recover('c1', now + n * agent.DAY / 3)
+        self.assertEqual(len(reads), 9)
+        sent = [n for f in agent.kept(self.bot).glob('agent-*.notices') for n in json.loads(f.read_text()).values()]
+        self.assertEqual(len(sent), 3, sent)
+        self.assertIn('The next tick tries again', sent[0]['text'])
+        self.assertIn('launch program: printed nothing', sent[0]['research'])
+
     def test_a_resume_that_printed_no_id_is_not_resumed_again_beside_a_person(self):
         self.opened(self.a)
         (self.top / 'prints').write_text('launched\n')

@@ -1733,8 +1733,12 @@ def resumed(ws, name, cfg, unit, old, pool, now):
         rows = listed(ws)[0]
         if rows is None or any(runtime.named(r, old) and (r['who'] == 'person' or r['state'] in runtime.RUNNING) for r in rows):
             record(ws, name, unit, old)
-            return not_resumed(ws, name, unit, old, now) or Held(
-                f'{unit}: its resume failed ({shown(out, 120)}) and its old session has ended since; the next tick resumes it again')
+            why = not_resumed(ws, name, unit, old, now)
+            if why is None:
+                why = Held(f'{unit}: its resume failed and its old session has ended since. The next tick tries again. If this comes '
+                           'back, check why the launch program fails.')
+                tell(ws, name, [f'left:resumed:{unit}'], why, now, research=f'session: {old}; launch program: {shown(out, 120) or "printed nothing"}')
+            return why
         how = f'its resume failed ({shown(out, 120)}), a new worker started from its records'
         ok, out = start(ws, cfg, pool, unit, now, lane='item')
         if isinstance(out, Held):
