@@ -111,11 +111,11 @@ written without it: an approver the team removed doesn't come back through an ed
 the removal. A merge needs none for bringing in approved changes, or for settling a conflict with the team's version,
 also when the team changes the file again before the push.
 
-A branch whose name differs from the team branch only in letter case, any letter's, or in how an accent is stored may be
-the same branch to the remote, and the check can't see the remote's disk. A push that creates or deletes such a branch is refused. One that updates it is checked as a push to
-the team branch, against the team's copy as this clone last fetched it. So once the team changes a control file, that
-branch has to take the team branch in before its next push, and it can still undo a control-file change that
-the clone has not fetched.
+A branch whose name differs from the team branch only in letter case, any letter's, or in how an accent is stored may
+be the same branch to the remote, and the check can't see the remote's disk. A push that creates or deletes such a
+branch is refused. One that updates it is checked as a push to the team branch, against the team's copy as this clone
+last fetched it. So once the team changes a control file, that branch has to take the team branch in before its next
+push, and it can still undo a control-file change that the clone has not fetched.
 
 Known limits: a copy that reached the team branch before this rule, or past the hook, with another time or none cannot
 be told from a second message.
