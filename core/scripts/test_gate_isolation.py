@@ -86,7 +86,7 @@ class ThroughTheEntry(Case):
 
 class TheTestListsEveryCheck(unittest.TestCase):
     def test_every_named_check_before_the_gated_action_is_in_the_list(self):
-        order = inspect.getsource(hooks.gate_why) + inspect.getsource(hooks.answer_of)
+        order = inspect.getsource(hooks.read_call) + inspect.getsource(hooks.answer_of)
         names = re.findall(r"\(\s*'(\w+)',\s*lambda", order)
         names += re.findall(r"guarded\([^,]+,\s*'(\w+)'", order)
         before = {n for n in names if order.index(f"'{n}'") < order.index("'gated_why'")}

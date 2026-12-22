@@ -96,6 +96,23 @@ def shell_text(tool, given):
     return '\n'.join([str(given.get('command') or ''), str(given.get('code') or ''), *batch]).strip()
 
 
+JOINS_LINES = ('shell', 'bash', 'sh', 'zsh')
+
+
+def joined_call(data):
+    """The call with each continued line of its shell text joined to the next, or None when it holds none. A backslash
+    continues no line in PowerShell, and another language has its own quotes and comments."""
+    tool, given = str(data.get('tool_name') or ''), data.get('tool_input') or {}
+    if not SHELL_TOOL.match(tool) or tool.lower() == 'powershell':
+        return None
+    def fix(v):
+        return (shellread.joined(v) if isinstance(v, str) else {k: fix(x) for k, x in v.items()} if isinstance(v, dict)
+                else [fix(x) for x in v] if isinstance(v, list) else v)
+    shell = str(given.get('language') or 'shell').lower() in JOINS_LINES
+    one = {k: v if k == 'code' and not shell else fix(v) for k, v in given.items()}
+    return {**data, 'tool_input': one} if one != given else None
+
+
 def within(path, top):
     """The path relative to top, or None outside it. A folder is the one the disk says it is: where the disk ignores
     letter case, another spelling of top is top."""
@@ -119,6 +136,8 @@ def transcript_of(data):
 
 # with the longest wait of each hook these stay under its limit in hooks.json
 MARK_SECONDS, SECRET_SECONDS, GATE_SECONDS, PUSH_SECONDS, STOP_SECONDS = 1.0, 2.5, 6.0, 4.0, 6.0
+# a second reading that is not done by then is dropped, so that the push check still runs
+JOINED_BY = 10.0
 MOST_WORKSPACES = 5
 CROWDED = (f'more than {MOST_WORKSPACES} folders above this call hold a workspace.yaml, too many to ask each in time, and leaving '
            'one out could leave out the real workspace. A person removes the ones that do not belong: ')
@@ -132,6 +151,7 @@ def limited(seconds, call):
     """`call()`, stopped by OutOfTime after `seconds`, also while it waits on a pipe or a program."""
     def stop(*_):
         raise OutOfTime()
+    began, outer = time.monotonic(), signal.getitimer(signal.ITIMER_REAL)[0]
     before = signal.signal(signal.SIGALRM, stop)
     try:
         try:
@@ -143,6 +163,8 @@ def limited(seconds, call):
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, before)
+        if outer:
+            signal.setitimer(signal.ITIMER_REAL, max(outer - (time.monotonic() - began), 0.05), 1)
 
 
 def also_asked(ws, cwd, path=None):
@@ -161,6 +183,7 @@ def in_turn(seconds, ws, others, ask):
 
     def turn(w):
         return ask(w) if common.small_settings(w) and (w == ws or common.names_a_workspace(w)) else None
+    seconds = min(seconds, signal.getitimer(signal.ITIMER_REAL)[0] or seconds)
     # a long read cannot be stopped midway, and the time it overruns is not taken from the others
     ends, least = time.monotonic() + seconds, seconds / len(turns)
     while turns and time.monotonic() < ends:
@@ -185,10 +208,27 @@ def subject_of(ws, sid):
     return next((e['subject'] for e in common.session_events(ws, sid) if e.get('subject')), '')
 
 
+class Reading:
+    """What one reading of a call would write, held until the whole call has its answer."""
+
+    def __init__(self):
+        self.yeses, self.waits, self.unnamed = [], {}, None
+
+
+READING = []
+
+
+def approve(ws, sid, line):
+    if READING:
+        READING[0].yeses.append((ws, sid, line))
+    else:
+        common.append(ws, sid, {'ev': 'approve', **line})
+
+
 def record(ws, session, **fields):
     here = common.active(ws, session)
     if here:
-        common.append(ws, here[0], {'ev': 'approve', **fields})
+        approve(ws, here[0], fields)
 
 
 def ask(ws, data, gate, key, text, **fields):
@@ -681,19 +721,32 @@ def adopt_why(ws, data, cmd):
             return (f'{said} is an approval, so it needs the approver\'s own typed yes naming the commit, for example '
                     f'"Yes, I approve commit {key}". Show them what the commit changes first (git show {key}).\n'
                     + (why or 'A reply through the bridge does not count for this'))
-        common.append(ws, here[0], {'ev': 'approve', 'gate': prepush.ADOPTED, 'by': by, 'via': via, 'key': key, 'commit': full,
-                                    'sitting': data.get('session_id'), **proof})
+        approve(ws, here[0], {'gate': prepush.ADOPTED, 'by': by, 'via': via, 'key': key, 'commit': full,
+                              'sitting': data.get('session_id'), **proof})
     return None
 
 
 def waiting_in(ws, data):
     """(file, {what the sitting was refused and still waits on: how many messages had been typed by then})."""
     store = common.state_dir(ws) / ('waiting.' + re.sub(r'[^\w-]', '', str(data.get('session_id'))) + '.json')
+    held = READING[0].waits if READING else {}
+    return store, held[store] if store in held else waits_at(store)
+
+
+def waits_at(store):
     try:
         waiting = json.loads(store.read_text(encoding='utf-8'))
     except (OSError, ValueError):
         waiting = {}
-    return store, ({k: v for k, v in waiting.items() if isinstance(v, int)} if isinstance(waiting, dict) else {})
+    return {k: v for k, v in waiting.items() if isinstance(v, int)} if isinstance(waiting, dict) else {}
+
+
+def keep_waiting(store, waiting):
+    if READING:
+        READING[0].waits[store] = waiting
+        return
+    store.parent.mkdir(parents=True, exist_ok=True)
+    store.write_text(json.dumps(waiting), encoding='utf-8')
 
 
 SLOT_RUNNER = Path(__file__).resolve().parent / 'slot.py'
@@ -755,10 +808,11 @@ def gated_why(ws, cfg, data, cmd):
         subject = subject_of(ws, sid)
         grants = approval.granted(ws, gate, kind, sid, data.get('cwd') or str(ws), runs, cfg)
         if all(grants):
-            common.append(ws, sid, {'ev': 'approve', 'gate': gate, 'by': 'grant', 'via': 'grant', 'subject': subject,
-                                    'ref': shown(grants[0]['title'], 100)})
+            approve(ws, sid, {'gate': gate, 'by': 'grant', 'via': 'grant', 'subject': subject, 'ref': shown(grants[0]['title'], 100)})
             continue
         if not all(g or approval.names(' '.join(args), subject) for g, args in zip(grants, runs)):
+            for reading in READING:
+                reading.unnamed = ws, gate
             return (f'"{gate}" is a gated action and this command names no {subject}: a yes is for one subject, and each gated '
                     f'command on the line must name it. Write {subject}, or a path that holds it, as a plain argument: a variable, '
                     "a substitution, a redirect's file or an option's value beside another argument does not count")
@@ -772,8 +826,7 @@ def gated_why(ws, cfg, data, cmd):
             waiting.setdefault(mine, len(approval.typed(transcript_of(data))))
         else:
             waiting.pop(mine, None)
-        store.parent.mkdir(parents=True, exist_ok=True)
-        store.write_text(json.dumps(waiting), encoding='utf-8')
+        keep_waiting(store, waiting)
         if why:
             how = (f'It is the one gated action waiting in this sitting, so '
                    f'{opener(subject, words)}' if len(waiting) == 1 and words else
@@ -860,8 +913,7 @@ def outside_why(ws, cfg, data, path):
         waiting.setdefault(name, said)
     else:
         waiting.pop(name, None)
-    store.parent.mkdir(parents=True, exist_ok=True)
-    store.write_text(json.dumps(waiting), encoding='utf-8')
+    keep_waiting(store, waiting)
     if not why:
         return None
     others = [k for k in waiting if k != name]
@@ -996,8 +1048,8 @@ def starts_or_stops(toks):
         verbs = [w for i, w in enumerate(rest) if not w.startswith('-') and (i == 0 or rest[i - 1] != '--ws')]
         if verbs and verbs[0] not in agent.QUIET_VERBS:
             return True
-    for at, prog in enumerate(names):
-        args = [a for a in toks[at + 1:] if not a.startswith('-')]
+    for at in [n for n, name in enumerate(names) if name in ('launchctl', 'systemctl', 'crontab', 'schtasks', 'claude')]:
+        prog, args = names[at], [a for a in toks[at + 1:] if not a.startswith('-')]
         if (prog == 'launchctl' and args[:1] and args[0] in LAUNCHCTL_WRITES
                 or prog == 'systemctl' and args[:1] and args[0] in SYSTEMCTL_WRITES
                 or prog == 'crontab' and toks[at + 1:] != ['-l']
@@ -1536,26 +1588,70 @@ PENDING = []
 
 def gate(data):
     """gate_why, then the push check for a command it let through, so the check never delays a refusal or a later check."""
+    return gate_why(data, push_check)
+
+
+def gate_why(data, last=lambda *call: None):
+    """Why this tool call must not run yet, or None. A command with a continued line is read as written and, when that lets
+    it through, with its lines joined, so the joined reading can only add a refusal. One exception: when joining is exact,
+    a gated command whose subject stands on the next line is judged by its joined form."""
     PENDING.clear()
-    why = gate_why(data)
+    began, one, held = time.monotonic(), joined_call(data), []
+
+    def read(call):
+        READING[:] = [Reading()] if one else []
+        held.extend(READING)
+        try:
+            return read_call(call)
+        finally:
+            READING.clear()
+
+    def read_joined():
+        """(whether it came to its end, its answer)"""
+        try:
+            return True, limited(JOINED_BY - (time.monotonic() - began), lambda: read(one))
+        except (Exception, OutOfTime):
+            return False, None
+
+    common.LOGGED = set() if one else None
+    why = read(data)
+    # both forms, since joining can make a << and the end of a text is stripped
+    exact = one and not shellread.CONFUSES.search('\n'.join(shell_text(call['tool_name'], call['tool_input']) for call in (data, one)))
+    if exact and why and held[0].unnamed:
+        done, said = read_joined()
+        why = said or (None if done and held[0].unnamed in [(ws, line['gate']) for ws, _, line in held[1].yeses] else why)
+    elif one and not why:
+        why = read_joined()[1]
+    common.LOGGED = None
     if not why and PENDING:
-        (ws, *call), others = PENDING[0], [*dict.fromkeys(p[0] for p in PENDING)][1:]
-        why = in_turn(PUSH_SECONDS, ws, others, lambda w: push_check(w, *call))
+        ws, *others = dict.fromkeys(p[0] for p in PENDING)
+        cmds, cwd = [*dict.fromkeys(p[2] for p in PENDING)], PENDING[0][3]
+        why = in_turn(PUSH_SECONDS, ws, others, lambda w: last(w, data, cmds, cwd))
     PENDING.clear()
+    settle(why, held)
     return why
 
 
-def push_check(ws, data, cmd, cwd):
+def settle(why, held):
+    """Writes what the readings of a call held: a refused call uses up no yes, and a call that runs uses each once."""
+    for store, now in [w for r in held for w in r.waits.items()]:
+        was = waits_at(store)
+        keep_waiting(store, {**now, **was} if why else {k: v for k, v in was.items() if k in now})
+    for ws, sid, line in [] if why else {json.dumps([str(y[0]), *y[1:]]): y for r in held for y in r.yeses}.values():
+        approve(ws, sid, line)
+
+
+def push_check(ws, data, cmds, cwd):
     """Writes a card session's pushes to its log through pushcheck and returns why one is refused, only under `push-proof:
     block` or `card-check: block`. An error while checking a push refuses it under block and is logged under log."""
     pushing = False
     try:
         here = common.active(ws, data.get('session_id'))
         subject = here and here[1] in (None, 'card') and subject_of(ws, here[0])
-        if subject and re.search(r'(?<![\w-])push(?![\w-])', cmd or ''):
+        if subject and re.search(r'(?<![\w-])push(?![\w-])', '\n'.join(cmds)):
             pushing = True
             mode = common.hook_mode(ws, 'push-proof', 'log')
-            refused = pushcheck.run(ws, subject, cmd, cwd, mode=mode)
+            refused = pushcheck.run(ws, subject, cmds, cwd, mode=mode)
             return ' '.join(refused) if refused else None
     except (Exception, OutOfTime) as e:
         common.hook_log(ws, {'hook': 'push-check', 'error': type(e).__name__})
@@ -1602,11 +1698,10 @@ PIPED_PUSH = ('this push, or the pre-push check run by hand, is piped into anoth
               'so a refusal does not stop the line. Redirect the output to a file and read it in a second call, or run `set -o pipefail` first')
 
 
-def gate_why(data):
-    """Why this tool call must not run yet, or None."""
+def read_call(data):
+    """Why one form of this tool call must not run yet, or None."""
     tool, given = str(data.get('tool_name') or ''), data.get('tool_input') or {}
     cwd = data.get('cwd') or os.getcwd()
-    PENDING.clear()
     here = lambda: common.find_workspace(cwd)
     cmd, raw = shell_text(tool, given), file_tool_path(tool, given)
     path = normal_path(raw, cwd) if raw else None
@@ -1850,9 +1945,10 @@ def scripted(ws, transcript, session):
     files one of its own shell commands wrote onto. A file a command only read is another session's."""
     out = {f'telemetry/events/{sid}.jsonl': "this session's ledger" for sid in filed(ws, session)
            if ledger_news(ws, f'telemetry/events/{sid}.jsonl')}
-    cmds = [shell_text(name, given) for line in transcript.split('\n') for name, given in _tool_calls_in_line(line)
-            if isinstance(given, dict)]
-    cmds = [c for c in cmds if c]
+    calls = [{'tool_name': name, 'tool_input': given} for line in transcript.split('\n') for name, given in _tool_calls_in_line(line)
+             if isinstance(given, dict)]
+    calls += [one for one in map(joined_call, calls) if one]
+    cmds = [c for c in (shell_text(call['tool_name'], call['tool_input']) for call in calls) if c]
     if cmds:
         ok, ahead = common.git(ws, 'diff', '--name-only', '-z', f'{common.team_ref(ws)}...HEAD')
         for rel in dict.fromkeys(changed(ws) + (ahead.split('\0') if ok else [])):
