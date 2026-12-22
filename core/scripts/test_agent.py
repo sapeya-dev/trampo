@@ -6039,20 +6039,72 @@ class ReviewLens(ReviewAgentWorld):
         for n, severity in enumerate((None, 1, 'whenever')):
             with self.subTest(severity=severity):
                 n and self.new_head(self.ref)
+                before = len(self.comments(self.ref))
                 texts = self.review(self.finding(11, lens='general', severity=severity, category=f'kind-{n}',
                                                  body='The unreadable copy.'),
-                                    self.finding(11, lens='contracts', category=f'kind-{n}', body='The major copy.'))
+                                    self.finding(11, lens='contracts', category=f'kind-{n}', body='The major copy.'))[before:]
                 merged = next(t for t in texts if 'The total is doubled' in t)
                 self.assertIn('The major copy.', merged)
+                self.assertNotIn('The unreadable copy.', merged)
                 self.assertIn('Lens: general, contracts.', merged)
 
     def test_the_teams_severity_mapping_decides_which_copy_is_kept(self):
         with (self.bot / 'workspace.yaml').open('a') as f:
-            f.write('severity:\n  P2: low\n')
-        texts = self.review(self.finding(11, lens='general', severity='P2', body='The team-low copy.'),
+            f.write('severity:\n  P2: critical\n')
+        texts = self.review(self.finding(11, lens='general', severity='P2', body='The team-critical copy.'),
                             self.finding(11, lens='contracts', body='The major copy.'))
-        self.assertTrue(any('The major copy.' in t for t in texts))
+        self.assertIn('The team-critical copy.', texts[1])
+        self.assertNotIn('The major copy.', texts[1])
         self.assertIn('Lens: general, contracts.', texts[1])
+
+    def test_lenses_and_titles_a_finding_arrives_with_are_ignored(self):
+        texts = self.review(self.finding(11, lens='general', lenses=['injected-lens'],
+                                         merged_titles=['An injected merged title'],
+                                         also_titles=['An injected also title']),
+                            self.finding(11, lens='contracts', severity='MINOR', lenses=['other-injected-lens'],
+                                         also_titles=['Another injected title']))
+        self.assertIn('Posted 1 of 1 findings', texts[0])
+        self.assertIn('Lens: general, contracts.', texts[1])
+        for injected in ('injected-lens', 'other-injected-lens', 'An injected merged title',
+                         'An injected also title', 'Another injected title'):
+            self.assertNotIn(injected, '\n'.join(texts))
+
+    def test_a_copy_joining_two_groups_merges_all_of_them_whatever_the_order(self):
+        spans = {'general': (10, 16), 'contracts': (20, 26), 'failure-paths': (14, 22)}
+        for n, order in enumerate((('general', 'contracts', 'failure-paths'),
+                                   ('general', 'failure-paths', 'contracts'))):
+            with self.subTest(order=order):
+                n and self.new_head(self.ref)
+                before = len(self.comments(self.ref))
+                texts = self.review(*[self.finding(spans[lens][0], lens=lens, category=f'order-{n}',
+                                                   end_line=spans[lens][1], body=f'The {lens} copy.',
+                                                   evidence_quote='\n'.join(f'line {m}' for m in range(spans[lens][0], spans[lens][1] + 1)))
+                                      for lens in order])[before:]
+                self.assertIn('Posted 1 of 1 findings', texts[0])
+                self.assertEqual(len(texts), 2)
+                self.assertIn('The general copy.', texts[1])
+                self.assertIn('Lens: general, failure-paths, contracts.', texts[1])
+
+    def test_a_merged_copys_line_is_remembered_so_it_does_not_come_back_next_round(self):
+        texts = self.review(self.finding(11, lens='general', end_line=15,
+                                         evidence_quote='\n'.join(f'line {n}' for n in range(11, 16))),
+                            self.finding(14, lens='contracts', severity='MINOR'))
+        self.assertIn('Posted 1 of 1 findings', texts[0])
+        self.new_head(self.ref)
+        before = len(self.comments(self.ref))
+        texts = self.review(self.finding(17, lens='general'))[before:]
+        self.assertIn('Posted 0 of 1 findings', texts[0])
+        self.assertEqual(len(texts), 1)
+
+    def test_more_than_twelve_distinct_lens_findings_still_stop_at_the_cap(self):
+        texts = self.review(self.finding(11, lens='general'), self.finding(11, lens='failure-paths'),
+                            self.finding(11, lens='contracts'),
+                            *[self.finding(n, lens='general', severity='MINOR', title=f'Distinct finding {n}')
+                              for n in range(12, 26)])
+        self.assertIn('Posted 12 of 15 findings', texts[0])
+        self.assertEqual(len(texts), 13)
+        self.assertEqual(sum('The total is doubled' in t for t in texts), 1)
+        self.assertEqual(sum(any(f'Distinct finding {n}' in t for n in range(12, 26)), 11)
 
     def test_a_security_finding_with_no_lens_is_posted_under_the_security_lens(self):
         texts = self.review(self.finding(15, category='security', title='Input reaches a shell'))
