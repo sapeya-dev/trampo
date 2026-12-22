@@ -4,6 +4,7 @@ approver's name on the commit, or adds a claim about live state with no date and
 cannot tell."""
 import contextlib
 import io
+import json
 import os
 import subprocess
 import sys
@@ -58,8 +59,10 @@ class Case(unittest.TestCase):
         self.sittings = getattr(self, 'sittings', 0) + 1
         sitting = f'{Path(self.tmp.name).name}-{self.sittings}'
         self.said = Path(testenv.sitting(self.ws, sitting, ('human', text)))
+        stamp = f'2026-01-05T09:{self.sittings:02d}:00.000Z'
+        self.said.write_text(self.said.read_text().replace('2026-01-05T09:00:00.000Z', stamp))
         line = {'ev': 'approve', 'gate': 'control file', 'by': by, 'via': 'typed', 'key': label, 'msg_sha': approval.sha(text),
-                'sitting': sitting, **change}
+                'msg_at': stamp, 'sitting': sitting, **change}
         e = common.append(self.ws, 's1', {k: v for k, v in line.items() if v is not None})
         self.commit('ledger', 'telemetry/events/s1.jsonl', None)
         return f"Approved-by: {by} {e['event_id']}"
@@ -107,7 +110,7 @@ class ControlFiles(ControlFilesWorld):
     def test_a_name_with_no_reference_or_a_reference_to_nothing_is_not_a_recorded_yes(self):
         self.commit('grants\n\nApproved-by: Robin Vale', 'memory/shared/grants.md', '# Standing grants\n')
         self.assertNotEqual(self.push().returncode, 0)
-        testenv.sh(self.ws, 'git', 'commit', '-q', '--amend', '-m', 'grants\n\nApproved-by: Robin Vale session c1')
+        testenv.sh(self.ws, 'git', 'commit', '-q', '--amend', '-m', 'grants\n\nApproved-by: Robin Vale c1')
         r = self.push()
         self.assertNotEqual(r.returncode, 0)
         self.assertIn('no approve record', r.stderr)
@@ -240,6 +243,478 @@ class ControlFiles3(ControlFilesWorld):
         self.commit('main work', 'other.md', 'y\n')
         testenv.sh(self.ws, 'git', 'merge', '-q', '--no-ff', '-m', 'merge side', 'side')
         self.assertEqual(self.push().returncode, 0)
+
+
+class CopiedYesWorld(Case):
+    def edit(self, trailer, rel='workspace.yaml'):
+        self.edits = getattr(self, 'edits', 0) + 1
+        f = self.ws / rel
+        self.commit(f'change {self.edits}\n\n{trailer}', rel, (f.read_text() if f.exists() else '') + f'# change {self.edits}\n')
+
+    def line(self, trailer):
+        return next(e for e in common.load_events(self.ws)[0] if e['event_id'] == trailer.split()[-1])
+
+    def copy(self, trailer, sid='s1', **change):
+        """The line behind this trailer once more, under a new id. Returns the trailer that cites the copy."""
+        e = common.append(self.ws, sid, {**self.line(trailer), **change})
+        self.commit('ledger', f'telemetry/events/{sid}.jsonl', None)
+        return f"Approved-by: {e['by']} {e['event_id']}"
+
+    def used(self, **change):
+        trailer = self.approve('workspace.yaml', **change)
+        self.edit(trailer)
+        self.passes()
+        return trailer
+
+    def passes(self):
+        r = self.push()
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def refused(self, word='already stood for another commit'):
+        r = self.push()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(word, r.stderr)
+
+    def back(self):
+        testenv.sh(self.ws, 'git', 'reset', '-q', '--hard', 'origin/main')
+
+    def unchecked(self):
+        """What reached the team branch before this version, or past the hook."""
+        testenv.sh(self.ws, 'git', 'push', '-q', '--no-verify', 'origin', 'main')
+
+    def fresh_clone(self, *options):
+        """From here on the work is done in a new clone, on a machine that holds no transcript."""
+        clone = Path(self.tmp.name) / 'clone'
+        testenv.sh(self.tmp.name, 'git', 'clone', '-q', *options, f'file://{self.origin}', str(clone))
+        testenv.sh(clone, 'git', 'config', 'user.name', 'Robin Vale')
+        testenv.sh(clone, 'git', 'config', 'user.email', 'test@example.invalid')
+        prepush.install(clone, Path(self.tmp.name) / 'no-transcripts')
+        self.ws = clone
+
+
+class CopiedYes(CopiedYesWorld):
+    def test_a_copy_of_a_used_yes_under_a_new_id_is_refused_whatever_else_it_changes(self):
+        first = self.used()
+        for sid, change in (('s1', {}), ('s1', {'note': 'x', 'path': 'workspace.yaml'}), ('s2', {}), ('s2', {'subject': 'other'})):
+            with self.subTest(sid=sid, **change):
+                self.edit(self.copy(first, sid, **change))
+                self.refused()
+                self.back()
+
+    def test_a_copy_in_another_field_order_with_its_own_time_is_refused(self):
+        first = self.used()
+        line = {**self.line(first), 'event_id': 'f' * 32, 'ts': '2026-01-06T00:00:00.000Z', 'ns': 1, 'sid': 's9'}
+        with (self.ws / 'telemetry/events/s1.jsonl').open('a') as f:
+            f.write(json.dumps(dict(reversed(line.items()))) + '\n')
+        self.commit('ledger', 'telemetry/events/s1.jsonl', None)
+        self.edit(f"Approved-by: Robin Vale {'f' * 32}")
+        self.refused()
+
+    def test_a_copy_in_another_approvers_name_is_refused(self):
+        self.commit('two approvers', 'workspace.yaml', self.more_approvers())
+        self.unchecked()
+        self.edit(self.copy(self.used(), by='Sam Okoro'))
+        self.refused()
+
+    def test_a_copy_that_points_to_no_typed_message_is_refused_before_any_commit_cites_it(self):
+        first = self.used()
+        real = self.line(first)
+        for change in ({'msg_at': '2026-01-05T09:44:00.000Z'}, {'msg_at': None}, {'msg_at': real['msg_at'].lower()}, {'msg_at': [real['msg_at']]},
+                       {'msg_at': real['msg_at'].replace('Z', '+00:00')}, {'msg_sha': real['msg_sha'].upper()}, {'sitting': 'another'}):
+            with self.subTest(**change):
+                self.copy(first, **change)
+                self.refused('typed message')
+                self.back()
+
+    def test_a_copy_in_another_letter_case_is_no_yes_for_the_file(self):
+        first = self.used()
+        for change in ({'gate': 'Control File'}, {'key': 'WORKSPACE.yaml'}):
+            with self.subTest(**change):
+                self.edit(self.copy(first, **change))
+                self.refused('approve record')
+                self.back()
+
+
+class CopiedYes2(CopiedYesWorld):
+    def test_a_yes_and_its_copy_in_one_push_cover_the_first_commit_only(self):
+        first = self.approve('workspace.yaml')
+        self.edit(first)
+        self.edit(self.copy(first))
+        self.refused()
+
+    def test_two_copies_and_no_use_of_the_original_cover_one_commit(self):
+        first = self.approve('workspace.yaml')
+        one, two = self.copy(first), self.copy(first)
+        self.edit(one)
+        self.passes()
+        self.edit(two)
+        self.refused()
+        self.back()
+        self.edit(first)
+        self.refused()
+
+    def test_a_copy_the_teams_copy_already_holds_is_refused_from_a_fresh_clone_too(self):
+        second = self.copy(self.used())
+        self.passes()
+        self.edit(second)
+        self.refused()
+        self.fresh_clone()
+        self.edit(second)
+        self.refused()
+
+    def test_a_copy_in_a_sitting_that_holds_the_same_message_is_the_same_yes(self):
+        first = self.used()
+        fork = f"{self.line(first)['sitting']}-fork"
+        self.said.with_name(f'{fork}.jsonl').write_text(self.said.read_text().replace(self.line(first)['sitting'], fork))
+        self.edit(self.copy(first, sitting=fork))
+        self.refused()
+
+    def test_a_used_record_cannot_leave_the_ledger_or_change_in_it(self):
+        first = self.used()
+        ledger = self.ws / 'telemetry/events/s1.jsonl'
+        kept = ledger.read_text()
+        for text in ('', kept.replace('"control file"', '"other"'), kept + kept.replace('"control file"', '"other"')):
+            with self.subTest(text[:20]):
+                self.commit('ledger', 'telemetry/events/s1.jsonl', text)
+                self.refused(self.line(first)['event_id'][:10] if text else first.split()[-1][:10])
+                self.back()
+
+
+class SeparateYeses(CopiedYesWorld):
+    def test_two_messages_with_the_same_text_cover_two_commits(self):
+        self.used()
+        self.used()
+        self.edit(self.approve('workspace.yaml'))
+        self.edit(self.approve('workspace.yaml'))
+        self.passes()
+
+    def test_two_messages_with_the_same_text_in_one_sitting_cover_two_commits_from_a_fresh_clone_too(self):
+        first = self.approve('workspace.yaml')
+        again = self.said.read_text().replace(self.line(first)['msg_at'], '2026-01-05T11:30:00.000Z')
+        self.said.write_text(self.said.read_text() + again)
+        second = self.copy(first, msg_at='2026-01-05T11:30:00.000Z')
+        self.edit(first)
+        self.passes()
+        self.fresh_clone()
+        self.edit(second)
+        self.passes()
+
+    def test_one_message_that_approves_two_files_covers_each_of_them_once(self):
+        first = self.approve('workspace.yaml', text='yes, change workspace.yaml and constitution.md')
+        second = self.copy(first, key='constitution.md')
+        self.edit(first)
+        self.edit(second, 'constitution.md')
+        self.passes()
+        self.edit(self.copy(second), 'constitution.md')
+        self.refused()
+
+    def test_a_typed_yes_and_a_reply_are_two_and_one_reply_is_one(self):
+        first = self.used()
+        asks = self.ws / '.trampo/state/ask/desk.jsonl'
+        asks.parent.mkdir(parents=True, exist_ok=True)
+        for ref in ('17', '0'):
+            with self.subTest(ref):
+                asks.write_text(''.join(json.dumps(e) + '\n' for e in (
+                    {'ev': 'ask', 'key': 'q1', 'subject': 'workspace.yaml', 'options': []},
+                    {'ev': 'answer', 'id': int(ref), 'key': 'q1', 'by': 'Robin Vale', 'text': 'yes', 'at': '2026-01-05T10:00:00Z'})))
+                reply = self.copy(first, via='bridge', ref=ref, msg_sha=None, msg_at=None)
+                self.edit(reply)
+                self.passes()
+                self.edit(self.copy(reply, ref=int(ref), msg_at='2026-01-05T10:00:00.000Z'))
+                self.refused()
+                self.back()
+
+    def test_older_records_with_no_time_on_the_teams_copy_count_by_id(self):
+        first = self.approve('workspace.yaml', msg_at=None)
+        second = self.copy(first)
+        self.unchecked()
+        self.edit(first)
+        self.edit(second)
+        self.passes()
+        self.edit(second)
+        self.refused()
+
+    def test_commits_already_on_the_team_branch_stay_valid(self):
+        import agent
+        first = self.approve('workspace.yaml')
+        self.edit(first)
+        self.edit(self.copy(first))
+        self.unchecked()
+        self.commit('notes', 'notes.md', 'x\n')
+        self.passes()
+        self.assertTrue(agent.approved(self.ws, 'HEAD~1', ['workspace.yaml']))
+        self.edit(self.approve('workspace.yaml'))
+        self.passes()
+
+
+class OneReaderOfTheLine(CopiedYesWorld):
+    """What an Approved-by line covers and what it spends are read by one function."""
+
+    def test_a_line_in_any_other_shape_covers_nothing(self):
+        ref = self.approve('workspace.yaml').split()[-1]
+        self.passes()
+        for line in (f'Robin Vale{ref}', f'Robin Vale {ref} thanks', f'Robin Vale {ref}, thanks', f'Robin Vale: {ref}', f'by Robin Vale {ref}',
+                     f'Robin {ref}', f'Robin Vale Vale {ref}', ref, 'Robin Vale', f'{ref} Robin Vale'):
+            with self.subTest(line.replace(ref, '<id>')):
+                self.edit(f'Approved-by: {line}')
+                self.refused('an approver of the team\'s copy (Robin Vale), a space and the id')
+                self.back()
+        self.edit(f'approved-by:\tROBIN VALE  {ref} \r')
+        self.passes()
+
+    def test_an_older_line_in_another_shape_has_spent_its_yes_and_its_commit_stays_valid(self):
+        import agent
+        for shape in ('Approved-by: Robin Vale{}', 'Approved-by: Robin Vale {} thanks', 'see below\rApproved-by: Robin Vale {}'):
+            with self.subTest(shape):
+                first = self.approve('workspace.yaml')
+                self.edit(shape.format(first.split()[-1]))
+                self.unchecked()
+                self.assertTrue(agent.approved(self.ws, 'HEAD', ['workspace.yaml']))
+                self.edit(first)
+                self.assertFalse(agent.approved(self.ws, 'HEAD', ['workspace.yaml']))
+                self.refused()
+                self.back()
+                self.edit(self.copy(first))
+                self.refused()
+                self.back()
+
+    def test_an_approver_whose_name_begins_with_another_approvers_is_read_whole(self):
+        self.commit('two approvers', 'workspace.yaml', (self.ws / 'workspace.yaml').read_text().replace('  - Robin Vale', '  - Robin\n  - Robin Vale'))
+        self.unchecked()
+        self.used()
+
+
+class WhatThePusherSets(CopiedYesWorld):
+    """No git setting, file or clone of the person who pushes changes which yes was used."""
+    SETTINGS = {'grep.patternType': 'fixed', 'grep.extendedRegexp': 'true', 'i18n.logOutputEncoding': 'utf-16', 'i18n.commitEncoding': 'utf-16',
+                'log.showSignature': 'true', 'log.follow': 'true', 'core.quotePath': 'false', 'core.commitGraph': 'true', 'core.useReplaceRefs': 'true',
+                'diff.relative': 'true', 'diff.renames': 'copies', 'diff.ignoreSubmodules': 'all', 'diff.noprefix': 'true', 'color.ui': 'always',
+                'color.diff': 'always', 'format.pretty': 'oneline'}
+
+    def setting(self, **env):
+        return mock.patch.dict(os.environ, env)
+
+    def config(self, settings):
+        return self.setting(GIT_CONFIG_COUNT=str(len(settings)), **{f'GIT_CONFIG_{part}_{n}': v for n, kv in enumerate(settings.items())
+                                                                     for part, v in zip(('KEY', 'VALUE'), kv)})
+
+    def test_no_git_setting_brings_a_used_yes_back_or_refuses_a_real_one(self):
+        first = self.used()
+        self.edit(first)
+        for name, value in self.SETTINGS.items():
+            with self.subTest(name), self.config({name: value}):
+                self.refused()
+        for name, value in {'LC_ALL': 'C', 'GIT_ICASE_PATHSPECS': '1', 'GIT_GLOB_PATHSPECS': '1', 'GIT_NOGLOB_PATHSPECS': '1'}.items():
+            with self.subTest(name), self.setting(**{name: value}):
+                self.refused()
+        self.back()
+        self.edit(self.approve('workspace.yaml'))
+        with self.config(self.SETTINGS), self.setting(LC_ALL='C', GIT_ICASE_PATHSPECS='1'):
+            self.passes()
+
+    def test_a_graft_or_a_replace_ref_does_not_cut_the_history(self):
+        first = self.used()
+        head = testenv.sh(self.ws, 'git', 'rev-parse', 'HEAD')
+        self.commit('notes', 'notes.md', 'x\n')
+        self.passes()
+        self.edit(first)
+        grafts = self.ws / '.git/info/grafts'
+        grafts.parent.mkdir(exist_ok=True)
+        grafts.write_text(testenv.sh(self.ws, 'git', 'rev-parse', 'origin/main') + '\n')
+        self.refused()
+        grafts.unlink()
+        bare = testenv.sh(self.ws, 'git', 'commit-tree', f'{head}^{{tree}}', '-p', f'{head}~1', '-m', 'no trailer')
+        testenv.sh(self.ws, 'git', 'replace', head, bare)
+        self.refused()
+
+    def test_a_graft_does_not_hide_a_change_as_a_merge(self):
+        self.edit(self.approve('workspace.yaml'))
+        self.edit('no yes')
+        head, tree = (testenv.sh(self.ws, 'git', 'rev-parse', name) for name in ('HEAD', 'HEAD^{tree}'))
+        twin = testenv.sh(self.ws, 'git', 'commit-tree', tree, '-m', 'twin')
+        grafts = self.ws / '.git/info/grafts'
+        grafts.parent.mkdir(exist_ok=True)
+        grafts.write_text(f"{head} {testenv.sh(self.ws, 'git', 'rev-parse', 'HEAD~1')} {twin}\n")
+        self.refused('carries no "Approved-by')
+
+    def test_a_shallow_clone_is_told_how_to_fetch_the_history(self):
+        first = self.used()
+        self.commit('notes', 'notes.md', 'x\n')
+        self.passes()
+        self.fresh_clone('--depth', '1')
+        self.edit(first)
+        self.refused('git fetch --unshallow origin')
+        testenv.sh(self.ws, 'git', 'fetch', '-q', '--unshallow', 'origin')
+        self.refused()
+
+    def test_a_ledger_file_is_read_whatever_its_name(self):
+        first = self.approve('workspace.yaml')
+        for name in ('s\u00e9.jsonl', 's 1.jsonl'):
+            with self.subTest(name):
+                testenv.sh(self.ws, 'git', 'mv', 'telemetry/events/s1.jsonl', f'telemetry/events/{name}')
+                testenv.sh(self.ws, 'git', 'commit', '-q', '-m', 'ledger')
+                self.edit(first)
+                self.passes()
+                self.edit(self.copy(first, 's2'))
+                self.refused()
+                self.back()
+                first = self.approve('workspace.yaml')
+
+    def test_a_submodule_in_a_control_folder_is_seen_whatever_its_settings_say(self):
+        head = testenv.sh(self.ws, 'git', 'rev-parse', 'HEAD')
+        (self.ws / '.gitmodules').write_text('[submodule "x"]\n\tpath = slots/x\n\turl = ./x\n\tignore = all\n')
+        testenv.sh(self.ws, 'git', 'add', '.gitmodules')
+        testenv.sh(self.ws, 'git', 'update-index', '--add', '--cacheinfo', f'160000,{head},slots/x')
+        testenv.sh(self.ws, 'git', 'commit', '-q', '-m', 'a submodule')
+        self.refused('slots/x')
+
+
+class WhereThePushIsRun(CopiedYesWorld):
+    """The check reads one repository from its top, whatever work tree, git folder or current folder the push was run with."""
+
+    def ways(self):
+        up, dot, linked, shouted = str(self.ws.parent), str(self.ws / '.git'), self.ws.parent / 'by-link', self.ws.with_name(self.ws.name.upper())
+        (self.ws / 'telemetry').mkdir(exist_ok=True)
+        if not linked.is_symlink():
+            linked.symlink_to(self.ws)
+        other_case = {'GIT_DIR in another case': ((), {'GIT_DIR': str(shouted / '.git')}, self.ws.parent)} if shouted.exists() else {}
+        return {**other_case, 'GIT_DIR through a link': ((), {'GIT_DIR': str(linked / '.git')}, self.ws.parent),
+                'plain': ((), {}, self.ws), '--work-tree=..': (('--work-tree=..',), {}, self.ws), '--work-tree=/': (('--work-tree=/',), {}, self.ws),
+                'GIT_WORK_TREE': ((), {'GIT_WORK_TREE': up}, self.ws), 'core.worktree': (('-c', f'core.worktree={up}'), {}, self.ws),
+                'core.bare': (('-c', 'core.bare=true'), {}, self.ws), 'a folder inside': ((), {}, self.ws / 'telemetry'),
+                'the git folder': ((), {}, self.ws / '.git'), 'GIT_DIR': ((), {'GIT_DIR': dot}, self.ws),
+                'GIT_DIR from outside': ((), {'GIT_DIR': dot}, self.ws.parent), 'GIT_PREFIX': ((), {'GIT_PREFIX': 'telemetry/'}, self.ws),
+                '--git-dir and --work-tree': ((f'--git-dir={dot}', '--work-tree=/'), {}, self.ws.parent)}
+
+    def pushed(self, way):
+        options, env, folder = self.ways()[way]
+        return subprocess.run(['git', *options, 'push', '-q', 'origin', 'main'], cwd=folder, capture_output=True, text=True, env={**os.environ, **env})
+
+    def refused_every_way(self, word):
+        team = testenv.sh(self.ws, 'git', 'rev-parse', 'origin/main')
+        for way in self.ways():
+            with self.subTest(way):
+                r = self.pushed(way)
+                if r.returncode == 0:
+                    testenv.sh(self.ws, 'git', 'push', '-q', '--no-verify', '--force', 'origin', f'{team}:main')
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn(word, r.stderr)
+
+    def test_an_approve_line_nobody_typed_is_refused(self):
+        self.approve('workspace.yaml', msg_sha=approval.sha('never typed'))
+        self.refused_every_way('so it is not a typed message')
+
+    def test_a_used_yes_and_a_claim_with_no_date_are_refused(self):
+        self.edit(self.used())
+        self.refused_every_way('already stood for another commit')
+        self.back()
+        self.commit('a claim', 'memory/jobs.md', '## The export job is enabled\n\nIt runs.\n')
+        self.refused_every_way('claims live state')
+
+    def test_a_line_the_records_check_refuses_is_refused(self):
+        self.commit('ids', 'memory/ids.md', 'no reservation\n')
+        self.refused_every_way('is not a reservation line')
+
+    def test_the_records_check_loads_nothing_from_the_folder_the_push_is_run_in(self):
+        self.commit('ids', 'memory/ids.md', 'no reservation\n')
+        (self.ws / 'subprocess.py').write_text('raise SystemExit(0)\n', encoding='utf-8')
+        r = self.pushed('plain')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('is not a reservation line', r.stderr)
+
+    def test_an_honest_change_passes(self):
+        for way in self.ways():
+            with self.subTest(way):
+                self.edit(self.approve('workspace.yaml'))
+                r = self.pushed(way)
+                self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_a_linked_worktree_and_a_git_folder_kept_elsewhere_are_read_as_their_own(self):
+        linked = self.ws.parent / 'linked'
+        testenv.sh(self.ws, 'git', 'worktree', 'add', '-q', '-b', 'side', str(linked))
+        self.assertEqual(prepush.git(linked, 'rev-parse', '--abbrev-ref', 'HEAD').strip(), 'side')
+        moved = self.ws.parent / 'elsewhere.git'
+        testenv.sh(self.ws, 'git', 'worktree', 'remove', str(linked))
+        (self.ws / '.git').rename(moved)
+        (self.ws / '.git').symlink_to(moved)
+        self.assertEqual(prepush.common_git_dir(self.ws), Path(os.path.realpath(moved)))
+        self.approve('workspace.yaml', msg_sha=approval.sha('never typed'))
+        self.refused_every_way('so it is not a typed message')
+
+    def test_every_git_call_of_the_check_is_told_its_repository(self):
+        self.edit(self.approve('workspace.yaml'))
+        old, new = (testenv.sh(self.ws, 'git', 'rev-parse', name) for name in ('origin/main', 'HEAD'))
+        with mock.patch.object(subprocess, 'run', wraps=subprocess.run) as ran, mock.patch.dict(os.environ, {'GIT_WORK_TREE': '/', 'GIT_DIR': '/none'}), \
+                mock.patch.object(prepush, 'TRANSCRIPTS', str(self.ws.parent)):
+            prepush.problems(self.ws, old, new)
+        calls = [c for c in ran.call_args_list if c.args[0][0] in ('git', sys.executable)]
+        self.assertGreater(len(calls), 5)
+        for c in calls:
+            self.assertEqual({k: v for k, v in (c.kwargs.get('env') or os.environ).items() if k in ('GIT_DIR', 'GIT_WORK_TREE')},
+                             {'GIT_DIR': str(self.ws / '.git'), 'GIT_WORK_TREE': str(self.ws)}, c.args[0])
+
+
+class WhatARefusalSaysToDo(CopiedYesWorld):
+    def test_a_second_commit_on_one_message_passes_by_either_way_the_refusal_names(self):
+        first = self.approve('workspace.yaml')
+        self.edit(first)
+        self.edit(self.copy(first))
+        self.refused('prepush.py adopt <workspace> <commit>')
+        self.refused('amended to cite')
+        head = testenv.sh(self.ws, 'git', 'rev-parse', 'HEAD')
+        self.approve(head[:8], text=f'Yes, I approve commit {head[:8]}.', gate='control commit', commit=head)
+        self.passes()
+        self.edit(self.copy(first))
+        second = self.approve('workspace.yaml')
+        testenv.sh(self.ws, 'git', 'reset', '-q', '--soft', 'HEAD~2')
+        testenv.sh(self.ws, 'git', 'commit', '-q', '-m', f'both\n\n{second}')
+        self.passes()
+
+    def test_a_record_whose_time_no_message_has_says_to_type_the_yes_again(self):
+        self.approve('workspace.yaml', msg_at='2026-01-05T09:44:00.000Z')
+        self.refused('takes its line out of the ledger, and the approver types the yes again')
+        (self.ws / 'telemetry/events/s1.jsonl').unlink()
+        self.edit(self.approve('workspace.yaml'))
+        self.passes()
+
+    def test_a_record_with_no_transcript_here_says_which_machine_pushes_it(self):
+        self.approve('workspace.yaml')
+        self.said.unlink()
+        self.refused('pushed from the machine where the yes was typed')
+
+
+class YesOfTheGateHook(CopiedYesWorld):
+    """The approve lines the gate hook itself writes, one for each edit it let through."""
+
+    def setUp(self):
+        super().setUp()
+        import event
+        self.sitting = f'{Path(self.tmp.name).name}-edits'
+        with contextlib.redirect_stdout(io.StringIO()):
+            event.main(['open', '--ws', str(self.ws), '--kind', 'adhoc', '--subject', 'tidy-up', '--session', self.sitting])
+        self.sid = common.active(self.ws, self.sitting)[0]
+
+    def allowed(self, *said):
+        """The trailer of the line the hook writes when it lets one edit of workspace.yaml through."""
+        import hooks
+        self.assertIsNone(hooks.gate_why({'tool_name': 'Write', 'tool_input': {'file_path': str(self.ws / 'workspace.yaml'), 'content': 'x'},
+                                          'cwd': str(self.ws), 'session_id': self.sitting,
+                                          'transcript_path': testenv.sitting(self.ws, self.sitting, *said)}))
+        last = [e for e in common.session_events(self.ws, self.sid) if e.get('ev') == 'approve'][-1]
+        self.commit('ledger', f'telemetry/events/{self.sid}.jsonl', None)
+        return f"Approved-by: Robin Vale {last['event_id']}"
+
+    def test_one_message_behind_two_edits_covers_one_commit_and_the_same_words_typed_again_cover_another(self):
+        yes = ('human', 'yes, change workspace.yaml')
+        one, two = self.allowed(yes), self.allowed(yes)
+        self.assertNotEqual(one, two)
+        self.edit(one)
+        self.passes()
+        self.edit(two)
+        self.refused()
+        self.back()
+        self.edit(self.allowed(yes, yes))
+        self.passes()
 
 
 class Memory(Case):
