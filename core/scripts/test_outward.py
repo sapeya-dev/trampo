@@ -502,6 +502,25 @@ class Rounds(test_run.Case):
         self.assertIn('cannot be read', self.write({'op': 'move', 'item': 'W-1', 'to': 'Ready', 'why': 'evidence is in'}, status=1))
 
 
+DAMAGED = {
+    'empty': '', 'not JSON': '{not json', 'a list': '[]', 'an entry of text': '{"W-1": "x"}', 'an entry of null': '{"W-1": null}',
+    'another item\'s entry': '{"W-2": "x"}', 'a nested proof': '{"W-1": {"commit": "aaa1111", "proof": {"p": 1}}}',
+    'proofs of text': '{"W-1": {"commit": "aaa1111", "proof": "p", "proofs": "p"}}',
+    'a commit in proofs': '{"W-1": {"commit": "aaa1111", "proof": "p", "proofs": {"p": 7}}}', 'no permission': None}
+
+
+def damage(ws, text):
+    """Put `text` in the place of the record; None leaves a record no one may read, which holds for root too as a folder."""
+    f = agent.kept(ws) / 'outward.json'
+    f.parent.mkdir(parents=True, exist_ok=True)
+    if text is not None:
+        f.write_text(text)
+        return f
+    f.unlink(missing_ok=True)
+    f.mkdir()
+    return f
+
+
 class ReadyThenCommit(test_run.Case):
     """An item at Ready for release whose newest shared commit its posted proof does not cover is said, never moved alone."""
     seed, orders = 199, 8
@@ -622,6 +641,24 @@ class ReadyThenCommit(test_run.Case):
             self.share('bbb2222', '**W-1: bbb2222 works**\n')
             self.cmd('merge', 'W-1')
             self.assertTrue(merged.called)
+
+    def test_a_damaged_record_holds_the_item_in_every_command_and_names_the_file(self):
+        self.at_ready()
+        for what, text in DAMAGED.items():
+            f = damage(self.ws, text)
+            for args, status in ((('state',), 0), (('state', 'W-1'), 0), (('follow',), 0), (('merge', 'W-1'), 1), (('publish', 'W-1'), 1),
+                                 (('confirm', 'W-1'), 1)):
+                with self.subTest(what, args=args), mock.patch('slot.main', return_value=0) as merged:
+                    said = self.cmd(*args, status=status)
+                    self.assertIn(f'{f} cannot be read: a person repairs or removes it', said)
+                    self.assertNotIn('publish W-1', said)
+                    self.assertFalse(merged.called)
+            if text is not None:
+                self.assertEqual(f.read_text(), text)
+        self.assertEqual((lines(self.top / 'published'), len(self.tracker()['comments'])), (['W-1 aaa1111'], 1))
+        f.rmdir()
+        self.assertIn('proof posted', self.cmd('publish', 'W-1'))
+        self.assertNotIn('cannot be read', self.cmd('follow') + self.cmd('state'))
 
     def test_an_old_proof_at_ready_is_always_said_and_no_outward_act_happens_twice(self):
         standing = run.LADDER[run.LADDER.index('Ready'):run.LADDER.index('Merged')]

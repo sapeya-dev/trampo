@@ -314,8 +314,8 @@ def decide(ws, item, head, repo=None, now=None):
     import outward
     rec = load(ws, item)
     colour = colours.effective(colours.load(ws, item))[1]
-    old, warnings, failed = outward.old_proof(ws, item), [], []
-    waits = [f"{old}, and `run.py publish {item}`, or its agent's hand-over, posts it"] if old else []
+    old = outward.old_proof(ws, item, f", and `run.py publish {item}`, or its agent's hand-over, posts it")
+    waits, warnings, failed = [old] if old else [], [], []
     if colour == 'green':
         seen = rec['evidence']
         if not seen or seen['head'] != head:
