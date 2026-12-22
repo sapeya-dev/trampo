@@ -428,7 +428,7 @@ class Dispatch2(DispatchWorld):
                              'values: one line "- W-1: <value>: <answer>; <value>: <answer>" for each value its criteria leave '
                              'open, or "- W-1: none"\n', domain)
 
-    def test_a_domain_value_whose_whole_answer_is_a_marker_is_refused_on_any_line_of_the_item(self):
+    def test_an_open_domain_value_is_refused_on_any_line_of_the_item(self):
         for domain, open_one in (('- W-1: source: TBC\n', 'source: TBC'),
                                  ('- W-1: source:TBD\n', 'source:TBD'),
                                  ('- W-1: source: nightly; coverage: tbd (owner).\n', 'coverage: tbd (owner).'),
@@ -436,6 +436,8 @@ class Dispatch2(DispatchWorld):
                                  ('- W-1: coverage: Assumed\n', 'coverage: Assumed'),
                                  ('- W-1: coverage: unknown\n', 'coverage: unknown'),
                                  ('- W-1: source: ; coverage: all\n', 'source:'),
+                                 ('- W-1: source: TBD by Friday\n', 'source: TBD by Friday'),
+                                 ('- W-1: source: nightly; owner: to confirm with owner\n', 'owner: to confirm with owner'),
                                  ('- W-1: ?\n', '?'),
                                  ('- W-1: source: nightly\n- W-2: none\n- W-1: coverage: TBD\n', 'coverage: TBD'),
                                  ('- W-1: none\n- W-1: coverage: TBD\n', 'coverage: TBD'),
@@ -444,7 +446,26 @@ class Dispatch2(DispatchWorld):
                                  ('- W-1:\n  - source: nightly\n  - coverage: TBD\n', 'coverage: TBD')):
             self.ready(domain=domain)
             self.assertEqual(self.go(status=1), f'run: the domain values of W-1 under ## Domain values leave "{open_one}" open: '
-                             'answer it in the readiness ask or state its default\n', domain)
+                             f'answer it in the readiness ask or state its default. Open is an answer {run.OPEN_RULE}\n', domain)
+
+    def test_an_answer_that_starts_with_a_marker_is_open_and_one_that_only_holds_it_is_settled(self):
+        markers = ('TBC', 'tbd', 'To Confirm', 'to  be confirmed', 'ASSUMED')
+        for answer in (*markers, *(m + after for m in markers for after in
+                                   (' by Friday', ', by Friday', ': by Friday', '. Ask the owner', ' - by Friday', ' / nightly', '-', '?', ' (owner) soon')),
+                       'assumed all', '**TBD** by Friday', '_TBD_ by Friday', '`TBD` by Friday', '**TBD by Friday**', '(TBD by Friday)',
+                       '[TBD] by Friday', 'unknown', 'Unknown.', '**unknown**', 'unknown (owner)', '?', ''):
+            with self.subTest(open=answer):
+                self.assertTrue(run.left_open(f'value: {answer}'))
+        for answer in ('the assumed role of the export job is reader', 'assumed-role session', '**assumed-role** session', 'assumed_role',
+                       'https://data.example.test/tbd-2024/export', '/tbd-2024/export', 'TBD/2024', 'tbd-2024', 'TBD2024',
+                       'unknown regions are rejected', 'unknown-region rows are dropped', 'rows marked TBD are skipped',
+                       'the user is asked to confirm', 'nightly, to be confirmed by a mail to the user', 'none'):
+            with self.subTest(settled=answer):
+                self.assertFalse(run.left_open(f'value: {answer}'))
+
+    def test_the_skill_and_the_docs_state_the_rule_the_refusal_states(self):
+        for f in ('core/skills/readiness/SKILL.md', 'docs/agents.md'):
+            self.assertIn(run.OPEN_RULE, ' '.join((HERE.parent.parent / f).read_text().split()), f)
 
     def test_a_settled_domain_value_passes_whatever_words_or_marks_its_answer_holds(self):
         for domain in ('- W-1: none\n',
