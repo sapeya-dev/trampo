@@ -279,6 +279,199 @@ if __name__ == '__main__':
     unittest.main()
 
 
+class Accounted(Case):
+    """Every local commit is replayed, named as skipped, or named in an error that keeps the local commits."""
+    MODE = ()
+    LEDGER = 'telemetry/events/s1.jsonl'
+
+    def base(self, **files):
+        self.commit(self.ws, 'base', **files)
+        testenv.sh(self.ws, 'git', 'push', '-q')
+
+    def mine(self, name, *texts):
+        for n, text in enumerate(texts, 1):
+            self.commit(self.ws, f'mine {n}', **{name: text})
+
+    def ends_with(self, name, text):
+        code, said = self.sync(*self.MODE)
+        self.assertEqual(code, 0, said)
+        self.assertTrue(self.level())
+        self.assertEqual((self.ws / name).read_text(), text, said)
+        return said
+
+    def replay_folder(self, text):
+        return Path(text.split('worktree: ')[1].split('\n')[0])
+
+    def conflicts(self, subject):
+        before = self.rev('HEAD')
+        code, text = self.sync(*self.MODE)
+        self.assertEqual(code, 0 if self.MODE else 2, text)
+        self.assertIn(subject, text)
+        kept = testenv.sh(self.ws, 'git', 'for-each-ref', '--format=%(objectname)', 'refs/sync/stranded/').strip()
+        self.assertEqual(kept if self.MODE else self.rev('HEAD'), before)
+
+    def filter(self, command):
+        testenv.sh(self.ws, 'git', 'config', 'filter.guard.required', 'true')
+        testenv.sh(self.ws, 'git', 'config', 'filter.guard.clean', 'cat')
+        testenv.sh(self.ws, 'git', 'config', 'filter.guard.smudge', command)
+
+    def test_a_second_copy_of_a_line_is_replayed(self):
+        self.base(**{'notes.md': 'Status: open\nnote\n'})
+        self.theirs('theirs', **{'theirs.md': 'theirs\n'})
+        self.mine('notes.md', 'Status: open\nnote\nStatus: open\n')
+        self.ends_with('notes.md', 'Status: open\nnote\nStatus: open\n')
+
+    def test_a_change_taken_back_ends_as_it_was(self):
+        self.base(**{'notes.md': 'right\n'})
+        self.theirs('theirs', **{'theirs.md': 'theirs\n'})
+        self.mine('notes.md', 'wrong\n', 'right\n')
+        self.ends_with('notes.md', 'right\n')
+
+    def test_a_commit_git_cannot_replay_stops_the_sync_and_is_named(self):
+        self.base(**{'.gitattributes': '*.guard filter=guard\n'})
+        self.theirs('theirs', **{'theirs.md': 'theirs\n'})
+        self.mine('a.guard', 'one\n')
+        self.commit(self.ws, 'after it', **{'fine.md': 'fine\n'})
+        self.filter('false')
+        before, shared = self.rev('HEAD'), self.rev('refs/heads/main', self.origin)
+        code, text = self.sync(*self.MODE)
+        self.assertEqual(code, 1, text)
+        self.assertIn('mine 1', text)
+        self.assertIn('smudge filter', text)
+        self.assertEqual((self.rev('HEAD'), self.rev('refs/heads/main', self.origin)), (before, shared))
+        self.filter('cat')
+        self.ends_with('a.guard', 'one\n')
+        self.assertTrue((self.ws / 'fine.md').exists())
+
+    def test_only_the_commit_a_colleague_shared_with_more_is_skipped_and_named(self):
+        self.base(**{'b.md': 'one\n'})
+        self.theirs('theirs', **{'b.md': 'ONE\ntwo\nthree\n'})
+        self.commit(self.ws, 'first', **{'a.md': 'a\n'})
+        self.commit(self.ws, 'middle', **{'b.md': 'one\ntwo\n'})
+        self.commit(self.ws, 'last', **{'c.md': 'c\n'})
+        text = self.ends_with('b.md', 'ONE\ntwo\nthree\n')
+        self.assertRegex(text, 'skipped, .*middle')
+        self.assertEqual(testenv.sh(self.ws, 'git', 'log', '--format=%s', '-3').split(), ['last', 'first', 'theirs'])
+
+    def test_a_ledger_a_colleague_shared_in_another_order_keeps_each_line_once(self):
+        self.base(**{self.LEDGER: '1\n'})
+        self.theirs('theirs', **{self.LEDGER: '1\n3\n2\n'})
+        shared = self.rev('refs/heads/main', self.origin)
+        self.mine(self.LEDGER, '1\n2\n', '1\n2\n3\n')
+        self.ends_with(self.LEDGER, '1\n3\n2\n')
+        self.assertEqual(self.rev('HEAD'), shared)
+
+    def test_a_commit_that_differs_from_a_shared_one_only_in_spaces_is_replayed_or_kept(self):
+        self.base(**{'notes.md': 'a\nb\n'})
+        self.theirs('theirs', **{'notes.md': 'a\n  b\n'})
+        self.mine('notes.md', 'a\n    b\n')
+        self.conflicts('mine 1')
+
+    def test_one_shared_commit_accounts_for_one_local_commit(self):
+        self.base(**{'notes.md': 'right\n'})
+        self.theirs('theirs', **{'notes.md': 'wrong\n'})
+        self.mine('notes.md', 'wrong\n', 'right\n', 'wrong\n')
+        self.assertIn('already shared', self.ends_with('notes.md', 'wrong\n'))
+        self.assertEqual(testenv.sh(self.ws, 'git', 'log', '--format=%s', '-3').splitlines(), ['mine 3', 'mine 2', 'theirs'])
+
+    def test_a_moved_line_is_not_taken_as_shared(self):
+        self.base(**{'board.md': 'Doing\nx\n\n-\n-\n-\n\nDone\nz\n'})
+        self.theirs('theirs', **{'board.md': 'Doing\nx\nq\n\n-\n-\n-\n\nDone\nz\nw\n'})
+        self.mine('board.md', 'Doing\n\n-\n-\n-\n\nDone\nz\nx\n')
+        self.conflicts('mine 1')
+
+    def test_an_edit_made_in_a_merge_is_sent_and_an_empty_commit_is_named(self):
+        self.theirs('theirs', **{'theirs.md': 'theirs\n'})
+        self.mine('mine.md', 'mine\n')
+        testenv.sh(self.ws, 'git', 'pull', '-q', '--no-rebase', '--no-edit')
+        testenv.sh(self.ws, 'git', 'commit', '-q', '--allow-empty', '-m', 'nothing in it')
+        self.theirs('more', **{'more.md': 'more\n'})
+        testenv.sh(self.ws, 'git', 'pull', '-q', '--no-rebase', '--no-commit')
+        self.commit(self.ws, 'merge with an edit', **{'mine.md': 'mine\nedited\n'})
+        text = self.ends_with('mine.md', 'mine\nedited\n')
+        self.assertRegex(text, 'skipped, .*Merge branch')
+        self.assertRegex(text, 'skipped, .*nothing in it')
+
+    def test_commits_are_replayed_again_when_a_colleague_shares_first(self):
+        self.mine('notes.md', 'one\ntwo\n', 'one\n')
+        real, late = sync.Sync.replay, [lambda: self.theirs('late', **{'late.md': 'late\n'})]
+
+        def replay(s):
+            real(s)
+            if late:
+                late.pop()()
+        with unittest.mock.patch.object(sync.Sync, 'replay', replay):
+            self.assertIn('attempt 2', self.ends_with('notes.md', 'one\n'))
+        self.assertTrue((self.ws / 'late.md').exists())
+
+
+class AccountedStranding(Accounted):
+    MODE = ('--strand',)
+
+
+class Resumed(Case):
+    mine, filter, replay_folder = Accounted.mine, Accounted.filter, Accounted.replay_folder
+
+    def waiting(self):
+        self.theirs('theirs', **{'notes.md': 'theirs\n', '.gitattributes': '*.guard filter=guard\n'})
+        self.mine('notes.md', 'mine\n')
+        self.commit(self.ws, 'after it', **{'a.guard': 'one\n'})
+        return self.replay_folder(self.sync()[1])
+
+    def settle(self, w):
+        (w / 'notes.md').write_text('both\n')
+        testenv.sh(w, 'git', 'add', 'notes.md')
+
+    def test_a_pick_dropped_by_hand_still_waits(self):
+        w = self.waiting()
+        testenv.sh(w, 'git', 'cherry-pick', '--abort')
+        code, text = self.sync('--continue')
+        self.assertEqual(code, 2, text)
+        self.assertIn('mine 1', text)
+        self.settle(w)
+        testenv.sh(w, 'git', 'commit', '-q', '-m', 'settled by hand')
+        code, text = self.sync('--continue')
+        self.assertEqual((code, (self.ws / 'notes.md').read_text()), (0, 'both\n'), text)
+
+    def test_a_failure_after_a_settled_conflict_keeps_what_was_settled(self):
+        w = self.waiting()
+        self.settle(w)
+        self.filter('false')
+        code, text = self.sync('--continue')
+        self.assertEqual(code, 1, text)
+        self.assertIn('after it', text)
+        self.filter('cat')
+        code, text = self.sync('--continue')
+        self.assertEqual((code, (self.ws / 'notes.md').read_text()), (0, 'both\n'), text)
+        self.assertEqual((self.ws / 'a.guard').read_text(), 'one\n')
+
+    def test_a_settled_conflict_survives_a_colleague_sharing_first(self):
+        w = self.waiting()
+        self.settle(w)
+        self.theirs('late', **{'late.md': 'late\n'})
+        code, text = self.sync('--continue')
+        self.assertEqual((code, (self.ws / 'notes.md').read_text()), (0, 'both\n'), text)
+        self.assertTrue(self.level() and (self.ws / 'late.md').exists() and (self.ws / 'a.guard').exists())
+
+    def test_a_replay_an_older_sync_recorded_is_not_continued(self):
+        self.waiting()
+        state = self.ws / '.git' / sync.NAME
+        state.write_text(''.join(l for l in state.read_text().splitlines(True) if not l.startswith('todo=')))
+        before = self.rev('refs/heads/main', self.origin)
+        code, text = self.sync('--continue')
+        self.assertEqual(code, 1, text)
+        self.assertIn('--abort', text)
+        self.assertEqual(self.rev('refs/heads/main', self.origin), before)
+
+
+class Shown(unittest.TestCase):
+    def test_a_name_the_output_cannot_encode_is_shown_in_ascii(self):
+        name = 'notes/\u65e5.md'
+        for encoding, want in (('iso8859-1', ascii(name)), ('utf-8', name)):
+            with self.subTest(encoding), contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO(), encoding=encoding)):
+                self.assertEqual(sync.shown(name), want)
+
+
 class RefusedWorktree(Case):
     """A sandbox can allow the temporary folder and the state write but refuse `git worktree add`."""
 
@@ -707,7 +900,7 @@ class Names(Case):
                 before = self.rev('refs/heads/main', self.origin)
                 code, text = self.sync()
                 self.assertEqual(code, 0, text)
-                self.assertNotIn('replaying', text)
+                self.assertEqual(text.count('skipped'), 3, text)
                 self.assertEqual(self.rev('refs/heads/main', self.origin), before)
                 self.assertTrue(self.level())
                 self.both_hold(name, b'zero\none\ntwo\n')
@@ -757,18 +950,6 @@ class Names(Case):
         self.commit(self.ws, 'mine', **{'notes.md': 'one\ntwo\n'})
         self.sent('mine')
         self.both_hold('notes.md', b'one\ntwo\n')
-
-    def test_a_commit_that_cannot_be_checked_is_not_held(self):
-        self.theirs('theirs', **{'notes.md': 'zero\none\ntwo\n'})
-        self.commit(self.ws, 'mine', **{'notes.md': 'one\ntwo\n'})
-        testenv.sh(self.ws, 'git', 'fetch', '-q')
-        s, real = sync.Sync(self.ws), sync.git
-        self.assertTrue(s.held_on_origin('HEAD'))
-        for broken in ('diff-tree', 'ls-tree', 'cat-file', 'diff'):
-            def git(cwd, *args, broken=broken):
-                return subprocess.CompletedProcess(args, 128, b'', b'') if broken in args else real(cwd, *args)
-            with self.subTest(broken), unittest.mock.patch.object(sync, 'git', git):
-                self.assertFalse(s.held_on_origin('HEAD'))
 
     def test_two_writers_of_one_ledger_with_such_a_name_both_keep_their_lines(self):
         for n, name in enumerate(('telemetry/events/ação.jsonl', 'telemetry/events/[s]1.jsonl', 'telemetry/events/a\nb.jsonl')):
