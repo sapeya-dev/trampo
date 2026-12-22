@@ -7,6 +7,7 @@ import itertools
 import json
 import shutil
 import os
+import random
 import re
 import shlex
 import subprocess
@@ -21,6 +22,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import testenv  # noqa: E402
 import agent  # noqa: E402
+import approval  # noqa: E402
 import claims  # noqa: E402
 import common  # noqa: E402
 import doctor  # noqa: E402
@@ -2223,16 +2225,162 @@ class OwnerValidation(Case):
             event.main(['emit', '--ws', str(self.ws), '--sid', self.sitting, '--kind', 'adhoc', '--ev', 'spend'])
         self.assertIn('never written by hand', str(said.exception.code))
 
-    def test_a_copy_of_a_merge_yes_under_a_new_id_is_not_a_second_one(self):
-        self.at_ready_for_release()
+    def merge_yes_used(self):
         self.assertIsNone(self.says(self.merge_call(), ('human', self.words())))
-        given = event.merge_yes(self.ws, self.ref)
-        common.append(self.ws, given['sid'], given)
-        event.spend_merge_yes(self.ws, given, given['head'])
-        self.assertIsNone(event.merge_yes(self.ws, self.ref))
+        self.assertEqual(self.merge_slot()[0], 0)
+        return self.merge_events()[0]
+
+    def line(self, like, **odd):
+        return common.append(self.ws, odd.pop('sid', like['sid']), {**like, **odd})
+
+    def test_a_copy_of_a_used_merge_yes_opens_no_second_merge_whatever_its_time_says(self):
+        used = self.merge_yes_used()
+        for odd in ({}, {'msg_at': '2026-01-05T11:00:00.000Z'}, {'msg_at': None}, {'msg_at': ''}, {'msg_at': 'yesterday'}, {'msg_at': 7},
+                    {'msg_at': ['x']}, {'sid': 'another-session', 'msg_at': None}, {'via': 'bridge', 'ref': '17'}, {'via': None}):
+            with self.subTest(odd=odd):
+                self.line(used, **odd)
+                r = subprocess.run([sys.executable, '-B', slot.__file__, str(self.ws), 'code-host', 'merge', self.ref], cwd=self.ws,
+                                   capture_output=True, text=True)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn('no merge has used yet', r.stderr)
+
+    def test_a_copy_that_names_another_approver_is_used_even_once_the_first_one_has_left(self):
+        used = self.merge_yes_used()
+        self.line(used, by='Kim Reed', msg_at=None)
+        cfg = self.ws / 'workspace.yaml'
+        cfg.write_text(cfg.read_text().replace('Robin Vale', 'Kim Reed'))
+        self.assertEqual(common.listed(common.config(self.ws), 'approvers'), ['Kim Reed'])
         self.assertEqual(self.merge_slot()[0], 2)
-        again = common.append(self.ws, given['sid'], {**given, 'msg_at': '2026-01-05T11:00:00.000Z'})
-        self.assertEqual(event.merge_yes(self.ws, self.ref)['event_id'], again['event_id'])
+
+    def test_a_message_that_merged_a_review_opens_no_second_merge_under_its_name_in_other_letters(self):
+        used = self.merge_yes_used()
+        self.assertEqual(self.ref, 'R1')
+        self.line(used, key='r1')
+        home, real = self.ws / 'slots' / 'code-host', self.ws / 'slots' / 'real' / 'code-host'
+        real.parent.mkdir()
+        shutil.copy(home.parent / 'mock-home', real.parent)
+        home.rename(real)
+        home.write_text('#!/bin/sh\nverb=$1; shift; review=$(echo "$1" | tr a-z A-Z); shift\n'
+                        f'exec "{real}" "$verb" "$review" "$@"\n')
+        home.chmod(0o755)
+        self.ref = 'r1'
+        self.assertEqual(self.head(), used['head'])
+        self.assertEqual(self.merge_slot()[0], 2)
+
+    def test_a_new_approver_told_their_words_are_used_types_others_and_the_merge_passes(self):
+        words = self.words()
+        self.merge_yes_used()
+        cfg = self.ws / 'workspace.yaml'
+        cfg.write_text(cfg.read_text().replace('Robin Vale', 'Kim Reed'))
+        self.assertIsNone(self.says(self.merge_call(), ('human', words), who='Kim Reed'))
+        code, said = self.merge_slot()
+        self.assertEqual(code, 2)
+        self.assertIn('the same words are the same yes', said)
+        self.assertIn(f'"Yes, merge {self.ref} at <the full head commit>"', said)
+        other = f'Yes, merge {self.ref} at {self.head()}'
+        self.assertIsNone(self.says(self.merge_call(), ('human', words), ('human', other), who='Kim Reed'))
+        self.assertEqual([self.merge_slot()[0], self.merge_slot()[0]], [0, 2])
+
+    def test_a_merge_yes_with_no_id_merges_nothing_since_no_use_of_it_could_be_recorded(self):
+        self.assertIsNone(self.says(self.merge_call(), ('human', self.words())))
+        yes = self.merge_events()[0]
+        f = self.ws / 'telemetry/events' / f'{yes["sid"]}.jsonl'
+        f.write_text(f.read_text().replace(f'"event_id": "{yes["event_id"]}", ', ''))
+        self.assertNotIn('event_id', self.merge_events()[0])
+        self.assertEqual(self.merge_slot()[0], 2)
+        self.assertEqual(self.state_of(), 'open')
+
+    def second_review(self):
+        draft = Path(self.tmp.name) / 'second.md'
+        draft.write_text('Fix the footer\n\nCloses W-3.\n')
+        return self.slot('code-host', 'open-review', 'w-3-footer', str(draft))[0]['review']
+
+    def test_one_message_that_names_two_reviews_merges_each_once(self):
+        first, second = self.ref, self.second_review()
+        said = []
+        for self.ref in (first, second):
+            said.append(self.words())
+        for self.ref in (first, second):
+            self.assertIsNone(self.says(self.merge_call(), ('human', '\n'.join(said))))
+            self.assertEqual([self.merge_slot()[0], self.merge_slot()[0]], [0, 2])
+        self.assertEqual(len({e['msg_sha'] for e in self.merge_events() if e['ev'] == 'approve'}), 1)
+
+    def test_two_merges_approved_in_two_messages_both_pass_and_the_same_words_again_do_not(self):
+        used = self.merge_yes_used()
+        self.assertIn('already used', self.says(self.merge_call(), ('human', self.words()), ('human', self.words())))
+        self.slot('code-host', 'sim-push', self.ref)
+        self.assertIsNone(self.says(self.merge_call(), ('human', self.words())))
+        self.assertNotEqual(event.merge_yes(self.ws, self.ref)['msg_sha'], used['msg_sha'])
+        self.assertEqual([self.merge_slot()[0], self.merge_slot()[0]], [0, 2])
+
+    def test_a_reply_and_an_older_line_with_no_hash_each_merge_once(self):
+        head = self.head()
+        plain = {'ev': 'approve', 'gate': event.MERGE_GATE, 'by': 'Robin Vale', 'key': self.ref, 'head': head, 'sid': self.sitting}
+        for first, copied in (({'via': 'bridge', 'ref': '17'}, 2), ({'via': 'bridge', 'ref': '18'}, 2), ({'via': 'typed'}, 0)):
+            with self.subTest(first=first):
+                self.line({**plain, **first})
+                self.assertEqual([self.merge_slot()[0], self.merge_slot()[0]], [0, 2])
+                self.line({**plain, **first, 'msg_at': '2026-01-05T11:00:00.000Z'})
+                self.assertEqual(self.merge_slot()[0], copied)
+
+    def test_a_copy_with_an_invented_hash_none_or_another_review_still_merges_as_the_docs_say(self):
+        used, first = self.merge_yes_used(), self.ref
+        second = self.second_review()
+        for review, odd in ((first, {'msg_sha': '0' * 64}), (first, {'msg_sha': None}), (second, {'key': second})):
+            with self.subTest(odd=odd):
+                self.ref = review
+                self.line(used, head=self.head(), **odd)
+                self.assertEqual([self.merge_slot()[0], self.merge_slot()[0]], [0, 2])
+
+    def test_a_merge_the_code_host_refuses_leaves_the_yes_unused(self):
+        self.assertIsNone(self.says(self.merge_call(), ('human', self.words())))
+        self.slot('code-host', 'sim-rule', 'approvals', '1')
+        self.assertNotIn(self.merge_slot()[0], (0, 2))
+        self.slot('code-host', 'sim-rule', 'approvals', '0')
+        self.assertEqual([self.merge_slot()[0], self.merge_slot()[0]], [0, 2])
+
+    def test_two_merges_at_once_both_reach_the_code_host_and_use_the_yes_up(self):
+        self.assertIsNone(self.says(self.merge_call(), ('human', self.words())))
+        original, codes = subprocess.run, []
+
+        def meanwhile(cmd, *a, **k):
+            if 'merge' in cmd and not codes:
+                codes.append(None)
+                codes[0] = self.merge_slot()[0]
+            return original(cmd, *a, **k)
+        with mock.patch.object(subprocess, 'run', meanwhile):
+            codes.append(self.merge_slot()[0])
+        self.assertEqual([*codes, self.merge_slot()[0]], [0, 0, 2])
+
+    def test_over_generated_ledgers_one_message_opens_one_merge_per_review_and_nothing_main_refused_passes(self):
+        def before(events, review):
+            ids = {e.get('approval') for e in events if e['ev'] == 'spend' and e['key'] == review}
+            given = [e for e in events if e['ev'] == 'approve' and e['key'] == review]
+            spent = {approval.yes_of(e) for e in given if e.get('event_id') in ids}
+            return next((e for e in reversed(given) if approval.yes_of(e) not in spent), None)
+        rnd, refused, opened = random.Random(212), 0, 0
+        for n in range(150):
+            honest, events, merged = n % 3 == 0, [], []
+            with mock.patch.object(event, 'load_events', lambda ws: (events, [])):
+                for step in range(12):
+                    copied = rnd.choice([e for e in events if e['ev'] == 'approve'] or [None]) if not honest else None
+                    word = {'via': 'typed', 'msg_sha': f'{n}-{step}', 'msg_at': f'{step}'} if rnd.random() < .7 else {'via': 'bridge', 'ref': f'{step}'}
+                    yes = {'ev': 'approve', 'gate': event.MERGE_GATE, 'by': 'Robin Vale', 'key': rnd.choice(('R1', 'R2')), **word}
+                    if copied:
+                        yes = {**copied, 'msg_at': rnd.choice((copied.get('msg_at'), None, '', 'x', step)), 'key': rnd.choice(('R1', 'R2'))}
+                    events.append({**yes, 'event_id': f'e{step}'})
+                    for review in ('R1', 'R2'):
+                        given, was = event.merge_yes(self.ws, review), before(events, review)
+                        self.assertFalse(given and not was, events)
+                        self.assertTrue(not honest or given == was, events)
+                        refused += bool(was and not given)
+                        if given and rnd.random() < .6:
+                            merged.append((given.get('msg_sha'), given.get('ref'), review))
+                            events.append({'ev': 'spend', 'key': review, 'approval': given['event_id']})
+            self.assertEqual(len(merged), len(set(merged)), events)
+            opened += len(merged)
+        self.assertGreater(refused, 0)
+        self.assertGreater(opened, 0)
 
     def test_a_forged_spend_or_one_at_another_head_names_nobody(self):
         self.at_ready_for_release()
