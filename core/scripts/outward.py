@@ -441,10 +441,10 @@ def progress(ws):
         held = json.loads(f.read_text(encoding='utf-8'))
     except FileNotFoundError:
         held = {}
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         held = None
     if not whole(held):
-        raise Unread(f'{f} cannot be read: a person repairs or removes it')
+        raise Unread(f'{f} cannot be read: a person repairs it. Removing it makes Trampo forget what every item asked, shared and posted')
     return f, held
 
 
