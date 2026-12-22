@@ -1123,6 +1123,10 @@ class TeamSlotWrites(Case):
                     'cd slots; cd ..; X="$(./slots/process mark-released R-1)"'):
             self.assertIn('through the slot runner', self.bash(cmd, cwd=self.ws) or '', cmd)
         self.assertIsNone(self.bash('python3 core/scripts/slot.py . process release'))
+        for cmd in ('{ cd slots; ./process mark-released R-1; }', '(cd slots && ./process release)', 'if :; then slots/process release; fi; cd ..'):
+            self.assertIn('is a slot program run directly', self.bash(cmd) or '', cmd)
+        for cmd in ('(./build.sh); cd slots && ls', 'if ./build.sh; then ls; fi; cd slots', 'for i in 1; do ./build.sh; done; cd slots; ls'):
+            self.assertIsNone(self.bash(cmd), cmd)
         self.assertIsNone(self.bash('cat slots/process'))
         for doc in ('core/protocols/slots.md', 'docs/wiki/Slots-and-adapters.md'):
             text = ' '.join((ROOT / doc).read_text().split())
