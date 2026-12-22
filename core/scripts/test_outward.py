@@ -8,11 +8,13 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from random import Random
 from unittest import mock
 
 HERE = Path(__file__).resolve().parent
@@ -498,6 +500,183 @@ class Rounds(test_run.Case):
         store.parent.mkdir(parents=True, exist_ok=True)
         store.write_text('not json')
         self.assertIn('cannot be read', self.write({'op': 'move', 'item': 'W-1', 'to': 'Ready', 'why': 'evidence is in'}, status=1))
+
+
+class ReadyThenCommit(test_run.Case):
+    """An item at Ready for release whose newest shared commit its posted proof does not cover is said, never moved alone."""
+    seed, orders = 199, 8
+
+    def setUp(self):
+        super().setUp()
+        self.top = Path(self.tmp.name)
+        self.team('owner_validation: off\ndecisions:\n  owner_validation: the owner reads each item in the tracker\n'
+                  'run:\n  publish: agents/publish.sh\n')
+        programs(self.ws, self.top)
+        self.cmd('plan', 'W-1')
+
+    def tracker(self):
+        return self.slot('tracker', 'read', 'W-1')[0]
+
+    def move(self, to, why='evidence is in', status=0):
+        return self.write({'op': 'move', 'item': 'W-1', 'to': to, 'why': why}, status=status)
+
+    def share(self, commit, proof=None):
+        hand(self.ws, 'W-1', commit, proof=proof)
+        return self.cmd('publish', 'W-1')
+
+    def at_ready(self):
+        self.move('Coding', 'dispatched')
+        self.share('aaa1111', '**W-1: aaa1111 works**\n')
+        self.move('Ready')
+        self.move('Ready for release')
+        self.cmd('follow')
+        self.assertEqual(self.tracker()['state'], 'ready for release')
+
+    def typed(self, said, words):
+        """Run the printed command that holds these words, as a shell would."""
+        command = next(c for c in re.findall(r'`([^`]+)`', said) if words in c)
+        r = subprocess.run(command, shell=True, capture_output=True, text=True, cwd=self.top)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_every_command_says_a_commit_shared_after_the_proof_and_none_moves_the_item(self):
+        self.at_ready()
+        said = [self.share('bbb2222'), self.cmd('follow'), self.cmd('follow'), self.cmd('state'), self.cmd('state', 'W-1'),
+                self.cmd('confirm', 'W-1', status=1), self.cmd('publish', 'W-1')]
+        for text in said:
+            self.assertIn('bbb2222 is the newest shared commit', text)
+        self.assertIn('W-1: stays at ready for release: ', said[1])
+        self.assertEqual(self.tracker()['state'], 'ready for release')
+        self.assertEqual(run.Run(self.ws, 'export').phases()['W-1'], 'Ready for release')
+        self.assertEqual((lines(self.top / 'published'), len(self.tracker()['comments'])), (['W-1 aaa1111', 'W-1 bbb2222'], 1))
+
+    def test_the_printed_commands_send_the_item_back_or_post_its_new_proof(self):
+        self.at_ready()
+        self.share('bbb2222')
+        said = self.cmd('follow')
+        self.typed(said, 'Coding')
+        self.assertIn('ready for release -> in progress', self.typed(said, 'follow'))
+        self.assertNotIn('newest shared', self.cmd('follow') + self.cmd('state'))
+        hand(self.ws, 'W-1', 'bbb2222', proof='**W-1: bbb2222 works**\n')
+        self.assertIn('proof posted', self.typed(said, 'publish W-1'))
+        self.move('Ready for release')
+        self.assertIn('in progress -> ready for release', self.cmd('follow'))
+
+    def test_a_later_commit_with_its_own_posted_proof_goes_on(self):
+        self.at_ready()
+        self.assertNotIn('does not cover', self.share('bbb2222', '**W-1: bbb2222 works**\n'))
+        self.assertIn('already agrees', self.cmd('follow'))
+        self.assertNotIn('does not cover', self.cmd('state'))
+
+    def test_a_proof_posted_with_no_commit_on_record_names_the_commit_to_check(self):
+        self.at_ready()
+        store, done = outward.progress(self.ws)
+        del done['W-1']['proofs']
+        store.write_text(json.dumps(done))
+        said = self.cmd('follow')
+        self.assertIn('no record says which commit', said)
+        self.assertIn('checks aaa1111', said)
+
+    def test_an_item_with_no_posted_proof_is_left_as_before(self):
+        self.move('Ready for release', 'a person shared it')
+        self.cmd('follow')
+        self.share('bbb2222')
+        self.assertIn('already agrees', self.cmd('follow'))
+        self.assertNotIn('does not cover', self.cmd('state'))
+
+    def test_a_tracker_that_cannot_be_read_changes_nothing_and_is_said_with_the_old_proof(self):
+        self.at_ready()
+        self.share('bbb2222')
+        (self.ws / 'slots/tracker').rename(self.top / 'tracker')
+        said = self.cmd('follow')
+        (self.top / 'tracker').rename(self.ws / 'slots/tracker')
+        self.assertIn('the tracker slot did not answer', said)
+        self.assertIn('bbb2222 is the newest shared commit', said)
+        self.assertNotIn('ask a person to set it', said)
+        self.assertEqual(self.tracker()['state'], 'ready for release')
+
+    def test_a_parked_item_the_tracker_still_shows_at_ready_for_release_is_said(self):
+        self.at_ready()
+        self.move('parked', 'waits for a person')
+        self.assertIn('already agrees', self.cmd('follow'))
+        self.share('bbb2222')
+        self.assertIn('W-1: stays at ready for release: ', self.cmd('follow'))
+
+    def test_what_a_person_moved_or_released_stays(self):
+        self.at_ready()
+        self.share('bbb2222')
+        self.slot('tracker', 'move', 'W-1', 'in', 'review')
+        self.assertIn('W-1: stays at in review: ', self.cmd('follow'))
+        self.slot('tracker', 'move', 'W-1', 'done')
+        self.assertIn('already agrees', self.cmd('follow'))
+        self.assertEqual(self.tracker()['state'], 'done')
+        self.move('Released', 'a person released it')
+        self.assertNotIn('does not cover', self.cmd('follow') + self.cmd('state'))
+
+    def test_the_run_merges_no_item_on_an_old_proof(self):
+        self.at_ready()
+        self.share('bbb2222')
+        with mock.patch('slot.merge_refusal', return_value=None), mock.patch('slot.main', return_value=0) as merged:
+            self.assertIn('bbb2222 is the newest shared commit', self.cmd('merge', 'W-1', status=1))
+            self.assertFalse(merged.called)
+            self.share('bbb2222', '**W-1: bbb2222 works**\n')
+            self.cmd('merge', 'W-1')
+            self.assertTrue(merged.called)
+
+    def test_an_old_proof_at_ready_is_always_said_and_no_outward_act_happens_twice(self):
+        standing = run.LADDER[run.LADDER.index('Ready'):run.LADDER.index('Merged')]
+        # the commits of the records are not under test and take most of the time
+        quick = mock.patch.object(common, 'storage_of', return_value='folder')
+        quick.start()
+        self.addCleanup(quick.stop)
+        random, old, orders = Random(self.seed), 0, self.orders
+        for n in range(orders):
+            item = self.slot('tracker', 'create', str(self.draft(n)))[0]['id']
+            self.cmd('plan', item)
+            self.write({'op': 'move', 'item': item, 'to': 'Coding', 'why': 'dispatched'})
+            shared, proofs, file, phase, trail = [], [], None, 'Coding', []
+            for step in range(12):
+                act = random.choice(('commit', 'commit', 'both', 'proof', 'publish', 'Ready for release', 'Ready for release', 'Coding', 'by hand'))
+                trail.append(act)
+                left = shared[-1] if shared else None
+                if act in ('commit', 'both'):
+                    left = f'{n:02x}{step:02x}abc'
+                    hand(self.ws, item, left)
+                if act in ('both', 'proof'):
+                    file = (f'proof {n} {step}\n', left)
+                    hand(self.ws, item, proof=file[0])
+                if act in ('commit', 'both', 'proof', 'publish'):
+                    said = self.cmd('publish', item)
+                    shared += [left] if left and left not in shared else []
+                    if file and file not in proofs and file[1] == (shared[-1] if shared else None):
+                        proofs.append(file)
+                elif act == 'by hand':
+                    self.slot('tracker', 'move', item, *random.choice(('in review', 'ready for release')).split())
+                    said = None
+                else:
+                    gap = bool(proofs and shared and proofs[-1][1] != shared[-1])
+                    refused = act != 'Coding' and gap
+                    self.write({'op': 'move', 'item': item, 'to': act, 'why': 'reopen: again'}, status=int(refused))
+                    phase, said = phase if refused else act, None
+                stale = bool(phase in standing and proofs and shared and proofs[-1][1] != shared[-1])
+                old += stale
+                before = self.slot('tracker', 'read', item)[0]['state']
+                for text in filter(None, (said, self.cmd('state', item), self.cmd('follow'))):
+                    own = '\n'.join(l for l in text.splitlines() if item in l)
+                    self.assertEqual('To send it back' in own, stale, (n, trail, own))
+                row = self.slot('tracker', 'read', item)[0]
+                self.assertTrue(not stale or row['state'] == before, (n, trail))
+                self.assertNotIn(f'{item}: {row["state"]} ->', self.cmd('follow'), (n, trail))
+                self.assertEqual(len(row.get('comments') or []), len(proofs), (n, trail))
+            sent = [l.split()[1] for l in lines(self.top / 'published') if l.split()[0] == item]
+            self.assertEqual(sent, shared, trail)
+            self.write({'op': 'move', 'item': item, 'to': 'Done', 'why': 'a person closed it'})
+        self.assertGreater(old, orders)
+
+    def draft(self, n):
+        f = self.top / 'draft.md'
+        f.write_text(f'title: Item {n}\nneeds: \n\nbody\n')
+        return f
 
 
 class PublishNamesRepository(test_run.Case):
