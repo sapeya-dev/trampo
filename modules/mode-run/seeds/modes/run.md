@@ -30,14 +30,18 @@ One register row per missing thing, not per item: what is missing, the items wai
 
 A worker writes no outward state, so every outward act of a run is yours, done from the files the worker left: a line
 `Commit: <id>` in `sessions/<item>/report.md`, its proof in `sessions/<item>/proof.md` and its question in
-`sessions/<item>/ask.md`. `run.py publish <item>` does them all in one step: it shares the commit through the team's
-`publish` program (a push and a review request, or a published document), deploys it to the test environment through
-the `deploy` program while holding that environment's one lock, posts the proof on the item and puts the question to a
-person. A deploy that finds the lock held by another item waits: run it again once that item is ready, parked or taken
-over, each of which `run.py write` releases. A proof goes out only while its item holds the lock with its commit
-deployed: after a release, `publish` deploys the commit again and sends the worker back to its checks. A work area the
-worker left in `sessions/<item>/area.md` is claimed first: send the worker on once `publish` claims it, and one held by
-another item waits like the lock. It writes what it did to `sessions/<item>/outward.md` for the worker.
+`sessions/<item>/ask.md`. `run.py publish <item>` does them all, and says what goes out and where before each: it
+shares the commit through the team's `publish` program (a push and a review request, or a published document), deploys
+it to the test environment through the `deploy` program while holding that environment's one lock, posts the proof on
+the item once its last line is `Status: final`, and puts the question to a person. A new question goes out alone. A
+proof without that last line is interim and is not posted: `publish` says so, and the worker reads it in
+`sessions/<item>/outward.md`. A deploy that finds the lock held by another item waits: run it again once that item is
+ready, parked or taken over, each of which `run.py write` releases. A proof goes out only while its item holds the
+lock with its commit deployed: after a release, `publish` deploys the commit again and sends the worker back to its
+checks. A work area the worker left in `sessions/<item>/area.md` is claimed first: send the worker on once `publish`
+claims it, and one held by another item waits like the lock. The `publish` that claims a work area sends nothing out:
+a commit or a final proof left beside it goes out at the next `publish`, and the output says so. It writes what it did
+to `sessions/<item>/outward.md` for the worker.
 
 ## A tick
 

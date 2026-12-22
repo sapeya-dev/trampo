@@ -3,8 +3,9 @@
 this is the one place that acts on them, for the controller (`run.py publish`) and for an agent's tick alike.
 
   sessions/<item>/report.md   a line `Commit: <id>`: the commit, or the version a team's publish program takes
-  sessions/<item>/proof.md    the proof for the item, from the card mode's proof template
-  sessions/<item>/ask.md      one question for a person, in the shape agent.unfit checks
+  sessions/<item>/proof.md    the proof for the item, from the card mode's proof template, posted only once its last line
+                              is `Status: final`, which is left out of the post
+  sessions/<item>/ask.md      one question for a person, in the shape agent.unfit checks, its letters in either case
   sessions/<item>/area.md     the work area the item changes, claimed before the worker edits it: its first line names
                               the repository or folder, each later line a path in it (none: all of it)
   sessions/<item>/outward.md  written here, never by the worker: each act done for the item, and how to undo a deploy
@@ -45,6 +46,7 @@ WRITES = {'tracker': ('claim', 'assign', 'move', 'comment', 'create', 'attach', 
 REPORT, PROOF, ASK, AREA, RECORD, REPLY = 'report.md', 'proof.md', 'ask.md', 'area.md', 'outward.md', 'reply.md'
 HANDED_MAX = 256 * 1024
 COMMIT = re.compile(r'(?m)^Commit:[ \t]*(\S+)[ \t]*$')
+FINAL = 'Status: final'
 # a commit, an environment or an item given to a program as one argument: never an option or a path
 NAME = re.compile(r'[\w#][\w.#:+-]{0,79}')
 ACT_SECONDS = 300
@@ -248,13 +250,19 @@ def swept(ws, closed, hours, now, dry=False):
     return lines, stale
 
 
+def final_proof(text):
+    """The proof to post, without its last line, or None when that line does not mark it final or nothing is above it."""
+    body, _, last = (text or '').rstrip().rpartition('\n')
+    return body + '\n' if last.strip() == FINAL and body.strip() else None
+
+
 def undelivered(ws, item):
-    """Whether the item has something handed over that the tick has not delivered: a question, a proof or a commit whose
-    digest or name is not yet in the tick's record. Unread when the files or the record cannot be read."""
+    """Whether the item has something handed over that the tick has not delivered: a question, a final proof or a commit
+    whose digest or name is not yet in the tick's record. Unread when the files or the record cannot be read."""
     files, (_, done) = handed(ws, item), progress(ws)
     mine = done.get(item) or {}
     return any((files['ask'] is not None and digest(files['ask']) != mine.get('ask'),
-                files['proof'] is not None and digest(files['proof']) != mine.get('proof'),
+                final_proof(files['proof']) is not None and digest(files['proof']) != mine.get('proof'),
                 bool(files['commit']) and files['commit'] != mine.get('commit')))
 
 
@@ -420,19 +428,20 @@ def kept_copy(ws, item, kind, text):
     return str(f)
 
 
-def deliver(ws, item, holder, tracker, now=None, sent=None):
+def deliver(ws, item, holder, tracker, now=None, sent=None, say=lambda line: None):
     """(word, value, notes): the worker's files for the item, applied in order. `tracker(verb, *args)` is the caller's
     own gateway for one write to the item and gives (rows, why). The words:
       asked     its question went to a person (value: the ask key); the item waits and holds no claim
       waiting   its work area, or its commit's test environment, is held by another item (value: that item); try again
                 later
-      ready     its proof is on the item, posted while the item held the lock with its commit deployed; its claims are
-                released
-      continue  its work area is claimed, or its commit is shared and deployed now, under the lock (value: the review);
-                its worker goes on
+      ready     its final proof is on the item, posted while the item held the lock with its commit deployed; its claims
+                are released
+      continue  its work area is claimed and nothing went out, or its commit is shared and deployed now, under the lock
+                (value: the review); its worker goes on
       nothing   it handed nothing new
       failed    an act failed, and the notes say which; nothing after it was done
-    `sent`, when given, is filled with the commit this call validated, for the caller's own steps."""
+    `sent`, when given, is filled with the commit this call validated, for the caller's own steps. `say(line)` hears what
+    goes out and where, before each act that leaves the workspace."""
     import agent
     import run
     try:
@@ -457,8 +466,11 @@ def deliver(ws, item, holder, tracker, now=None, sent=None):
             if agent.once(ws, name, f"held-ask:{item}:{digest(files['ask'])}", now or time.time()):
                 agent.hold(ws, name, f'{item} has a question for a person')
             return 'waiting', None, [f'{item}: its question is held until people hours start']
-        why = agent.unfit(files['ask'], asking=True)
-        rows = None if why else run.slot_rows(ws, 'ask', 'ask', item, kept_copy(ws, item, 'ask', files['ask']))
+        question = agent.lettered(files['ask'])
+        why = agent.unfit(question, asking=True)
+        if not why:
+            say(f'{item}: putting the question in sessions/{item}/{ASK} to a person through the ask slot')
+        rows = None if why else run.slot_rows(ws, 'ask', 'ask', item, kept_copy(ws, item, 'ask', question))
         key = str(rows[0].get('key') or '') if rows else ''
         if not key:
             return 'failed', None, [f'{item}: its question was not asked: {why or "the ask slot refused it"}']
@@ -468,7 +480,7 @@ def deliver(ws, item, holder, tracker, now=None, sent=None):
         noted(ws, item, f'asked a person, as {key}; its claims are released, so hand over its work area again before the '
                         'next edit')
         return 'asked', key, [f'{item}: asked a person, as {key}']
-    root = None
+    root, granted = None, False
     if files['area'] is not None:
         lines = [l.strip().removeprefix('- ').strip() for l in files['area'].splitlines() if l.strip()]
         try:
@@ -489,9 +501,30 @@ def deliver(ws, item, holder, tracker, now=None, sent=None):
                 return 'waiting', other.get('item'), [f'{item}: waits for the work area {where}, held by {claims.who(other)}']
             noted(ws, item, f'the work area {where} is yours: edit there and nowhere else')
             notes.append(f'{item}: claimed the work area {where}')
+            granted = True
     commit, cfg = files['commit'], run.worker_config(ws)
     if sent is not None:
         sent['commit'] = commit
+    on_item = files['proof'] is not None and digest(files['proof']) == mine.get('proof')
+    proof, held, fresh = final_proof(files['proof']), [], False
+    if files['proof'] is not None and not on_item and proof is None:
+        why = (f'its proof is not posted: the last line of sessions/{item}/{PROOF} is not `{FINAL}`, which its worker adds '
+               'once nothing in it will change')
+        held, fresh = [f'{item}: {why}'], mine.get('held') != digest(files['proof'])
+        if fresh:
+            mine['held'] = digest(files['proof'])
+            save()
+            noted(ws, item, why)
+    notes += held
+    if granted:
+        left = [f'its commit {commit}'] if commit and commit != mine.get('commit') else []
+        left += ['its final proof'] if proof is not None and not on_item else []
+        if left:
+            why = f"{' and '.join(left)} did not go out with the claim: the next hand-over or publish sends what it left"
+            noted(ws, item, why)
+            notes.append(f'{item}: {why}')
+        return 'continue', mine.get('review'), notes
+    posting = on_item or proof is not None
     if commit and mine.get('commit') != commit:
         team, repository = approval.approved_config(ws), ()
         if len(common.listed(team, 'repositories')) > 1:
@@ -503,9 +536,11 @@ def deliver(ws, item, holder, tracker, now=None, sent=None):
                 noted(ws, item, f'{commit} was not shared: {why}')
                 return 'failed', None, notes + [f'{item}: {commit} was not shared: {why}']
             repository = (name,)
+        if str(cfg.get('publish') or '').strip():
+            say(f'{item}: sharing {commit} through the publish program')
         ok, said = act(ws, 'publish', item, commit, *repository)
         if ok is False:
-            return 'failed', None, [f'{item}: {commit} was not shared: {said}']
+            return 'failed', None, notes + [f'{item}: {commit} was not shared: {said}']
         unnamed = ok and said and common.review_unnamed(team, said)
         if unnamed:
             noted(ws, item, f'the publish program printed {said}: {unnamed}')
@@ -516,7 +551,7 @@ def deliver(ws, item, holder, tracker, now=None, sent=None):
                      f'{item}: run: publish names no program, so {commit} is not shared: a person shares it')
         noted(ws, item, notes[-1].split(': ', 1)[1])
     env = str(cfg.get('test_env') or '').strip()
-    if str(cfg.get('deploy') or '').strip() and (commit or files['proof'] is not None):
+    if str(cfg.get('deploy') or '').strip() and (commit or posting):
         if not NAME.fullmatch(env):
             return 'failed', None, notes + [f'{item}: run: test_env names no environment by a plain name, and the lock is '
                                             'that name, so nothing is deployed']
@@ -527,16 +562,21 @@ def deliver(ws, item, holder, tracker, now=None, sent=None):
             other = take(ws, env, item, holder)
             if other:
                 return 'waiting', other.get('item'), notes + [f'{item}: waits for the lock on {env}, held by {who(ws, other)}']
+            say(f'{item}: deploying {commit} to {env}')
             ok, said = act(ws, 'deploy', item, commit, env)
             if not ok:
                 release(ws, item=item, kinds=('env',))
                 return 'failed', None, notes + [f'{item}: {commit} was not deployed to {env}: {said}']
             deployed(ws, env, item, commit)
             noted(ws, item, f'deployed {commit} to {env}, holding its lock; undo: {said or "not given"}')
-            return 'continue', mine.get('review'), notes + [f'{item}: deployed {commit} to {env}']
-    if files['proof'] is not None:
-        if digest(files['proof']) != mine.get('proof'):
-            rows, why = tracker('comment', kept_copy(ws, item, 'proof', files['proof']))
+            notes.append(f'{item}: deployed {commit} to {env}')
+            if posting and not on_item:
+                notes.append(f'{item}: its proof is not posted: {commit} was only just deployed, so its worker checks it there first')
+            return 'continue', mine.get('review'), notes
+    if posting:
+        if not on_item:
+            say(f'{item}: posting sessions/{item}/{PROOF} as a comment on the tracker item {item}')
+            rows, why = tracker('comment', kept_copy(ws, item, 'proof', proof))
             if why:
                 return 'failed', None, notes + [f'{item}: its proof was not posted: {why}']
             mine['proof'] = digest(files['proof'])
@@ -544,4 +584,4 @@ def deliver(ws, item, holder, tracker, now=None, sent=None):
             noted(ws, item, 'proof posted on the item')
         release(ws, item=item)
         return 'ready', mine.get('review'), notes + [f'{item}: proof posted']
-    return ('continue' if notes else 'nothing'), mine.get('review'), notes or [f'{item}: handed over nothing new']
+    return ('continue' if fresh or notes != held else 'nothing'), mine.get('review'), notes or [f'{item}: handed over nothing new']

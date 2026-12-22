@@ -103,6 +103,7 @@ AGENT_STATES = (*OUR_LIMIT_STATES, 'in review')
 NOTICE_CHARS = 300
 # an option line of a question, as the ask slot reads one: "a) csv"
 OPTION = re.compile(r'^\s*[a-z][).]\s')
+UPPER_LETTER = re.compile(r'(?m)^[ \t]*[A-Z](?=[).]\s)|^Recommended:[ \t]*[A-Z]\b')
 ASK_CHARS = 200
 URL = re.compile(r'\b[a-z][a-z0-9+.-]*://\S+', re.I)
 STATE_KEY = re.compile(r'\bagent-[\w-]+\.\w+|(?<!\w)\.trampo\b|\b[a-z][\w-]*-r\d+-[0-9a-f]{8}\b')
@@ -1041,6 +1042,12 @@ def unshaped(lines):
     if not picked or picked.group(1) not in letters:
         return f'Recommended: names one of the offered letters ({", ".join(letters)}) and why'
     return None
+
+
+def lettered(text):
+    """A question with its answer letters, and the recommended one, in lower case, as every ask slot reads them."""
+    question, end, rest = str(text).lstrip().partition('\n')
+    return question + end + UPPER_LETTER.sub(lambda m: m[0][:-1] + m[0][-1].lower(), rest)
 
 
 def unfit(text, asking=False):

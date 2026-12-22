@@ -16,6 +16,10 @@ person reviews and merges.
 - No email address, account number or secret. Say pass or fail with counts; the reviewer decides. Never call the card
   done or ready to merge: say it waits for a person.
 
+- A worker ends the file with the line `Status: final` once nothing in it will change, and takes the line out before it
+  changes the proof again. The controller or the agent's tick posts the proof only with that last line, and leaves the
+  line out of the post.
+
 ## Template
 
     **<card>: <what now works, in product words, and where it was proven>**
