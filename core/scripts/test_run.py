@@ -18,6 +18,7 @@ sys.path.insert(0, str(HERE))
 import testenv  # noqa: E402
 import agent  # noqa: E402
 import common  # noqa: E402
+import doctor  # noqa: E402
 import event  # noqa: E402
 import hooks  # noqa: E402
 import release_gate  # noqa: E402
@@ -106,6 +107,17 @@ class Records(Case):
     def setUp(self):
         super().setUp()
         self.cmd('plan', 'W-1', 'W-2', 'W-3')
+
+    def test_the_controllers_task_list_beside_the_ledger_survives_a_write_and_passes_the_checks(self):
+        before = doctor.check(self.ws)
+        mine = self.ws / 'sessions/export/tasks.md'
+        mine.write_text('# Tasks: export\n\n- [ ] W-1 is done (in progress)\n')
+        self.write({'op': 'block', 'missing': 'the test site login', 'items': 'W-1', 'owner': 'Robin Vale',
+                    'resume': 'the login works', 'ask': 'access'})
+        self.assertIn('W-1 is done', mine.read_text())
+        self.assertEqual(doctor.check(self.ws), before)
+        call = {'tool_name': 'Write', 'tool_input': {'file_path': str(mine), 'content': 'x'}, 'cwd': str(self.ws), 'session_id': 'c1'}
+        self.assertIsNone(hooks.gate_why(call))
 
     def test_a_blocker_is_one_row_for_the_missing_thing_and_every_item_that_waits(self):
         self.write({'op': 'block', 'missing': 'the test site login', 'items': 'W-1 W-3', 'owner': 'Robin Vale',

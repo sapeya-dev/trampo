@@ -13,5 +13,5 @@ the card before its open questions are asked: its questions join them, and its v
 Readiness block.
 
 The main thread reads, decides, records and gates. Helpers implement, check and review; each brief tells the helper to
-do the work itself, to seed its own task list, and what its check must prove. Production reads follow the rule in `AGENTS.md`: the redacting monitoring slot only, from the main thread or its
+do the work itself, to seed its own task list (without a task tool, in `sessions/<card>/tasks-<helper>.md`, given by its full path, a different name for each helper), and what its check must prove. Production reads follow the rule in `AGENTS.md`: the redacting monitoring slot only, from the main thread or its
 read-only helper, never from a sandboxed worker. Close through the `session` skill.

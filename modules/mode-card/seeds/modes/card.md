@@ -2,8 +2,9 @@
 
 One session drives one work item (a card) from intake to done. The main thread reads, decides, records and gates; it
 does not implement. Implementation, QA and review run in helpers picked per task, each briefed to do the work itself
-and to seed its own task list. The goal is not "did the card ship" but "why did a person have to speak after intake":
-a card that ships and teaches nothing is a failed run. The team edits this file directly.
+and to seed its own task list (without a task tool, in `sessions/<card>/tasks-<helper>.md`, given by its
+full path, a different name for each helper). The goal is not "did the card ship" but "why did a person have to speak
+after intake": a card that ships and teaches nothing is a failed run. The team edits this file directly.
 
 **Record:** `sessions/<card>/session.md` from the mode's template; every other file for the card (goal, plan, QA
 reports, evidence) sits beside it. A file derived from production (an export, a capture, a log with personal data)
