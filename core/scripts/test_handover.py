@@ -98,6 +98,27 @@ class TeamSettings(Case):
             del box['filesystem']['denyWrite'], box['filesystem']['denyRead']
         self.assertEqual(out, plain)
 
+    def reads(self, *allowed, denied=('~/',)):
+        box = self.settings({'sandbox': {'filesystem': {'denyRead': list(denied), 'allowRead': list(allowed)}}})['sandbox']['filesystem']
+        return box['allowRead'][len(self.settings({})['sandbox']['filesystem']['allowRead']):]
+
+    def test_what_the_team_opens_again_inside_its_own_denial_stays_open(self):
+        home = Path.home()
+        self.assertEqual(self.reads('~/code', '~/notes/**', '.', './docs', str(self.top)),
+                         [f'{home}/code', f'{home}/notes', str(self.ws), f'{self.ws}/docs', str(self.top)])
+
+    def test_nothing_the_team_opens_again_reaches_what_a_worker_is_denied(self):
+        keys, own = self.top / 'keys', self.ws / 'sessions' / 'W-1'
+        keys.mkdir()
+        (self.top / 'by-link').symlink_to(keys)
+        cfg = self.ws / 'workspace.yaml'
+        cfg.write_text(cfg.read_text() + f'run:\n  credential_dirs:\n    - {keys}\n    - ~/.cloud\n')
+        for path in (keys, keys / 'a', f'{keys}/**', self.top / 'by-link', self.top / 'code' / '..' / 'keys', '~/.cloud/x', self.tree / '.env',
+                     self.tree / 'a' / '.env.local', '.claude/settings.json', self.ws / 'x.settings.json', f'{self.top}/*', f'{self.top}/k?ys',
+                     self.tree / 'src', own / 'x'):
+            with self.subTest(path=path):
+                self.assertEqual(self.reads(str(path)), [])
+
     def test_an_empty_setting_is_none_at_all(self):
         plain = self.settings({})
         self.assertEqual(self.settings({'hooks': None, 'env': None, 'permissions': None, 'sandbox': None}), plain)
@@ -115,6 +136,19 @@ class TeamSettings(Case):
         out = self.settings({'attribution': {'commit': ''}, 'worktree': {'bgIsolation': 'on'}, 'claudeMdExcludes': ['**/old/**', '**/sessions/**']})
         self.assertEqual((out['attribution'], out['worktree']), ({'commit': ''}, {'bgIsolation': 'none'}))
         self.assertEqual(out['claudeMdExcludes'], [*instructions.excludes(self.ws), '**/old/**'])
+
+    def test_a_settings_file_that_is_a_link_to_nothing_starts_no_worker(self):
+        conf = self.ws / '.claude'
+        for link in (conf / 'settings.json', conf):
+            with self.subTest(link=link.name):
+                link.parent.mkdir(exist_ok=True)
+                link.symlink_to(self.top / 'gone')
+                with self.assertRaises(run.Refused) as said:
+                    self.settings()
+                self.assertIn('.claude/settings.json', str(said.exception))
+                link.unlink()
+                if conf.is_dir():
+                    conf.rmdir()
 
     def test_settings_that_cannot_be_read_start_no_worker_since_the_teams_hooks_would_be_lost_unseen(self):
         for text in ('{', '[]', '{"hooks": ["x"]}', '{"env": 3}', '{"permissions": {"deny": "x"}}', '{"sandbox": []}',

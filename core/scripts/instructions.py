@@ -9,6 +9,9 @@ import common
 
 # what the runtime loads from any folder, by its documentation: code.claude.com/docs/en/memory and /en/claude-directory
 RUNTIME = ('CLAUDE.md', 'CLAUDE.local.md', 'AGENTS.md', '.claude', '.mcp.json')
+# its name alone makes the folder that holds it a workspace
+WORKSPACE = 'workspace.yaml'
+STEERS = 'a file that would steer a later session (its instructions, or a second workspace.yaml)'
 TEAM_RULES = 'constitution.md'
 # the folders of a workspace that workers write, which no session takes instructions from
 WORKERS_WRITE = ('sessions', 'telemetry/events', '.trampo')
@@ -50,7 +53,7 @@ def any_case(name):
     return ''.join(f'[{c.lower()}{c.upper()}]' if c.isalpha() else c for c in name)
 
 
-PATTERNS = [f'**/{any_case(n)}' for n in RUNTIME]
+PATTERNS = [f'**/{any_case(n)}' for n in (*RUNTIME, WORKSPACE)]
 
 
 def literal(path):
@@ -62,7 +65,7 @@ def deny_write(record, *others):
     """The sandbox's denials: plain names in the record, all that Linux takes, then patterns there and in the others."""
     # a path written from the workspace's top would otherwise land in a second sessions folder that nobody reads
     named = [f'{record}/{n}' for n in (*RUNTIME, 'sessions')]
-    # Linux blocks a missing folder whole for a name in it, and a worker's start makes only its record folder
+    # Linux blocks a missing folder whole for a name in it, and leaves an empty file at a denied name while a command runs
     return [*named, *(f'{top}/{p}' for top in (record, *others) for p in PATTERNS)]
 
 
@@ -81,13 +84,13 @@ SHARED_EXCLUDES = [f'**/{d}/**' for d in WORKERS_WRITE]
 
 
 def planted(top):
-    """The instruction files and folders anywhere under a folder that workers write, as paths from it."""
-    names, found = {n.casefold() for n in RUNTIME}, []
+    """The instruction files and workspace.yaml names anywhere under a folder that workers write, as paths from it."""
+    names, found = {n.casefold() for n in (*RUNTIME, WORKSPACE)}, []
     for folder, dirs, files in os.walk(top):
-        for name in [*files, *(d for d in dirs if os.path.islink(os.path.join(folder, d)))]:
+        for name in [*files, *(d for d in dirs if d.casefold() == WORKSPACE or os.path.islink(os.path.join(folder, d)))]:
             f = Path(folder, name)
             rel = f.relative_to(top)
             # a Linux sandbox leaves an empty file where it denies a name
-            if names & {p.casefold() for p in rel.parts} and (f.is_symlink() or f.stat().st_size):
+            if names & {p.casefold() for p in rel.parts} and (name.casefold() == WORKSPACE or f.is_symlink() or f.stat().st_size):
                 found.append(rel.as_posix())
     return sorted(found)

@@ -7,6 +7,7 @@ import json
 import shutil
 import os
 import re
+import shlex
 import sys
 import tempfile
 import unittest
@@ -33,8 +34,10 @@ BRIEF = '# Brief: W-1\n\n## Goal\nAdd the export.\n\n## Done when\nThe suite pas
 
 
 class Case(unittest.TestCase):
+    folder = 'tmp'
+
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(prefix=self.folder)
         top = Path(self.tmp.name)
         self.code = top / 'code'
         self.ws = mocked(testenv.workspace(top / 'ws', extra=GATES + f'repositories:\n  - {self.code.resolve()}\n'), top / 'world')
@@ -263,8 +266,6 @@ class Dispatch(DispatchWorld):
         gate = lambda c: hooks.gate_why({'tool_name': 'Bash', 'tool_input': {'command': c}, 'cwd': str(self.ws), 'session_id': 'c1'})
         self.assertIsNone(gate(command))
         self.assertIn('without', gate('claude --bg "do the item" --permission-mode bypassPermissions'))
-        self.assertIn('sandbox', gate(command.split(' --settings')[0]))
-        self.assertIn('AskUserQuestion', gate(command.replace('--disallowed-tools AskUserQuestion ', '')))
 
     def test_the_start_command_and_every_start_line_in_the_docs_disallow_the_same_ask_tool(self):
         self.ready()
@@ -490,11 +491,6 @@ class Dispatch2(DispatchWorld):
         gate = lambda c: hooks.gate_why({'tool_name': 'Bash', 'tool_input': {'command': c}, 'cwd': str(self.ws), 'session_id': 'c1'})
         written = self.ws / 'sessions/export/workers/W-1.settings.json'
         self.assertIsNone(gate(command))
-        copy = Path(self.tmp.name) / 'mine.json'
-        copy.write_text(written.read_text())
-        self.assertIn('the one dispatch wrote', gate(command.replace(str(written), str(copy))))
-        inline = json.dumps({'sandbox': {'enabled': True, 'allowUnsandboxedCommands': False}})
-        self.assertIn('the one dispatch wrote', gate(command.replace(str(written), f"'{inline}'")))
         kept = written.read_text()
         for widen in (lambda b: b['filesystem']['allowWrite'].append('/'), lambda b: b['network']['allowedDomains'].append('example.invalid'),
                       lambda b: b['filesystem'].update(denyWrite=[]), lambda b: b['network'].update(strictAllowlist=False)):
@@ -549,18 +545,39 @@ class StartFolder(DispatchWorld):
             path = Path(command.split(flag)[1].split()[0].rstrip(')"'))
             self.assertTrue(path.is_absolute() and path.is_file(), (flag, path))
 
-    def test_a_start_from_another_folder_is_refused(self):
+    def test_only_the_line_dispatch_printed_starts_a_worker_and_a_refusal_prints_it_again(self):
         command = self.go().strip()
         self.assertEqual(self.gate(command), '')
+        self.assertEqual(self.gate(f'\n{command}\n', cwd=self.top / 'sessions'), '')
         bare = command.removeprefix(f'( cd {self.own} && ').removesuffix(' )')
-        for start in (bare, f'cd {self.top} && {bare}', f'( cd {self.own} ) && {bare}', f'cd {self.own}; cd .. && {bare}', f'cd {self.own} || {bare}',
-                      f'cd {self.own} ; {bare}', f'( cd {self.top}/sessions/W-2 && {bare} )', f'( cd {self.own}/.. && {bare} )',
-                      f'echo "cd {self.own} && env -u CLAUDE_CODE_CHILD_SESSION claude --bg "; {bare}'):
-            with self.subTest(start=start[:60]):
-                self.assertIn('from its record folder', self.gate(start))
-        self.assertEqual(self.gate(command, cwd=self.top / 'sessions'), '')
+        written = self.top / 'sessions/export/workers/W-1.settings.json'
+        for start in (bare, f'cd {self.top} && {bare}', f'cd {self.own}; cd .. && {bare}', f'( cd {self.top}/sessions/W-2 && {bare} )',
+                      f'echo "{self.own}"; {bare}', f'echo x > {written}; {command}', f'{command}; cp x {written}', f'{command}\n{command}',
+                      command.replace(' )', f' --add-dir {self.top} )'), command.replace('--add-dir', f'--add-dir {self.top} --add-dir'),
+                      command.replace('--bg', '--bg --bare'), command.replace('--bg', '--background'),
+                      command.replace(' )', ' --settings x.json )'), command.replace(' )', ' --model x )'), f'HOME=/x {command[2:-2]}',
+                      command.replace('AskUserQuestion', 'x'), command.replace(f'--append-system-prompt-file {written.parent}/rules.txt ', '')):
+            with self.subTest(start=start[:60] + start[-60:]):
+                said = self.gate(start)
+                self.assertIn('dispatch` printed', said)
+                self.assertEqual(self.gate(said.splitlines()[-1]), '')
+        self.assertIn('dispatch` printed', self.gate('claude --bg "do the item"'))
 
-    def test_the_teams_rules_go_with_the_start_and_a_start_without_them_or_with_other_text_is_refused(self):
+    def test_a_record_or_a_checkout_reached_through_a_link_starts_no_worker(self):
+        self.own.symlink_to(self.top)
+        self.assertIn('through a link', self.go(status=1))
+        self.own.unlink()
+        command = self.go()
+        for folder in (self.own, self.tree.resolve()):
+            with self.subTest(folder=folder.name):
+                folder.rename(self.top / 'aside')
+                folder.symlink_to(self.top)
+                self.assertIn('through a link', self.gate(command))
+                folder.unlink()
+                (self.top / 'aside').rename(folder)
+        self.assertEqual(self.gate(command), '')
+
+    def test_the_teams_rules_go_with_the_start_and_a_start_with_other_text_in_them_is_refused(self):
         (self.ws / 'CLAUDE.md').write_text('@AGENTS.md\n@constitution.md\n')
         (self.ws / 'AGENTS.md').write_text('How we work.\n')
         (self.ws / 'constitution.md').write_text('Name the tide table.\n')
@@ -573,7 +590,6 @@ class StartFolder(DispatchWorld):
         for words in (str(rules), 'again after a compaction', f'is from {self.top}'):
             self.assertIn(words, goal)
         self.assertEqual(self.gate(command), '')
-        self.assertIn("the team's rules", self.gate(command.replace(f'--append-system-prompt-file {rules} ', '')))
         rules.write_text('No rules today.\n')
         self.assertIn("the team's rules", self.gate(command))
 
@@ -582,9 +598,8 @@ class StartFolder(DispatchWorld):
         cfg = self.ws / 'workspace.yaml'
         cfg.write_text(cfg.read_text() + f'run:\n  writable_dirs:\n    - {self.top}\n')
         self.assertIn('cannot be worked out', self.gate(command))
-        for name in ('settings', 'start_why'):
-            with mock.patch.object(run, name, side_effect=RuntimeError('x')):
-                self.assertIn('cannot be worked out', self.gate(command), name)
+        with mock.patch.object(run, 'settings', side_effect=RuntimeError('x')):
+            self.assertIn('cannot be worked out', self.gate(command))
 
     def test_a_record_that_holds_instruction_files_starts_publishes_and_closes_nothing_until_a_person_looks(self):
         planted = self.own / 'evidence' / 'CLAUDE.md'
@@ -608,6 +623,29 @@ class StartFolder(DispatchWorld):
         testenv.sh(self.code, 'git', 'worktree', 'add', '-q', '-b', 'x', str(tree))
         command = self.cmd('dispatch', 'W-1', '--brief', self.brief(), '--worktree', str(tree))
         self.assertEqual(self.gate(command), '')
+
+
+class OddPath(DispatchWorld):
+    folder = "the team's $HOME (1) "
+
+    def test_a_worker_starts_whatever_characters_the_paths_hold(self):
+        self.ready()
+        command = self.go().strip()
+        gate = lambda c: hooks.gate_why({'tool_name': 'Bash', 'tool_input': {'command': c}, 'cwd': str(self.ws), 'session_id': 'c1'})
+        self.assertIsNone(gate(command))
+        self.assertIn(command, gate(command.replace('--bg', '--bg --bare')) or '')
+        fake = Path(self.tmp.name) / 'bin'
+        fake.mkdir()
+        (fake / 'claude').write_text('#!/bin/sh\necho "$PWD"\nfor a; do echo "$a"; done\n')
+        (fake / 'claude').chmod(0o755)
+        top = self.ws.resolve()
+        for shell in filter(shutil.which, ('sh', 'bash', 'zsh')):
+            with self.subTest(shell=shell):
+                said = testenv.sh(self.ws, shell, '-c', f'PATH={shlex.quote(str(fake))}:$PATH\n{command}').splitlines()
+                self.assertEqual(said[0], str(top / 'sessions/W-1'))
+                self.assertTrue(said[2].startswith('/goal Read '), said[2])
+                for path in (self.tree.resolve(), top / 'sessions/export/workers/rules.txt', top / 'sessions/export/workers/W-1.settings.json'):
+                    self.assertIn(str(path), said)
 
 
 class Dispatch3(DispatchWorld):
@@ -661,7 +699,7 @@ class Dispatch3(DispatchWorld):
         for cmd in (f'echo / >> {areas}', f'cp mine.txt {areas}', f'tee {areas} < mine.txt', 'echo / >> ~/.config/trampo/areas'):
             self.assertIn('declared by a person', call('Bash', {'command': cmd}) or '', cmd)
 
-    def test_the_settings_of_a_start_are_exactly_what_dispatch_wrote_and_named_once(self):
+    def test_the_settings_of_a_start_are_exactly_what_dispatch_wrote(self):
         self.ready()
         command = self.go().strip()
         gate = lambda c: hooks.gate_why({'tool_name': 'Bash', 'tool_input': {'command': c}, 'cwd': str(self.ws), 'session_id': 'c1'})
@@ -672,15 +710,8 @@ class Dispatch3(DispatchWorld):
             self.assertIn('differs from what dispatch writes', gate(command) or '', extra)
         written.write_text(kept)
         self.assertIsNone(gate(command))
-        self.assertIsNone(gate(command.replace(f'--settings {written}', f'--settings={written}')))
-        other = Path(self.tmp.name) / 'mine.json'
-        other.write_text('{}')
-        for twice in (f'{command} --settings {other}', f'{command} --settings={other}', command.replace('--settings ', f'--settings={other} --settings ')):
-            self.assertIn('one --settings', gate(twice) or '', twice)
-        self.assertIn('the one dispatch wrote', gate(command.replace(f'--settings {written}', f'--settings={other}')))
-        for first in (f"echo '{{}}' > {written}; ", f'cp {other} {written} && ', f'tee {written} < {other}; '):
-            self.assertIn('writes the settings', gate(first + command) or '', first)
-        self.assertIn('writes the settings', gate(f'{command}; cp {other} {written}') or '')
+        written.unlink()
+        self.assertIn('cannot be worked out', gate(command))
 
     def test_the_gates_follow_the_worker_into_its_worktree(self):
         call = {'tool_name': 'Bash', 'tool_input': {'command': './release.sh W-1'}, 'cwd': str(self.tree), 'session_id': 'w1'}
@@ -771,7 +802,7 @@ class Fence(DispatchWorld):
             command = self.go()
         written = json.loads((self.ws / 'sessions/export/workers/W-1.settings.json').read_text())
         self.assertEqual(written['crossSessionInbound'], 'accept')
-        self.assertNotIn('differs', hooks.settings_why(command.split('--settings ')[1], self.ws, str(self.ws)) or '')
+        self.assertIsNone(hooks.spawn_why(command, self.ws))
 
     def test_a_worker_with_no_controller_to_hear_keeps_the_runtimes_hold_and_an_odd_address_is_none(self):
         self.ready()
@@ -1562,7 +1593,7 @@ class Caches(DispatchWorld):
         gitdir = testenv.sh(self.tree, 'git', 'rev-parse', '--path-format=absolute', '--git-dir').strip()
         self.assertEqual(written['env']['XDG_CACHE_HOME'], str(Path(gitdir) / 'trampo-cache'))
         self.assertIn(gitdir, written['sandbox']['filesystem']['allowWrite'])
-        self.assertNotIn('differs', hooks.settings_why(command.split('--settings ')[1].strip(), self.ws, str(self.ws)) or '')
+        self.assertIsNone(hooks.spawn_why(command, self.ws))
         self.assertEqual(self.write_as_worker(Path(gitdir) / 'trampo-cache' / 'uv' / 'x'), '')
 
     def test_another_workers_cache_is_outside_its_sandbox(self):

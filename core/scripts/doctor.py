@@ -122,8 +122,8 @@ def check_team_rules(ws, files):
 
 
 def check_planted(ws):
-    """Instruction files where workers write: a session that takes them follows a worker's words as the team's."""
-    return [f'{folder}/{shown(rel)} is a file the runtime loads as instructions, in a folder workers write: a person reads it and removes it'
+    """What would steer a session, where workers write: one that takes it follows a worker's words as the team's."""
+    return [f'{folder}/{shown(rel)} is {instructions.STEERS}, in a folder workers write: a person reads it and removes it'
             for folder in instructions.WORKERS_WRITE for rel in instructions.planted(ws / folder)]
 
 

@@ -276,11 +276,12 @@ These are stated in `core/protocols/gates.md` as known ways past the hooks.
   write the whole folder it starts in, whatever its settings say, so this rests on the worker starting in its record
   folder. It was checked with a script in one print-mode session on macOS, and on Linux in a container, where the
   runtime's own sandbox package ran the same rules. What stays open:
-  - The start check reads the command as it was typed. A card agent's worker is started by the team's own program, which
+  - Not tested: a background worker with a login, and whether the rules are still there after a resume or a compaction.
+  - The start check compares the command as it was typed with the line dispatch printed. A card agent's worker is started by the team's own program, which
     no check reads: start it in the record folder too, as the example in `docs/agents.md` does.
   - A folder built elsewhere and then moved into the record brings its `CLAUDE.md` or `.claude/` along, since the sandbox
     judges only the folder that is moved. On Linux, which takes no pattern, a script can also write such a file below the top of
-    the record. Workers, read workers and every session under the team's `claudeMdExcludes` line load no instructions
+    the record, and a `workspace.yaml` anywhere in it. Workers, read workers and every session under the team's `claudeMdExcludes` line load no instructions
     from there. A skill in such a folder is not covered by that setting: a session with no sandbox that reads a file
     beside it is shown the skill. So the health check fails on any such file, and dispatch, publish and confirm stop
     until a person has read it and removed it.

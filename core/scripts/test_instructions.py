@@ -83,7 +83,7 @@ class Sandbox(Case):
 
     def test_a_deeper_folder_and_another_letter_case_are_denied_by_pattern(self):
         for who, entries in self.denied().items():
-            for rel in ('evidence/CLAUDE.md', 'a/b/.claude/rules/x.md', 'claude.local.md', '.Claude/rules/x.md', 'evidence/Agents.MD', '.MCP.json'):
+            for rel in ('workspace.yaml', 'x/Workspace.YAML', 'evidence/CLAUDE.md', 'a/b/.claude/rules/x.md', 'claude.local.md', '.Claude/rules/x.md', 'evidence/Agents.MD', '.MCP.json'):
                 with self.subTest(who=who, rel=rel):
                     self.assertDenied(self.own / rel, entries)
 
@@ -118,7 +118,7 @@ class FileTools(Case):
     def test_a_workers_file_tools_are_denied_the_same_files_since_the_sandbox_does_not_cover_them(self):
         denied = run.settings(self.ws, 'W-1', self.tree)['permissions']['deny']
         rules = [r[6:-1] for r in denied if r.startswith('Edit(//')]
-        for rel in (*ANYWHERE, 'evidence/claude.md', 'sessions/W-1/report.md'):
+        for rel in (*ANYWHERE, 'workspace.yaml', 'evidence/claude.md', 'sessions/W-1/report.md'):
             with self.subTest(rel=rel):
                 self.assertDenied(self.own / rel, rules)
         self.assertDenied(self.own / 'report.md', rules, want=False)
@@ -149,6 +149,14 @@ class Planted(Case):
         self.put('sessions/W-1/report.md', 'done\n')
         self.assertEqual(instructions.planted(self.own), [])
         self.assertEqual(instructions.planted(self.ws / 'sessions' / 'W-9'), [])
+
+    def test_a_second_workspace_file_is_found_empty_or_a_folder_too_since_its_name_alone_makes_a_workspace(self):
+        self.put('sessions/W-1/a/Workspace.yaml', '')
+        (self.own / 'b' / 'workspace.yaml').mkdir(parents=True)
+        self.assertEqual(instructions.planted(self.own), ['a/Workspace.yaml', 'b/workspace.yaml'])
+
+    def test_linux_gets_no_plain_denial_of_that_name_since_it_would_leave_an_empty_one_there_while_a_command_runs(self):
+        self.assertNotIn(f'{self.own}/workspace.yaml', instructions.deny_write(self.own))
 
     def test_every_worker_and_the_seeded_team_settings_load_no_instructions_from_what_workers_write(self):
         folders = ('sessions', 'telemetry/events', '.trampo')
