@@ -43,6 +43,7 @@ class Untrusted(unittest.TestCase):
 
 class WrongTypes(unittest.TestCase):
     AT = '"ts": "2026-01-05T09:00:00Z"'
+    NO_NAMES = (None, True, 7, 7.5, [], ['s1'], {}, {'a': 1}, '', 'a b', '.s1', '../s1', 's1/a', 's1\n', 's' * 81)
     GOOD = [{'ts': '2026-01-05T09:00:00Z', 'ns': n, 'event_id': f'g{n}', 'sid': 's1', 'ev': 'note'} for n in (3, 1, 2)]
 
     def load(self, fields, sid='"sid": "s1"'):
@@ -64,19 +65,21 @@ class WrongTypes(unittest.TestCase):
                     at = '' if field == 'ts' else f'{self.AT}, '
                     self.assertEqual(self.load(f'{at}"{field}": {value}'), (['g1', 'g2', 'g3'], ['s1.jsonl:2']))
 
-    def test_a_line_with_no_session_id_or_one_that_is_not_text_is_reported_and_shadows_no_other_line(self):
-        for sid in ('"note": "no sid"', *(f'"sid": {v}' for v in ('null', 'true', '7', '7.5', '[]', '["s1"]', '{}', '{"a": 1}'))):
+    def test_a_line_with_no_valid_session_name_is_reported_and_shadows_no_other_line(self):
+        for sid in ('"note": "no sid"', *(f'"sid": {json.dumps(v)}' for v in self.NO_NAMES)):
             for fields in (self.AT, '"event_id": "g1"'):
                 with self.subTest(sid=sid, fields=fields):
                     self.assertEqual(self.load(fields, sid), (['g1', 'g2', 'g3'], ['s1.jsonl:2']))
 
-    def test_the_writer_refuses_a_session_id_the_loader_would_leave_out(self):
+    def test_the_writer_refuses_every_session_name_the_loader_leaves_out_and_takes_the_longest_it_loads(self):
         with tempfile.TemporaryDirectory() as tmp:
             ws = testenv.workspace(Path(tmp) / 'ws')
-            for sid in (None, 7, True):
+            for sid in self.NO_NAMES:
                 with self.subTest(sid=sid), self.assertRaises(SystemExit):
                     common.append(ws, sid, {'ev': 'note'})
             self.assertEqual(common.load_events(ws), ([], []))
+            written = common.append(ws, 'A-z_0.9' + 's' * 73, {'ev': 'note'})
+            self.assertEqual(common.load_events(ws), ([written], []))
 
     def test_a_line_with_a_field_missing_or_an_odd_value_of_the_right_type_loads_where_it_did(self):
         first, last = ([None, 'g1', 'g2', 'g3'], []), (['g1', 'g2', 'g3', None], [])

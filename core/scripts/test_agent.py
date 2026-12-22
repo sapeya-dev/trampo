@@ -172,11 +172,11 @@ class CardAgent(CardAgentWorld):
         self.assertEqual(self.tick(), 'capped')
         self.assertEqual(self.sent(), self.items[:2])
 
-    def test_wrong_typed_ledger_lines_and_ones_with_no_session_id_neither_stop_a_tick_nor_reach_a_person(self):
+    def test_wrong_typed_ledger_lines_and_ones_with_no_valid_session_name_neither_stop_a_tick_nor_reach_a_person(self):
         day = agent.day_file(self.bot, 'card-agent', time.time())
         day.parent.mkdir(parents=True, exist_ok=True)
         day.write_text('{"sid": "a", "ts": 7, "ev": "note"}\n{"sid": "a", "ns": "x", "ev": "note"}\n{"sid": "a", "event_id": [], "ev": "note"}\n'
-                       '{"ev": "note"}\n{"sid": 7, "ev": "note"}\n')
+                       '{"ev": "note"}\n{"sid": 7, "ev": "note"}\n{"sid": "a b", "ev": "note"}\n')
         self.assertEqual([self.tick(), self.tick()], ['launched', 'capped'])
         self.assertEqual(self.sent(), self.items[:2])
         self.assertEqual(agent.load(self.bot, 'card-agent', 'notices'), {})
@@ -906,7 +906,7 @@ class PromotedRunbooks(CardAgentWorld):
                 rel = f'runbooks/flows/f{len(rels)}.md'
                 self.put(rel, 'x\n')
                 rels.append(rel)
-                named += [] if field == 'sid' and bad in wrong else [rel]
+                named += [] if field == 'sid' else [rel]
                 line = {**whole, 'path': rel, field: bad}
                 lines.append({k: v for k, v in line.items() if v != 'gone'})
         self.put('telemetry/events/odd.jsonl', ''.join(json.dumps(l) + '\n' for l in lines))
@@ -917,7 +917,19 @@ class PromotedRunbooks(CardAgentWorld):
         for rel in rels:
             self.assertFalse(self.in_git(rel), rel)
             self.assertEqual(any(n.startswith(f'{rel}: promoted and not shared') for n in notes), rel in named, (rel, notes))
-        self.assertEqual(common.load_events(self.bot)[1], [f'odd.jsonl:{n}' for n in (1, 3, 4, 5)])
+        self.assertEqual(common.load_events(self.bot)[1], [f'odd.jsonl:{n}' for n in range(1, 8)])
+
+    def test_a_session_name_that_is_not_one_neither_stops_the_ticks_nor_adds_a_staged_text_again(self):
+        for n, sid in enumerate(('a b', '')):
+            with self.subTest(sid=sid):
+                lines = [{'ts': '2099-01-05T09:00:00Z', 'sid': sid, 'kind': 'card', 'subject': self.item, 'ev': ev} for ev in ('start', 'end')]
+                self.put('telemetry/events/odd.jsonl', ''.join(json.dumps(l) + '\n' for l in lines))
+                self.stage('billing.md', f'- fact {n}\n')
+                words = [self.tick() for _ in range(4)]
+                self.assertEqual(words, ['ready-for-release' if n else 'launched', *['ready-for-release'] * 3])
+                self.assertEqual(self.git('show', 'HEAD:runbooks/systems/billing.md').count(f'- fact {n}'), 1)
+                self.assertEqual((self.bot / 'runbooks/systems/billing.md').read_text().count(f'- fact {n}'), 1)
+                self.assertEqual(self.told(), [])
 
     def test_a_new_hold_on_a_runbook_is_told_after_the_first_was_resolved_and_an_edit_to_a_held_one_is_not(self):
         rel = 'runbooks/systems/billing.md'
@@ -1796,11 +1808,11 @@ class ReviewAgent5(ReviewAgentWorld):
         self.assertIn('Not reviewed', self.comments(first)[0]['text'])
         self.assertIn('Posted 1 of 1', self.comments(second)[0]['text'])
 
-    def test_an_end_line_with_no_session_id_costs_no_finished_review_and_counts_as_none(self):
+    def test_an_end_line_with_no_valid_session_name_costs_no_finished_review_and_counts_as_none(self):
         self.go()
         ref = self.changes[0]
         lines = [{'ts': '2099-01-05T09:00:00Z', 'kind': 'review', 'subject': 'x', 'ev': 'start'},
-                 {'ts': '2099-01-05T09:00:00Z', 'kind': 'review', 'ev': 'end', 'outcome': 'done'}]
+                 *({'ts': '2099-01-05T09:00:00Z', 'kind': 'review', 'ev': 'end', 'outcome': 'done', **odd} for odd in ({}, {'sid': 'a b'}))]
         (self.bot / 'telemetry/events/odd.jsonl').write_text(''.join(json.dumps(l) + '\n' for l in lines))
         self.reviewed(ref, self.finding())
         self.assertIn('Posted 1 of 1', self.comments(ref)[0]['text'])
@@ -6335,8 +6347,8 @@ class LensSettings(ReviewAgentWorld):
                 self.ledger().unlink()
                 self.cost.clear()
 
-    def test_a_wrong_typed_line_or_a_spawn_with_no_session_id_holds_the_cap_for_its_own_day_only(self):
-        for line in ('{"sid": "a", "ts": 7, "ev": "note"}', '{"ev": "spawn", "worker": "b"}'):
+    def test_a_wrong_typed_line_or_a_spawn_with_no_valid_session_name_holds_the_cap_for_its_own_day_only(self):
+        for line in ('{"sid": "a", "ts": 7, "ev": "note"}', '{"ev": "spawn", "worker": "b"}', '{"sid": "a b", "ev": "spawn", "worker": "b"}'):
             with self.subTest(line=line):
                 self.priced_day()
                 with self.ledger().open('a') as f:

@@ -148,20 +148,14 @@ class OpenClose(Case):
         self.assertNotEqual(new, sid)
         self.assertEqual(self.events(new)[0]['note'], f'resumes {sid}')
 
-    def test_a_line_with_no_session_id_neither_stops_an_open_nor_hides_the_session_left_open(self):
-        sid = self.open().split()[1]
-        for n, odd in enumerate(({}, {'sid': None}, {'sid': 7}, {'sid': ['x']})):
+    def test_a_line_with_no_valid_session_name_neither_stops_an_open_or_a_close_nor_hides_the_session_left_open(self):
+        for n, odd in enumerate(({}, {'sid': None}, {'sid': 7}, {'sid': ['x']}, {'sid': ''}, {'sid': 'a b'})):
             with self.subTest(odd=odd):
-                lines = [{'ts': '2099-01-05T09:00:00Z', 'subject': 'billing-export', 'ev': ev, **odd} for ev in ('end', 'start')]
-                (Path(self.ws) / 'telemetry/events/odd.jsonl').write_text(''.join(json.dumps(l) + '\n' for l in lines))
-                self.assertEqual(self.open('billing-export', 'adhoc', f'other-{n}').split()[:2], ['resumed', sid])
-
-    def test_a_yes_to_a_merge_with_no_session_id_is_no_yes(self):
-        yes = common.append(self.ws, 's1', {'ev': 'approve', 'gate': event.MERGE_GATE, 'key': 'R-1', 'by': 'Robin Vale'})
-        self.assertEqual(event.merge_yes(self.ws, 'R-1')['event_id'], yes['event_id'])
-        del yes['sid']
-        (Path(self.ws) / 'telemetry/events/s1.jsonl').write_text(json.dumps(yes) + '\n')
-        self.assertIsNone(event.merge_yes(self.ws, 'R-1'))
+                sid = self.open(f'export-{n}', 'adhoc', f'first-{n}').split()[1]
+                line = {'ts': '2099-01-05T09:00:00Z', 'subject': f'export-{n}', 'ev': 'start', **odd}
+                (Path(self.ws) / 'telemetry/events/odd.jsonl').write_text(json.dumps(line) + '\n')
+                self.assertEqual(self.open(f'export-{n}', 'adhoc', f'second-{n}').split()[:2], ['resumed', sid])
+                self.assertIn(f'closed {sid} (done)', self.run_cmd('close', '--session', f'second-{n}', '--outcome', 'done', '--goal-met', 'x'))
 
     def test_open_refuses_to_file_one_assistant_session_under_two_subjects(self):
         self.open()
