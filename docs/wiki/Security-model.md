@@ -52,8 +52,10 @@ and a grant is written only on an approver's yes. That refusal is a guard that r
 Known limits.
 
 1. **A typed yes.** A message a person typed in this session that names the subject and agrees. A message with a
-   refusal or a condition is a no. When in doubt it is a no. It counts only when the person at the keyboard is an
+   refusal or a condition is a no, and the subject's own name is not read as either. When in doubt it is a no. It counts only when the person at the keyboard is an
    approver.
+   A message typed while the assistant is working counts once it is delivered, placed by when it was typed.
+   A yes typed that way must name the subject.
 2. **A bare yes through the ask slot.** The reply must be the approver's latest on an ask for the same subject,
    not withdrawn, and a bare yes. A yes with a condition is a new question.
 3. **A standing grant.** See below.
@@ -267,6 +269,8 @@ These are stated in `core/protocols/gates.md` as known ways past the hooks.
   The one check that refuses when unsure is git's pre-push hook.
 - The transcript and the records a yes is read from are ordinary files on the machine, and so is git's hook file.
   The guard on them is a hook that reads commands, so it can be passed the same way.
+- A no typed while a call is running is seen only once the runtime delivers it, when that call ends. It does not stop
+  a gated call already let through: interrupt the turn for that.
 - A machine where no session has run has no pre-push hook, and a person can skip it.
 - Identity is declared, never proven. There are no signatures and no cryptography.
 - The QA verdict a card needs before it closes as done is one line in `sessions/<card>/qa-report.md`, a file the
