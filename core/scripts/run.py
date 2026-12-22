@@ -962,6 +962,13 @@ def set_env(item, ports, cache):
     return {**ported(ports), WORKER_ENV: item, **({'XDG_CACHE_HOME': cache, 'PIP_CACHE_DIR': str(Path(cache) / 'pip')} if cache else {})}
 
 
+def rebase_env(env):
+    """git's settings in `env` and one more: the default backend deletes CHERRY_PICK_HEAD, which the sandbox refuses, and
+    the next commit then takes the rebased commit's author."""
+    n = int(env.get('GIT_CONFIG_COUNT') or 0) if str(env.get('GIT_CONFIG_COUNT') or 0).isdecimal() else 0
+    return {'GIT_CONFIG_COUNT': str(n + 1), f'GIT_CONFIG_KEY_{n}': 'rebase.backend', f'GIT_CONFIG_VALUE_{n}': 'apply'}
+
+
 def needed():
     return {*WORKER_NEEDS, *set_env('', (0, 0), '/'), *reader.set_env('')}
 
@@ -1305,7 +1312,9 @@ def worker_cache(tree, git=None):
 
 def settings(ws, item, tree, hosts=(), ports=(), controller=None, git=None):
     """The whole settings file of a worker's start. The spawn check compares the file with this, key for key."""
+    team = team_settings(ws)
     env = {**credential_env(worker_config(ws))[0], **set_env(item, ports, worker_cache(tree, git))}
+    env.update(rebase_env({**handover.value(team, 'env'), **env}))
     # the runtime's background guard holds file writes to the workspace's checkout; the gate fences them to the
     # sandbox's own folders instead (hooks.worker_reach_why), so the worker can write its record. The runtime holds
     # messages between sessions of different permission modes, and the controller prompts while the worker does not;
@@ -1317,7 +1326,7 @@ def settings(ws, item, tree, hosts=(), ports=(), controller=None, git=None):
            'env': env, 'worktree': {'bgIsolation': 'none'}}
     if controller:
         out['crossSessionInbound'] = 'accept'
-    return handover.settings(ws, out, team_settings(ws))
+    return handover.settings(ws, out, team)
 
 
 def dispatcher():

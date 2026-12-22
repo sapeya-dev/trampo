@@ -545,13 +545,37 @@ class Dispatch2(DispatchWorld):
         written = self.ws / 'sessions/export/workers/W-1.settings.json'
         self.assertEqual(json.loads(written.read_text())['env'], {'CLOUD_PROFILE': 'worker-test', 'TRAMPO_WORKER': 'W-1',
                                                               'XDG_CACHE_HOME': run.worker_cache(self.tree),
-                                                              'PIP_CACHE_DIR': run.worker_cache(self.tree) + '/pip'})
+                                                              'PIP_CACHE_DIR': run.worker_cache(self.tree) + '/pip', 'GIT_CONFIG_COUNT': '1',
+                                                              'GIT_CONFIG_KEY_0': 'rebase.backend', 'GIT_CONFIG_VALUE_0': 'apply'})
         gate = lambda c: hooks.gate_why({'tool_name': 'Bash', 'tool_input': {'command': c}, 'cwd': str(self.ws), 'session_id': 'c1'})
         self.assertIsNone(gate(command))
         box = json.loads(written.read_text())
         box['env']['CLOUD_PROFILE'] = 'production'
         written.write_text(json.dumps(box))
         self.assertIn('differs from what dispatch writes', gate(command))
+
+    def test_a_workers_plain_rebase_takes_the_backend_that_leaves_no_cherry_pick_open(self):
+        self.ready()
+        self.go()
+        env = json.loads((self.ws / 'sessions/export/workers/W-1.settings.json').read_text())['env']
+        for n in ('one', 'two'):
+            (self.tree / n).write_text(n)
+            testenv.sh(self.tree, 'git', 'add', n)
+            testenv.sh(self.tree, 'git', 'commit', '-q', '-m', n)
+        for given, applies in (({}, False), (env, True)):
+            said = subprocess.run(['git', 'rebase', '--force-rebase', 'HEAD~1'], cwd=self.tree, env={**os.environ, **given, 'GIT_TRACE': '1'},
+                                  capture_output=True, text=True)
+            self.assertEqual((said.returncode, 'git am --rebasing' in said.stderr), (0, applies), said.stderr)
+
+    def test_the_rebase_setting_comes_after_the_git_settings_a_team_gives_its_workers(self):
+        git = lambda n, key, value: {'GIT_CONFIG_COUNT': str(n + 1), f'GIT_CONFIG_KEY_{n}': key, f'GIT_CONFIG_VALUE_{n}': value}
+        ours = lambda n: git(n, 'rebase.backend', 'apply')
+        for team, own in (({}, {}), (git(0, 'core.abbrev', '9'), {}), ({}, git(0, 'core.abbrev', '9')),
+                          (git(0, 'core.abbrev', '7'), git(0, 'core.abbrev', '9'))):
+            with mock.patch.object(run, 'team_settings', return_value={'env': team}), mock.patch.object(run, 'credential_env', return_value=(own, [])):
+                env = run.settings(self.ws, 'W-1', self.tree)['env']
+            theirs = {**team, **own}
+            self.assertEqual({k: v for k, v in env.items() if k.startswith('GIT_')}, {**theirs, **ours(1 if theirs else 0)})
 
     def test_a_credential_probe_that_does_not_hold_starts_no_worker(self):
         import doctor
@@ -2606,6 +2630,21 @@ class Rails(Case):
         brief = ' '.join((root / 'modules/mode-run/templates/brief.md').read_text().split())
         self.assertIn('recursively on a path that starts with a variable', brief)
         self.assertIn('by pattern', brief)
+
+    def test_a_worker_is_told_which_git_warning_is_no_refusal_and_never_to_filter_it(self):
+        root = HERE.parent.parent
+        prompt = (root / 'docs/agents.md').read_text().split('The worker prompt')[1].split('```')[1]
+        for name, text in (('brief', (root / 'modules/mode-run/templates/brief.md').read_text()), ('worker prompt', prompt)):
+            text = ' '.join(text.split())
+            for words in ('packed-refs.lock', 'exits 0', 'harmless and no refusal', 'never filter it out by its name', 'rebase -i', 'cherry-pick',
+                          'the wrong author'):
+                self.assertIn(words, text, name)
+
+
+    def test_the_card_agents_settings_file_as_documented_holds_the_git_setting_dispatch_writes(self):
+        doc = (HERE.parent.parent / 'docs/agents.md').read_text()
+        self.assertEqual(json.loads(doc.split('```json\n')[1].split('```')[0]), {'env': run.rebase_env({})})
+        self.assertIn('Rebase only with "git rebase --apply"', ' '.join(doc.split('The worker prompt')[1].split('```')[1].split()))
 
 
 class Guard(Case):
