@@ -397,7 +397,7 @@ class FileHistory:
         return FileHistory(self.history, self.path, self.steps, named)
 
     def to_approve(self):
-        """The fewest merges whose yes by name lets the pushed text stand, oldest first."""
+        """Merges whose yes by name lets the pushed text stand, oldest first: few, though not always the fewest."""
         named, left = [], self.waiting()
         while left:
             named.append(left[0])
