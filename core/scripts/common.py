@@ -51,56 +51,72 @@ def machine_zone():
 
 # what a setting may read as before anything is written under it
 NOTHING_YET = (None, '', [], '{}', 'null', '~')
+# named twice, these are joined: they only hold a session back, where an earlier `hooks:` or `approvers:` could allow more
+JOINED = ('run', 'gated_commands', 'strong_gates')
 
 
 def parse_yaml(text, aside=None):
     """The subset workspace.yaml uses: scalars, one level of nested maps, lists of scalars, and a list of scalars under
-    a key of a nested map. A line that fits nowhere, names a setting again or has no colon changes nothing read before it,
-    and `aside` gets (its number, its block). What stands under a name given again joins what the first one holds."""
-    out, key, sub, column, owned = {}, None, None, 0, None
+    a key of a nested map. A line that does not fit takes no gate and no guard away: what is JOINED
+    keeps what it holds, and both patterns of a gate named twice count. Anything else named twice is the last one, and so is
+    `allowed_domains`. `aside` gets (number, block) of each such line."""
+    out, key, sub, column = {}, None, None, 0
+    aside = [] if aside is None else aside
     for n, raw in enumerate(text.splitlines(), 1):
         line = raw.split(' #', 1)[0].rstrip()
         body = line.strip()
-        if not body or body.startswith('#') or line == '---':
+        if not body or body.startswith('#'):
             continue
-        top, depth, block = line[0] != ' ', len(line) - len(line.lstrip()), key
-        k, colon, v = (part.strip() for part in body.partition(':'))
-        into, name = (out[key], sub) if isinstance(out.get(key), dict) else (out, key)
-        held = into.get(name)
-        if body == '-' or body.startswith('- '):
-            if not top and name in into and (isinstance(held, list) or held in NOTHING_YET) and (owned is None or depth < owned):
-                into[name] = held if isinstance(held, list) else []
-                into[name].append(scalar(body[2:].strip()))
-                continue
-        elif body[0] == '-' or line[0] == '\t' or not top and (
-                key is None or held not in NOTHING_YET if into is out else isinstance(held, list) and depth > column):
-            # the items under this line are its own: read into the list above, one could become an approver
-            owned = owned if v else depth + (not colon)
+        k, colon, v = (part.strip() for part in line.partition(':'))
+        held, depth = out.get(key), len(line) - len(line.lstrip())
+        table = held if isinstance(held, dict) else {}
+        # under approvers a stray dash ends the list as any name does: an item below it could become an approver
+        dash = body[0] == '-' and line != '---' and key != 'approvers'
+        odd = not colon or body[0] == '-' or key is None
+        if not line.startswith(' '):
+            odd = (not colon or body[0] == '-' or line[0] == '\t' or k in out) and (line != '---' or bool(out))
+            if not dash:
+                key, sub = k, None
+                if k not in JOINED or not (out.get(k) and isinstance(out[k], (dict, list))):
+                    out[k] = scalar(v) if v else None
+        elif body.startswith('- ') or body == '-' and takes_items(held, sub):
+            into, at = (table, sub) if sub in table and (table[sub] == '' or isinstance(table[sub], list)) else (out, key)
+            odd = key is None or into is out and not isinstance(held, list) and held not in NOTHING_YET
+            if not odd or key in ('approvers', 'strong_gates'):
+                into[at] = into[at] if isinstance(into.get(at), list) else []
+                into[at].append(scalar(body[2:].strip()))
+        elif key == 'strong_gates':
+            odd = True
         else:
-            if top:
-                into, key, sub = out, k, None
-            else:
-                into = out[key] = {} if into is out else into
+            before = table.get(k)
+            odd = (odd or k in table or held is not table and held not in NOTHING_YET
+                   or isinstance(table.get(sub), list) and depth > column)
+            out[key] = table
+            if key == 'gated_commands' and isinstance(before, str) and before:
+                table[f'{k} (before line {n})'] = before
+            if key != 'run' or k == 'allowed_domains' or not (before and isinstance(before, list)):
+                table[k] = scalar(v)
+            if not dash:
                 sub, column = k, depth
-            again, owned = k in into, None
-            if not again or into[k] in NOTHING_YET:
-                into[k] = scalar(v) if v or not top else None
-            if colon and not again:
-                continue
-            block = k if top and again else block
-        if aside is not None:
-            aside.append((n, block))
+        if odd:
+            aside.append((n, key))
     return out
 
 
-def unplaced(text):
-    """Why no worker may start under this workspace.yaml: each line its reader kept aside, with no text of it, since a
-    person may have pasted a secret there."""
+def takes_items(value, sub):
+    """Whether a bare `-` is an empty item here: an item among a table's settings would replace the whole table."""
+    return not isinstance(value, dict) or sub != '-' and (value.get(sub) == '' or isinstance(value.get(sub), list))
+
+
+def unplaced(text, copy=''):
+    """Why no worker may start under this workspace.yaml: each line that does not fit, with no text of it and no block name
+    Trampo does not know, since a person may have pasted a secret there."""
     aside = []
     parse_yaml(text, aside)
-    return [f'workspace.yaml, line {n}, ' + (f'under {block}:, ' if re.fullmatch('[a-z_]{1,40}', block or '') else '')
-            + 'is no setting or "- item" that fits there, or names a setting again: no worker starts until a person fixes it'
-            for n, block in aside]
+    seed = (HERE.parent / 'seeds' / 'workspace.yaml').read_text(encoding='utf-8') if aside else ''
+    known = {'gates', 'strong_gates', *re.findall(r'(?m)^(?:# )?([a-z_]+):', seed)}
+    return [f'workspace.yaml{copy}, line {n}, ' + (f'under {block}:, ' if block in known else '')
+            + 'does not fit what stands above it or names a setting again: no worker starts until a person fixes it' for n, block in aside]
 
 
 def scalar(v):
@@ -450,13 +466,13 @@ def team_ref(ws):
     return f'refs/remotes/origin/{branch_of(ws)}'
 
 
-def git(ws, *args, timeout=8):
+def git(ws, *args, timeout=8, strip=True):
     """(ok, stdout) of one git call in the workspace."""
     try:
         r = subprocess.run([*GIT, '-C', str(ws), *args], capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.SubprocessError):
         return False, ''
-    return r.returncode == 0, r.stdout.strip()
+    return r.returncode == 0, r.stdout.strip() if strip else r.stdout
 
 
 def config_dir():

@@ -135,8 +135,9 @@ def approved_text(ws, rel):
     """A control file as the team last agreed it: origin's copy on storage: git once there is one, else the file
     on disk. An unshared edit in this copy counts for nothing."""
     if storage_of(ws) == 'git' and git(ws, 'rev-parse', '--verify', '-q', common.team_ref(ws))[0]:
-        ok, out = git(ws, 'show', f'{common.team_ref(ws)}:{rel}')
-        return out + '\n' if ok else ''
+        ok, out = git(ws, 'show', f'{common.team_ref(ws)}:{rel}', strip=False)
+        # the blank lines on top stay, so that a line number is the file's own
+        return '\n' * out[:len(out) - len(out.lstrip())].count('\n') + out.strip() + '\n' if ok else ''
     f = Path(ws) / rel
     return f.read_text(encoding='utf-8') if f.is_file() else ''
 

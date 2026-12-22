@@ -289,7 +289,7 @@ class SecretRead(unittest.TestCase):
         return [json.loads(l) for l in self.log.read_text().splitlines() if '"secret-read"' in l] if self.log.exists() else []
 
     def mode(self, value):
-        (self.ws / 'workspace.yaml').write_text((self.ws / 'workspace.yaml').read_text().split('hooks:\n')[0] + f'hooks:\n  secret-read: {value}\n')
+        (self.ws / 'workspace.yaml').write_text((self.ws / 'workspace.yaml').read_text() + f'hooks:\n  secret-read: {value}\n')
 
     def test_a_call_that_would_print_a_secret_is_refused_with_one_line_naming_the_way_around(self):
         for tool, given in REFUSED:
