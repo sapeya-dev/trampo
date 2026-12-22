@@ -156,14 +156,13 @@ def counts(ws, start, end):
         key = tuple(attrs)
         out[name][key] = out[name].get(key, 0) + 1
 
-    kinds = {}
-    for e in inside:
-        kinds.setdefault(e.get('sid'), allowed(e.get('kind'), event.KINDS))
+    opened = common.ledger_kinds(events)
+    kinds = {e.get('sid'): allowed(opened[e.get('sid')], event.KINDS) for e in inside}
     for kind in kinds.values():
         add('trampo.sessions', ('kind', kind))
     for e in inside:
         if e.get('ev') == 'end':
-            add('trampo.outcomes', ('kind', allowed(e.get('kind'), event.KINDS)), ('outcome', allowed(e.get('outcome'), event.OUTCOMES)))
+            add('trampo.outcomes', ('kind', kinds[e.get('sid')]), ('outcome', allowed(e.get('outcome'), event.OUTCOMES)))
         elif e.get('ev') == 'block':
             add('trampo.blocks', ('ask', allowed(e.get('ask'), event.ASKS) if e.get('ask') else 'none'),
                 ('cause', allowed(e.get('cause'), event.CAUSES)))

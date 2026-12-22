@@ -1253,6 +1253,11 @@ class Trailer(Case):
         with mock.patch.dict(os.environ, {'CLAUDE_CODE_SESSION_ID': 'c1'}):
             self.commit('from a session', 'b.md', 'b\n')
         self.assertRegex(self.last_message(), r'Session: refund-letter-\S+ card')
+        for ev, kind in (('spawn', 'review'), ('touch', 'run')):
+            common.append(self.ws, 'cut', {'ev': ev, 'kind': kind})
+        with mock.patch.dict(os.environ, {'TRAMPO_SID': 'cut'}):
+            self.commit('from a ledger with no start', 'c.md', 'c\n')
+        self.assertIn('Session: cut run', self.last_message())
 
 
 class Boundary(Case):
