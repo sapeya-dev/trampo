@@ -759,9 +759,12 @@ def direct_slot_why(ws, data, cmd):
     top = Path(ws) / 'slots'
     folders = {os.path.abspath(top), os.path.realpath(top)}
     cwd = data.get('cwd') or str(ws)
+    grouped = [(f, toks) for f, toks, in_group in shellread.placed(cmd, cwd) if in_group and f is not None]
     # the second reading starts in the shell's own folder again
-    for toks in [*shellread.words(cmd), ['cd', cwd], *(toks for _, toks in shellread.calls(cmd))]:
+    typed_and_run = [*shellread.typed_words(cmd), ['cd', cwd], *(toks for _, toks in shellread.calls(cmd))]
+    for folder, toks in [*((None, toks) for toks in typed_and_run), *grouped]:
         toks = shellread.unwrapped(toks)
+        cwd = cwd if folder is None else folder
         if toks[:1] == ['cd'] and len(toks) > 1:
             cwd = os.path.join(cwd, os.path.expanduser(toks[1]))
             continue
@@ -1003,7 +1006,7 @@ def starts_or_stops(toks):
     report, the loop script, a kill aimed at either, a timer's own command, or the runtime's background start, wherever in
     the words they stand. A word that holds a command line (sh -c, xargs, a payload) is read as one too."""
     import agent
-    if any(any(starts_or_stops(w) for w in shellread.words(t)) for t in toks if len(t.split()) > 1):
+    if any(any(starts_or_stops(w) for w in shellread.typed_words(t)) for t in toks if len(t.split()) > 1):
         return True
     names = [t.rsplit('/', 1)[-1] for t in toks]
     if 'agent-loop.sh' in names or {'kill', 'pkill', 'killall'} & set(names) and any(AGENT_TEXT.search(t) for t in toks):

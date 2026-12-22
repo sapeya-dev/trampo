@@ -141,6 +141,19 @@ class Pushes(Case):
         self.assertEqual('', self.log())
 
 
+class PushesInGroups(unittest.TestCase):
+    def test_a_grouped_push_is_read_in_the_folder_it_runs_in(self):
+        for cmd, want in (('if true; then git push; fi; cd ../b', ['/w/a']), ('(git push); cd ../b && ls', ['/w/a']), ('(cd ../b && ls); (git push)', ['/w/a']),
+                          ('(cd ../b && git push)', ['/w/a/../b']), ('(cd ../b && git push); (cd ../c && git push)', ['/w/a/../b', '/w/a/../c']),
+                          ('(cd ../b && echo x); (git push)', ['/w/a']), ('git push', ['/w/a']), ('if true; then\ncd code\ngit push\nfi', ['/w/a/code']),
+                          ('{ cd ../b; }; git push', ['/w/a', '/w/a/../b']), ('f() { git push; }; cd ../b; f', [])):
+            with self.subTest(cmd):
+                self.assertEqual(list(dict.fromkeys(repo for repo, _, _ in pushcheck.pushes(cmd, '/w/a'))), want)
+
+    def test_a_folder_main_read_a_push_in_stays(self):
+        self.assertEqual([repo for repo, _, _ in pushcheck.pushes('{ cd ../b; git push; }', '/w/a')], ['/w/a', '/w/a/../b'])
+
+
 class Proof(Case):
     BLOCK = 'hooks:\n  push-proof: block\n'
 

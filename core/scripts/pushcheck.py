@@ -75,13 +75,14 @@ def pushes(cmd, cwd):
     """[(repo folder, remote, refspecs)] of each typed git push. A push this cannot read in full is
     (repo folder, None, Unread), so the repository is known; a command it cannot read at all raises Unread."""
     out = []
-    for toks in shellread.words(shellread.spoken(cmd)):
+    typed = [(None, toks) for toks in shellread.typed_words(shellread.spoken(cmd))]
+    for folder, toks in typed + [(f, toks) for f, toks, grouped in shellread.placed(cmd, cwd) if grouped and f is not None]:
         toks = shellread.unwrapped(toks)
-        if toks[:1] == ['cd'] and len(toks) == 2:
+        if folder is None and toks[:1] == ['cd'] and len(toks) == 2:
             cwd = os.path.join(cwd, os.path.expanduser(toks[1]))
         if not toks or os.path.basename(toks[0]) != 'git':
             continue
-        rest, repo = toks[1:], cwd
+        rest, repo = toks[1:], cwd if folder is None else folder
         while rest and rest[0].startswith('-'):
             value = rest[1] if rest[0] in shellread.GIT_VALUE_OPTIONS and len(rest) > 1 else ''
             repo = os.path.join(repo, value) if rest[0] == '-C' else repo
