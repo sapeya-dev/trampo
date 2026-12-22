@@ -11,6 +11,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import testenv  # noqa: E402,F401
+import hooks  # noqa: E402
 import shellread as sr  # noqa: E402
 
 NAMES = ['approvals.jsonl']
@@ -402,6 +403,66 @@ class ContinuedLines(unittest.TestCase):
             with self.subTest(text):
                 self.assertIsNone(sr.CONFUSES.search(sr.joined(text)))
                 self.assertEqual(runs(sr.joined(text)), runs(text))
+
+
+class Grouped(unittest.TestCase):
+    """The words and brackets that group, repeat, choose, negate or time a command are taken off it, in one place."""
+    RUN = ('{ X; }', '{ X & }', '( X )', '(X)', '((X); :)', '! X', '! { X; }', 'time X', 'time -p { X; }', 'coproc X', 'coproc { X; }',
+           'coproc N { X; }', 'coproc N ( X )', 'for i in 1; do X; done', 'for ((i=0;i<1;i++)); do X; done', 'for i in 1; { X; }',
+           'for i in 1\ndo\n  X\ndone', 'while X; do break; done', 'while :; do X; break; done', 'until X; do break; done',
+           'until false; do X; break; done', 'select i in 1; do X; break; done <<< 1', 'if X; then :; fi', 'if :; then X; fi',
+           'if false; then :; elif X; then :; fi', 'if false; then :; elif :; then X; fi', 'if false; then :; else X; fi',
+           'f() { X; }; f', 'f () { X; }; f', 'f()\n{\n  X\n}\nf', 'f() ( X ); f', 'function f { X; }; f', 'function f() { X; }; f',
+           'case a in a) X;; esac', 'case a in (a) X;; esac', 'case a in b|a) X;; esac', 'case a in (b|a) X;; esac',
+           'case a in b) :;; a) X;; esac', 'case a in\n  a)\n    X\n    ;;\nesac', '( case a in a) X;; esac )',
+           'if :; then case a in (a) X;; esac; fi', ': && { X; }', 'false || ( X )', ': | { X; }', ': ; { X; }', ': & { X; }',
+           ': $(X)', ': "$(X)"', ': `X`', 'a=$( { X; } )', ': "$(if :; then X; fi)"', 'cat <<E\n$(X)\nE', '{ ( X ) }',
+           '{ X; } > /dev/null', '{ :; X; :; }')
+    TEXT = ('echo do X', 'echo { X }', 'echo then X', "echo '{ X; }'", 'echo "( X )"', 'git log --grep "( X )"', '# { X; }', ': # do X',
+            "cat <<'E'\n{ X; }\nE", 'cat <<E\n( X )\nE', 'a=(X)', '{ a=(X); }', 'a+=(b X)', 'ls do {X} then', 'echo {X,b}', 'ls (b|X)',
+            '[[ ( X ) ]]', 'if [[ ( X ) ]]; then :; fi', 'echo \\( X \\)')
+    PUSH = ['git', 'push']
+
+    def test_each_form_gives_the_command_it_runs(self):
+        for form in self.RUN:
+            for outer in ('X', '{ X\n}', '( X\n)', 'if :; then X\nfi', 'g() { X\n}; g'):
+                cmd = outer.replace('X', form).replace('X', 'say a "b c"')
+                with self.subTest(cmd):
+                    self.assertIn(['say', 'a', 'b c'], sr.words(cmd))
+
+    def test_bash_runs_the_command_in_each_form(self):
+        for form in self.RUN:
+            with self.subTest(form):
+                script = 'exec 9>&1 >/dev/null 2>&1\nsay() { printf "[%s]" "$@" >&9; }\n' + form.replace('X', 'say a "b c"') + '\nwait'
+                said = subprocess.run(['bash', '-c', script], capture_output=True, text=True).stdout
+                self.assertIn(said, ('[a][b c]', '') if form.startswith('coproc') else ('[a][b c]',))  # bash 3.2 has no coproc
+
+    def test_words_that_only_look_like_a_group_stay_text(self):
+        for form in self.TEXT:
+            with self.subTest(form):
+                self.assertNotIn(['say', 'a'], sr.words(form.replace('X', 'say a')))
+
+    def test_a_push_outside_a_group_is_read_once_in_its_own_folder(self):
+        for cmd in ('cd a && git push > /dev/null; cd b && git push', 'cd a && { x; }; cd b && git push', '(cd a && x); git push'):
+            with self.subTest(cmd):
+                self.assertEqual(*([w for w in read(cmd) if w[:2] == self.PUSH] for read in (sr.words, sr.typed_words)))
+
+    def test_the_folder_a_group_enters_comes_before_the_push_in_it(self):
+        for cmd in ('{ cd a; git push; }', '(cd a && git push)', 'if cd a; then git push; fi'):
+            with self.subTest(cmd):
+                self.assertEqual(sr.words(cmd)[-2:], [['cd', 'a'], self.PUSH])
+
+    def test_the_checks_answer_as_they_do_for_the_command_alone(self):
+        for cmd in ('git update-ref refs/remotes/origin/main HEAD', 'git branch -D -r origin/main', 'git remote set-url origin x', 'git status'):
+            for form in self.RUN:
+                with self.subTest(form.replace('X', cmd)):
+                    self.assertEqual(sr.moves_team_copy(form.replace('X', cmd)), sr.moves_team_copy(cmd))
+        for form in self.RUN:
+            with self.subTest(form):
+                self.assertTrue(sr.sets_git_name(form.replace('X', 'git config user.name A')))
+                self.assertFalse(sr.sets_git_name(form.replace('X', 'git config --get user.name')))
+                self.assertTrue(hooks.spawn_why(form.replace('X', 'claude --bg x'), HERE))
+                self.assertIsNone(hooks.spawn_why(form.replace('X', 'echo claude --bg x'), HERE))
 
 if __name__ == '__main__':
     unittest.main()

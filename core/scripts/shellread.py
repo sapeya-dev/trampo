@@ -195,6 +195,11 @@ TOKEN = r'''["']?[^\s;&|<>"']*'''
 
 
 def words(cmd):
+    """typed_words(), then each grouped() command again without what groups it: added, so a check never sees less."""
+    return typed_words(cmd) + grouped(cmd)
+
+
+def typed_words(cmd):
     """The command as the arguments of each part, with the comments dropped: what a command line says it runs on, as
     opposed to every character in it."""
     out = []
@@ -565,7 +570,7 @@ def run(cmd):
         text = MESSAGE.sub(' ', seg) if COMMIT.search(seg) else seg
         if not fed and RECORDS.search(seg) and not HANDS_ON.search(QUOTED.sub('', seg)):
             text = QUOTED.sub(lambda q: q.group(0) if re.search(r'\$\(|`', q.group(0)) or not re.search(r'\s', q.group(0)) else ' ', text)
-        toks = words(text)
+        toks = typed_words(text)
         if toks:
             out.append((' '.join(toks[0]), [w for command in commands(seg) for w in command]))
     return out
@@ -632,9 +637,16 @@ def unquoted_word(raw):
     return QUOTED_PIECE.sub(plain, raw)
 
 
+# the shell's own words in front of a command, and what each adds to the number of groups open after it
+GROUPING = {'{': 1, 'if': 1, 'while': 1, 'until': 1, '}': -1, 'fi': -1, 'done': -1, 'esac': -1, '!': 0, 'then': 0, 'elif': 0, 'else': 0,
+            'do': 0, 'time': 0, 'coproc': 0, 'function': 0}
+HEADERS = ('for', 'select', 'case')
+PATTERN = 'a ( that opens a pattern or an array'
+
+
 class Command(list):
-    """The words of one command, and in `writes` whether its standard output goes to a file."""
-    writes = False
+    """Its words; if it writes a file; the count of words up to its last ( ); if the brackets around it run it (None: none)."""
+    writes, body, runs = False, 0, None
 
 
 class Expanded(str):
@@ -709,6 +721,7 @@ def read_shell(text):
         nonlocal toks, to_file
         end_word()
         if toks:
+            toks.runs = outer[-1][0] != PATTERN if outer else None
             out.append(toks)
         toks, to_file = Command(), None
 
@@ -787,13 +800,15 @@ def read_shell(text):
                 to_file = run.group(0) if stdout else ''
             i = run.end()
         elif ch == '(':
+            starts = word is None and (len(toks) == toks.body or toks[-1] in GROUPING or toks[-2:-1] == ['coproc'])
             end_word()
             to_file = None
-            enter('(', summing=sums or two == '((')
+            enter('(' if starts else PATTERN, summing=sums or two == '((')
             i += 1
         elif ch == ')':
-            if outer and outer[-1][0] == '(':
+            if outer and outer[-1][0] in ('(', PATTERN):
                 leave()
+                toks.body = len(toks) if word is None else toks.body
             else:
                 end_command()
             i += 1
@@ -834,6 +849,23 @@ def read_shell(text):
 def commands(text):
     """The words of each command as bash quotes them, substitutions included, without comments and redirect files."""
     return read_shell(text)[0]
+
+
+@functools.lru_cache(maxsize=8)
+def grouped(text):
+    """Each command in a group, loop, condition, function or substitution, from the first word that bash runs."""
+    out, depth = [], 0
+    for toks in commands(text):
+        at = 0
+        while at < len(toks) and (at < toks.body or toks[at] in GROUPING):
+            depth = max(0, depth + GROUPING.get(toks[at], toks[at] in HEADERS))
+            named = toks[at] == 'function' or toks[at] == 'coproc' and toks[at + 2:at + 3] == ['{'] or toks[at:at + 2] == ['time', '-p']
+            at += 2 if named else 1
+        if toks[at:at + 1] and toks[at] in HEADERS:
+            depth += 1
+        elif toks[at:] and toks.runs is not False and (toks.runs or depth or at):
+            out.append(toks[at:])
+    return out
 
 
 TO_GIT = re.compile(r'^git\s+(?:commit|tag|add)\b')
@@ -1004,13 +1036,13 @@ def write_texts(cmd):
     line = ''.join(shell)
     if UNMODELLED.search(line) or comment_or_open_quote(line):
         cmd = joined_outputs_split(cmd)
-        return Split(cmd + '\n' + '\n'.join(' '.join(w) for w in words(cmd)) + downloads)
+        return Split(cmd + '\n' + '\n'.join(' '.join(w) for w in typed_words(cmd)) + downloads)
     out = []
     for seg, into_pipe in zip(segments(line), feeds_a_pipe(line)):
         if piped or into_pipe or WRITES_FILE.search(UNQUOTED(seg)) or OUTPUT_OPTION.search(seg) or not ONLY_READS.search(seg) \
                 or RUNS_INSIDE.search(seg) or RUNS_TEXT.search(seg):
             seg = joined_outputs_split(seg)
-            out.extend([seg, *(' '.join(w) for w in words(seg))])
+            out.extend([seg, *(' '.join(w) for w in typed_words(seg))])
     return Split('\n'.join(out + [joined_outputs_split(b) for b in bodies]) + downloads)
 
 

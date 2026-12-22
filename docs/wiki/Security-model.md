@@ -267,10 +267,14 @@ These are stated in `core/protocols/gates.md` as known ways past the hooks.
   that the text as written refuses: a gated command with its item on the next line (`./send.sh \` and then the item), when
   the item has its yes and the command holds no quote, `#`, backtick, `$`, `<<` or unusual space. PowerShell text and
   code in another language are read only as written.
-  What the one-line form of a command gets past a check, its split form may too: some checks miss a command in a group, a
-  loop or a function, such as `{ claude --bg x; }`. A command after a comment that ends in a backslash is missed by the
-  `secret-read` check. A second reading that is not done 10 seconds into the hook is dropped, so a very long command
-  that only this reading would refuse goes through.
+  What the one-line form of a command gets past a check, its split form may too. A command after a comment that ends in
+  a backslash is missed by the `secret-read` check. A second reading that is not done 10 seconds into the hook is
+  dropped, so a very long command that only this reading would refuse goes through.
+- A command in a `{ }` or `( )` group, a loop, an `if`, a `case`, a function (also one that is only defined), a
+  substitution, or after `!`, `time` or `coproc` is read as if it stood alone. Still missed there: a command in a
+  heredoc whose body is given to a shell, or in a `case` inside a quoted substitution (`"$(case a in a) ...;; esac)"`);
+  a control file written, or a push piped, in backticks or a quoted substitution; and the folder of a push, when an
+  earlier group on the line also ran a relative `cd`.
 - A hook that reads a command is passed by rewording it: quoting, a variable, a wrapper script, a function,
   command substitution, a tool the wiring does not list.
 - A hook that times out or throws lets the call through. Every hook lets the call through when it cannot tell.
