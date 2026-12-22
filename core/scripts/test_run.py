@@ -2303,7 +2303,7 @@ class FinishedWorktrees(WorkerWorld):
         self.close()
         self.put('.store/a/1', '.store/b/2', 'note', 'build/x')
         said = self.cmd('state')
-        self.assertIn('2 changed or untracked and 1 ignored entries', said)
+        self.assertIn('2 changed or untracked and 1 ignored entries (build/)', said)
         self.assertIn('git refuses the command while changed or untracked entries are there', said)
         self.assertIn('deletes ignored ones without asking', said)
         self.assertIn('contains modified or untracked files', self.remove(said).stderr)
@@ -2359,7 +2359,7 @@ class FinishedWorktrees(WorkerWorld):
     def test_no_branch_a_clone_and_files_not_listed_in_time_are_kept_with_the_reason(self):
         self.close()
         with mock.patch.object(run, 'LOOK_SECONDS', 0):
-            self.not_listed('its files could not be read in time')
+            self.not_listed('not looked at, the time for this list is used up')
         testenv.sh(self.tree, 'git', 'checkout', '-q', '--detach')
         self.not_listed('no branch is checked out in it')
         shutil.rmtree(self.tree)
@@ -2380,6 +2380,75 @@ class FinishedWorktrees(WorkerWorld):
             self.assertIn('claude --bg', said)
         with mock.patch.object(shutil, 'disk_usage', return_value=testenv.DISK(0, 0, 50_000_000_000)):
             self.assertNotIn('is free', self.cmd('state'))
+        with mock.patch.object(shutil, 'disk_usage', side_effect=OSError('no answer')):
+            self.assertIn('W-1', self.cmd('state'))
+            self.write({'op': 'item', 'item': 'W-1', 'set': {'worker': 'gone'}})
+            self.assertIn('claude --bg', self.go())
+
+    def test_no_git_setting_makes_the_printed_command_delete_a_change(self):
+        self.close()
+        quiet = Path(self.tmp.name) / 'quiet'
+        quiet.write_text('#!/bin/sh\nprintf "tok\\0"\n')
+        quiet.chmod(0o755)
+        kept, new = self.tree / '.gitignore', self.tree / 'new'
+        old = (946684800,) * 2
+
+        def edited():
+            kept.write_text('BUILD/\n')
+            os.utime(kept, old)
+        os.utime(kept, old)
+        for setting, value, change in (('status.showUntrackedFiles', 'no', lambda: new.write_text('x')), ('core.fileMode', 'false', lambda: kept.chmod(0o755)),
+                                       ('core.trustctime', 'false', edited), ('core.checkStat', 'minimal', edited), ('core.fsmonitor', str(quiet), edited)):
+            with self.subTest(setting):
+                testenv.sh(self.code, 'git', 'config', setting, value)
+                if setting == 'core.fsmonitor':
+                    testenv.sh(self.tree, 'git', 'update-index', '--fsmonitor')
+                testenv.sh(self.tree, 'git', 'status')
+                change()
+                said = self.cmd('state')
+                self.assertIn('1 changed or untracked', said)
+                self.assertNotEqual(self.remove(said).returncode, 0)
+                self.assertTrue(kept.is_file())
+                testenv.sh(self.code, 'git', 'config', '--unset', setting)
+                new.unlink(missing_ok=True)
+                kept.write_text('build/\n')
+                kept.chmod(0o644)
+                os.utime(kept, old)
+
+    def test_a_file_marked_for_git_to_skip_keeps_the_worktree(self):
+        self.close()
+        for mark in ('skip-worktree', 'assume-unchanged'):
+            with self.subTest(mark):
+                testenv.sh(self.tree, 'git', 'update-index', f'--{mark}', '.gitignore')
+                (self.tree / '.gitignore').write_text('build/\nmine\n')
+                self.not_listed('git skips changes in some files (skip-worktree, assume-unchanged or a sparse checkout)')
+                testenv.sh(self.tree, 'git', 'update-index', f'--no-{mark}', '.gitignore')
+
+    def test_the_first_five_ignored_entries_are_named(self):
+        self.close()
+        (self.tree / '.gitignore').write_text('*.log\n')
+        self.put(*(f'{n}.log' for n in range(7)))
+        self.assertIn('7 ignored entries (0.log, 1.log, 2.log, 3.log, 4.log and 2 more)', self.cmd('state'))
+
+    def test_a_git_that_hangs_uses_up_one_limit_for_all_and_is_not_asked_again(self):
+        self.listed()
+        for item in ('W-1', 'W-2', 'W-3'):
+            if item != 'W-1':
+                self.tree = self.tree.parent / item
+                testenv.sh(self.code, 'git', 'worktree', 'add', '-q', '-b', item, str(self.tree))
+            self.go(item)
+            self.write({'op': 'item', 'item': item, 'set': {'worker': 'gone'}})
+            self.write({'op': 'move', 'item': item, 'to': 'Done', 'why': 'closed'})
+        folder, real = Path(self.tmp.name) / 'slow', shutil.which('git')
+        folder.mkdir()
+        (folder / 'git').write_text(f'#!/bin/sh\ncase "$*" in *symbolic-ref*) echo x >> "{folder}/asked"; exec sleep 30;; esac\nexec "{real}" "$@"\n')
+        (folder / 'git').chmod(0o755)
+        with mock.patch.dict(os.environ, {'PATH': f"{folder}{os.pathsep}{os.environ['PATH']}"}), mock.patch.object(run, 'LOOK_SECONDS', 2):
+            begun = time.monotonic()
+            said = run.finished_worktrees(run.Run(self.ws, 'export'), runtime.listing)
+        self.assertLess(time.monotonic() - begun, 6)
+        self.assertEqual(sum('not looked at, the time for this list is used up' in line for line in said), 3, said)
+        self.assertEqual((folder / 'asked').read_text(), 'x\n')
 
 
 class Fence(DispatchWorld):
