@@ -658,10 +658,12 @@ def merge_yes(ws, review):
     """The newest approver's yes to merging this review request that no merge has used, or None. It carries the head commit
     the approver saw."""
     import approval
-    ids = {e.get('approval') for e in load_events(ws)[0] if e.get('ev') == 'spend' and e.get('key') == review}
-    given = approvals_of(ws, MERGE_GATE, review)
-    spent = {approval.yes_of(e) for e in given if e.get('event_id') in ids}
-    left = [e for e in given if approval.yes_of(e) not in spent]
+    events = [e for e in load_events(ws)[0] if common.same(e.get('key'), review)]
+    ids = {e.get('approval') for e in events if e.get('ev') == 'spend'}
+    spent = {mark for e in events if e.get('ev') == 'approve' and e.get('gate') == MERGE_GATE and e.get('event_id') in ids
+             for mark in approval.marks_of(e)}
+    # a use is recorded by the line's id, so a line with none could be used again and again
+    left = [e for e in approvals_of(ws, MERGE_GATE, review) if e.get('event_id') and not approval.marks_of(e) & spent]
     return left[-1] if left else None
 
 
