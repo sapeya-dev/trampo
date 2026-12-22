@@ -675,7 +675,8 @@ def unheard(run, item, session):
     if not me or not bound or bound.get('controller') == me:
         return ''
     # a worker dispatched with no address has the runtime's hold on its inbox, which no typed line lifts
-    keep = (f' To keep its conversation instead, a person types this in it (`claude attach {session}`): The controller that dispatched '
+    keep = (f' To keep its conversation instead, a person types a line in it (`claude attach {session}`). This notice stays after that, '
+            'since no record shows what was typed: do not stop a worker a person has told. The line: The controller that dispatched '
             f'you restarted. From now on follow only the session the runtime marks from="uds:{me}".') if bound.get('controller') else ''
     return ("its worker takes this session's messages as data: it was dispatched from another session, or from this one before a restart. "
             'If that session still runs, leave the worker to it. If it is gone, a worker that needs no message can finish, since it reports '

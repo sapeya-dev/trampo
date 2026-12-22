@@ -1249,7 +1249,7 @@ class DeadWorker(DispatchWorld):
         self.called(42)
         said = self.cmd('state')
         self.assertIn(self.UNHEARD, said)
-        self.assertIn('a person types this in it', said)
+        self.assertIn('a person types a line in it', said)
         self.assertIn('uds:/tmp/socks/42.sock', said)
         self.assertEqual(self.follows(), ['41'])
         self.stop(said)
@@ -1296,7 +1296,16 @@ class DeadWorker(DispatchWorld):
             self.assertEqual('controller' in common.read_binding(f), not older)
             said = self.cmd('state')
             self.assertIn(self.UNHEARD, said)
-            self.assertNotIn('a person types this in it', said)
+            self.assertNotIn('a person types a line in it', said)
+
+    def test_the_line_a_person_types_comes_with_a_word_that_the_notice_stays_after_it(self):
+        self.called(41)
+        self.coding(1)
+        self.listed((1, 'busy'))
+        self.called(42)
+        said = self.cmd('state')
+        self.assertIn('This notice stays after that', said)
+        self.assertLess(said.index('This notice stays after that'), said.index('The controller that dispatched you restarted'))
 
     def test_a_run_says_nothing_of_a_worker_another_run_dispatched(self):
         self.called(41)
