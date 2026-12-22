@@ -135,8 +135,11 @@ itself is never pulled, stashed or rebased. Before the push, every local commit 
 skipped and is named because the team's copy already has it or replaying it changes nothing. A commit that git cannot
 replay stops the sync, which names it, says why and leaves the branch as it was. The sync at a session start runs in the
 background with no time limit. It sets such a commit aside, names it and shares the rest, and stops only when git fails
-for every commit: it then names the first one, and all of them stay on the branch. After a sync was killed,
-`--continue` keeps what a person settled and does the rest again.
+for every commit: it then names the first one, and all of them stay on the branch. When a sync stopped and
+asked, `--continue` keeps what a person did in the folder it named: it takes over what they added or committed, and stops
+and names the files when something there is in no commit. What a killed sync left half done, it does again. It resets or
+removes a folder only when that is provably its own replay; otherwise it touches nothing and says what to type.
+`--abort` drops the replay and every conflict settled in it.
 
 The stop hook holds a turn that leaves its own files, its session ledger or a file one of its shell commands wrote
 uncommitted or unshared, and names each. A session start syncs in the background and installs git's hooks in the workspace
