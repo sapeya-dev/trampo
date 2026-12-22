@@ -622,8 +622,11 @@ def approver_of(ws, gate, key):
 def merge_yes(ws, review):
     """The newest approver's yes to merging this review request that no merge has used, or None. It carries the head commit
     the approver saw."""
-    spent = {e.get('approval') for e in load_events(ws)[0] if e.get('ev') == 'spend' and e.get('key') == review}
-    left = [e for e in approvals_of(ws, MERGE_GATE, review) if e.get('event_id') not in spent]
+    import approval
+    ids = {e.get('approval') for e in load_events(ws)[0] if e.get('ev') == 'spend' and e.get('key') == review}
+    given = approvals_of(ws, MERGE_GATE, review)
+    spent = {approval.yes_of(e) for e in given if e.get('event_id') in ids}
+    left = [e for e in given if approval.yes_of(e) not in spent]
     return left[-1] if left else None
 
 
@@ -1478,7 +1481,7 @@ def main(argv=None):
     st.add_argument('--since', type=day_type)
     w, me, ap = (sub.add_parser(n, allow_abbrev=False) for n in ('waiting', 'whoami', 'approvals'))
     for s in (e, o, c, r, j, w, me, ap, st):
-        s.add_argument('--ws', type=common.named_workspace, required=True)
+        s.add_argument('--ws', required=True)
     for s in (e, j):
         s.add_argument('--sid', required=True)
     for s in (e, o):

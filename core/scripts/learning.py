@@ -296,7 +296,7 @@ def card_gap(ws, items):
 
 def main(argv):
     p = argparse.ArgumentParser(prog='learning.py', description=__doc__.split('\n\n')[0])
-    p.add_argument('ws', type=common.named_workspace)
+    p.add_argument('ws')
     p.add_argument('verb', choices=('due', 'labels'))
     p.add_argument('--anyway', action='store_true')
     p.add_argument('--since')

@@ -53,7 +53,7 @@ def off(ws, part):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description='Whether a workspace turned a part on.')
-    p.add_argument('--ws', type=common.named_workspace, default='.')
+    p.add_argument('--ws', default='.')
     p.add_argument('verb', choices=['check'])
     p.add_argument('part')
     a = p.parse_args(argv)

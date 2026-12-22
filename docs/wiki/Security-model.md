@@ -83,9 +83,22 @@ unanswered ask is a no.
   another language passes them. Behind them, the backstop for the team copy is origin's own protection: a protected
   branch that takes changes only through review, which setup tells a team to turn on.
 
-On git a control-file change also needs an `Approved-by:` line on its commit, tied to a recorded yes. The pre-push
-hook refuses a control-file change headed for the team branch without it. One record covers one commit. The text
-of the change is not bound to the yes. The branch rule on the code host is what stands behind that.
+On git a control-file change also needs an `Approved-by:` line on its commit, tied to a recorded yes. The pre-push hook
+refuses a control-file change headed for the team branch without it. One yes covers one commit. A yes is the typed
+message or the reply its record points to, with its gate and its subject, so a copy of a used record under a new id is
+refused, from any clone. Which yes was used is read from the whole history, in git's own objects: no git setting, work
+tree, current folder, graft or replace ref of the person who pushes brings one back, and a shallow clone has to fetch
+the rest first. That holds for a push the check runs on. One that skips the check meets only the gate hook and the
+branch rule on the code host. The same words typed again later are a new yes. A record that is new to the team's copy
+must carry the text and the time of a message in the transcript, and a record a commit cites may not leave the ledger
+or change in it.
+
+Known limits: a copy that reached the team branch before this rule, or past the hook, with another time or none cannot
+be told from a second message. A merge yes is weaker: an exact copy of a used one opens no second merge, but a merge
+reads the ledger alone and never the transcript, so a record written by hand, a copy with another time included, does.
+What stands before that is the gate hook, which keeps a session from writing the ledger.
+
+The text of the change is not bound to the yes. The branch rule on the code host is what stands behind that.
 
 ## The never list
 
@@ -97,12 +110,14 @@ The push hook refuses a commit that makes such a change without that yes. Behind
 commit on the team branch, whatever author it names, and tells a person once of any that changed a control file without
 the yes the hook accepts, and of any whose changed paths git cannot list. So a change pushed from a machine without the
 hook, or with it off, is seen within a tick. A person reverts it or approves it by name. `agent.py monitor <name>
---dry-run` prints it as `would tell:`.
+--dry-run` prints it as `would tell:`. The monitor counts a used yes by its record's id alone, so that commits already
+on the branch stay valid: it does not tell of a commit that cites a copied record. In a shallow clone it knows only the
+uses in the commits that clone holds.
 
 The gate hook also refuses a session's write to: the declared name and working areas in the machine's config
 folder, the git user name, the ask slot's records, the session ledger, the runtime's own transcripts (the one the
-hook was handed, and the runtime's transcript folder), the pin that ties a sitting to its transcript, the list of
-workspaces a sitting has been in, the binding that ties a worker to its workspace, and git's installed hooks. A file tool's path that is not absolute is read the widest way a tool might take it (a leading `@`,
+hook was handed, and the runtime's transcript folder), the pin that ties a sitting to its transcript, and git's
+installed hooks. A file tool's path that is not absolute is read the widest way a tool might take it (a leading `@`,
 `~`, a `file://` URL) before any of these checks.
 
 ## Standing grants
@@ -239,15 +254,12 @@ These are stated in `core/protocols/gates.md` as known ways past the hooks.
   refuse. The skip is logged by name in the workspace's `.trampo/state/hook-log.jsonl` when the call is in a workspace
   the hook can find; outside one, nothing is logged.
   The one check that refuses when unsure is git's pre-push hook.
-- A call answers to every workspace that holds its folder or its file, to the one a worker is bound to and to each one
-  its sitting has been in, so a second `workspace.yaml` adds refusals and removes none. What stays open:
-  - A session that starts in a folder outside every workspace, and has been in none, answers to none for a shell command.
-  - A shell command that writes to the workspace from a folder outside it is not checked against the control files. A
-    file tool is.
-  - The gate is off once the workspace's own `workspace.yaml` is gone. Removing or moving it with `rm`, `unlink`, `shred`,
-    `mv`, `git rm` or `git mv` waits for a yes. A script, a glob, `chmod`, or a checkout of a commit without it does not.
-  - A complete workspace file, approvers included, put above the workspace before a session starts moves where that
-    session's records are kept. The gated commands and control files of the real one still apply.
+- A call answers to every folder with a `workspace.yaml` above the session's folder or the file it writes, each with its
+  own settings and records, so a second file adds refusals and removes none. What stays open:
+  - A session that moves to an unrelated folder with a `workspace.yaml` answers to that file, as between two workspaces
+    side by side. The gated commands of the workspace it left are not asked there.
+  - The gate is off once the workspace's own `workspace.yaml` is gone, and removing it by a shell command is not refused.
+  - A check that needs more than its share of the time beside other files is stopped, as a hook that times out is.
 - The transcript and the records a yes is read from are ordinary files on the machine, and so is git's hook file.
   The guard on them is a hook that reads commands, so it can be passed the same way.
 - A machine where no session has run has no pre-push hook, and a person can skip it.

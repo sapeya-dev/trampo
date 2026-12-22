@@ -75,9 +75,9 @@ them. Nothing else writes that line, and `event.py emit` refuses to.
 
 When an approve line is checked later, the typed message is looked up in the runtime's own transcript of that
 sitting, found by the sitting's id in the runtime's folder for this workspace. A path written in the ledger is never
-read, another workspace's folder is never read, a link is refused, and only a line carrying the same sitting id
-counts. At a push the folder is the one written into git's hook when it was installed (by the session start step,
-from the transcript path the runtime gave it), never one the pushing process's environment names. So the yes for a control file is typed in a session opened at the workspace root.
+read, another workspace's folder is never read, a link is refused, and only a line carrying the same sitting id,
+text and time counts. At a push the folder is the one written into git's hook when it was installed (by the session
+start step, from the transcript path the runtime gave it), never one the pushing process's environment names. So the yes for a control file is typed in a session opened at the workspace root.
 
 An unanswered ask is a no. The ask goes in "Needs you" with what a yes and a no would each change.
 
@@ -96,9 +96,10 @@ name does not say its effect is made strong by listing its name under `strong_ga
 
 - **storage: git.** The edit waits for an approver's yes naming the file (`workspace.yaml`, `.claude/settings.json`). A folder is named with its slash (`slots/`, `agents/`,
   `findings/`, `.claude/hooks/`, `.claude/agents/`) or by the path of the file in it: the folder's word alone does not count. Its
-  commit carries `Approved-by: <approver> <reference>`, where the reference is the id `event.py approvals` shows. The
-  pre-push hook refuses a push to the team branch whose control-file changes lack that line, name someone the team's
-  copy did not list before the push, or cite a yes that was not recorded.
+  commit carries `Approved-by: <approver> <reference>`, where the reference is the id `event.py approvals` shows. A
+  line that holds anything else, or no space between the two, covers nothing. The pre-push hook refuses a push to the
+  team branch whose control-file changes lack that line, name someone the team's copy did not list before the push,
+  or cite a yes that was not recorded.
   A shell command counts as writing a control file, or into git's refs and config, by every part of it but two: a
   part that only reads or prints to the screen and runs nothing, and the body of a heredoc with a quoted delimiter,
   fed to `cat` or `tee` on a line with no substitution whose other parts are only `cd`, `cat`, `tee`, `mkdir`,
@@ -130,37 +131,44 @@ name does not say its effect is made strong by listing its name under `strong_ga
 
   A record new to the team's copy is read against its transcript on the pushing machine and refused without it, so
   it is pushed from the machine where the yes was typed; one the team's copy already holds stands on any machine.
-  One record covers one commit: a record another commit already cites is spent. The text of the change is not bound
-  to the yes; the branch rule on the code host is what stands behind that.
+  One yes covers one commit. A yes is the message or the reply its record points to, with its gate and its subject,
+  not the record's id: once a commit cites it, every record of the same yes is spent. The gate hook writes a record
+  for each edit it lets through, so two records can hold one yes. A message that names two files is one yes for each,
+  and the same words typed again later are a new yes. A record already on the team's copy that carries no time of its
+  message counts by its id. A record a commit cites stays in the ledger as it was: a push that removes or changes it
+  is refused. Which yes was used is read from every commit of the team branch, and an id in any older shape of the
+  line counts as used. So a push from a shallow clone is refused until `git fetch --unshallow origin` has run. The
+  text of the change is not bound to the yes; the branch rule on the code host is what stands behind that.
 - **storage: files.** The file changes only through `event.py journal --approval proposals/<file>.md`, after an
   approver said yes to that proposal by name; the proposal lists the file under `target:`. The health check fails a
   control file written any other way.
 
 ## Which workspace a call answers to
 
-One lookup in `core/scripts/common.py` (`workspaces`) answers for every hook, the prompt, stop and worker marks, the
-ledger, and every script given a workspace folder by `--ws`, `slot.py` included. It returns every workspace that has a
-say on a call:
+The gate asks the nearest folder with a `workspace.yaml` above the session's folder, or above the file when the session's
+folder is in none; then the workspace a worker's folder is bound to; then the one the sitting was last seen in, which is
+asked only about its gated commands and its team copy. Beside that one it asks:
 
-- each folder with a `workspace.yaml` above the session's folder, by the path as given and by where its links lead;
-- the same for the file a file tool writes;
-- the workspace the worker's checkout is bound to;
-- every workspace this sitting has been in, kept in the machine's config folder. None is ever dropped from that list.
+- every other folder with a `workspace.yaml` above the session's folder or above the file a file tool writes, by the path
+  as given and by where its links lead;
+- the workspace a worker's folder is bound to, when a nearer file was found first.
 
-Each of them is asked, and a refusal by any one stands. So a `workspace.yaml` put in a session record, in a checkout,
-above the workspace or in a folder elsewhere can add a refusal and never remove one. A sitting that left its first
-workspace still answers to that one's gated commands and team copy.
+Each is judged by its own settings, its own open session and its own records, and a refusal by any one stands. So a file
+put in a session record, in a checkout or above the workspace can add a refusal and never remove one. A file with neither
+`storage:` nor `approvers:` is another tool's and is not asked beside a workspace.
 
-- **Which one keeps the records.** A worker's binding, then the workspace the sitting opened in when it holds the
-  folder, then the outermost one. A script given a folder inside a workspace works in that workspace.
-- **What does not count.** A `workspace.yaml` with neither `storage:` nor `approvers:` is another tool's file. One that
-  names no approvers does not count below a workspace: the seed in a checkout of this product is one.
-- **A workspace inside another** (a clone, or a git worktree of the workspace itself). The outer one keeps the records
-  and judges runs, proposals and reviews. The gated commands, control files, team copy, stop check and git hooks of
-  both apply. A yes is written to the outer ledger, so share that before pushing a control file changed in the inner
-  one. Setup refuses to build a workspace inside another. To work in a nested one on its own, move it out.
-- **Taking the file away.** Removing or moving the workspace's own `workspace.yaml` by a shell command waits for an
-  approver's yes, as a change to it does.
+- **A workspace inside another.** Both are asked, so a gated command needs a session open in each. To work in the inner
+  one on its own, move it out.
+- **One that fails is passed over by itself.** Beside another, a file that is broken, no plain file or over 256 KB gives
+  no answer, and one whose check takes longer than its even share of the time is stopped. The others still answer.
+- **More than 5 folders with such a file** above one call: the call is refused, and a person removes the ones that do not
+  belong. Leaving some out could leave out the real one.
+- **Stop checks, the worker's stop mark, the QA note and the prompt count** go by the folders above the session's folder
+  in the same way. The memory index said at the start comes from the nearest one.
+- **A script** works in the folder it is given.
+- **Not covered: a folder outside the workspace.** The gate keeps the one workspace a sitting was last seen in, not a
+  list. A session that moves to an unrelated folder with a `workspace.yaml` answers to that folder's file, as it does
+  between two workspaces side by side, and a shell command there is not asked of the first workspace.
 
 ## What the assistant never writes
 
@@ -169,8 +177,7 @@ git user name; the ask-a-person records under `.trampo/state/ask/`; the session 
 the runtime's own transcripts (`.jsonl` files under its `projects/` folder, in any case, by a full path or one
 relative to the command's working folder), the transcript the hook was handed and the `.jsonl` files beside it
 wherever the runtime keeps them; the pins of each sitting's
-transcript, the workspaces a sitting has been in and the bindings of workers, all in the machine's config folder (a
-shell command that removes them is refused too); git's installed hooks, in any repository and wherever this one keeps them.
+transcript in the machine's config folder; git's installed hooks, in any repository and wherever this one keeps them.
 A file tool's path that is not absolute is read the widest way a tool might take it (a leading `@`, `~`, a `file://`
 URL, unusual spaces, a path relative to the folder it runs in) before any of these checks, and a path that reads as no one file is refused. These checks run
 with or without a workspace, because setup runs before there is one. It refuses a
@@ -213,6 +220,9 @@ stop one that is trying. Known ways past, all confirmed on the system these hook
   file with the transcript folder written in it. The guard on them is a hook that reads commands: a folder copied
   or moved into place, a path reached after a `cd`, and a write from another language all get past it.
 - A machine where no session has run has no pre-push hook, and a person can skip it.
+- One repository has one push check, and it reads the settings of the workspace it was installed for. A session started in
+  another folder of the repository that holds a `workspace.yaml` leaves it in place and says so. Only the workspace at the
+  top of the repository, when the team's copy holds its `workspace.yaml`, takes the place of another that still stands.
 - The hook is installed only in the workspace repository's own hooks folder. A repository whose own `core.hooksPath`
   a person set to another folder gets no hook until they unset it, and the session start says so.
 

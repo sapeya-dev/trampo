@@ -236,9 +236,6 @@ def not_new(ws, a):
     """Why this is no longer a workspace being set up, or None. Read from the team's copy and from what git remembers,
     never only from a file in the folder that a session could empty."""
     ws = Path(ws)
-    above = common.find_workspace(ws.parent)
-    if above and common.is_set_up(above):
-        return f'this folder is inside the workspace at {above}, whose gates and records apply in it: choose a folder outside it'
     local = ws / 'workspace.yaml'
     if local.is_file() and common.listed(common.config(ws), 'approvers'):
         return 'this folder already holds a workspace that names its approvers'

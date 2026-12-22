@@ -42,8 +42,8 @@ How the separation holds:
 
 - A workspace is the team's own repository (or shared folder). Approvers, gates and grants are read from that
   team's shared copy only.
-- Keep workspaces side by side, never one inside another: inside another, the gates of both apply and the outer one
-  keeps the records. A session that moves from one to the other still answers to the first one's gated commands.
+- Keep workspaces side by side, never one inside another: inside another, the gates of both apply, and a gated command
+  needs a session open in each.
 - An adapter lives at `slots/<slot>` in the team's workspace and holds or finds its own credentials.
 - When a recorded yes is checked, the typed message is looked up in the runtime's folder for that workspace.
   Another workspace's folder is never read.

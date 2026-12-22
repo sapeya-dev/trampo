@@ -338,14 +338,21 @@ class WhereAYesIsRead(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def problem(self, **more):
+    def problem(self, strict=True, **more):
         line = {'ev': 'approve', 'via': 'typed', 'key': 'workspace.yaml', 'msg_sha': approval.sha(self.TEXT),
-                'sitting': self.sitting, **more}
-        return approval.proof_problem(self.ws, line, ['Robin Vale'])
+                'msg_at': '2026-01-05T09:00:00.000Z', 'sitting': self.sitting, **more}
+        return approval.proof_problem(self.ws, {k: v for k, v in line.items() if v}, ['Robin Vale'], strict)
 
     def test_the_sittings_own_transcript_is_found_by_its_id(self):
         testenv.sitting(self.ws, self.sitting, ('human', self.TEXT))
         self.assertIsNone(self.problem())
+
+    def test_the_line_names_the_time_of_the_message_and_an_older_line_without_one_passes_the_health_check(self):
+        testenv.sitting(self.ws, self.sitting, ('human', self.TEXT))
+        for strict in (True, False):
+            self.assertIn('typed message', self.problem(strict, msg_at='2026-01-05T09:01:00.000Z'))
+        self.assertIn('typed message', self.problem(msg_at=None))
+        self.assertIsNone(self.problem(False, msg_at=None))
 
     def test_a_path_the_line_names_is_not_read(self):
         planted = testenv.transcript(Path(self.tmp.name) / f'{self.sitting}.jsonl', ('human', self.TEXT))

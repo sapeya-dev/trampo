@@ -83,7 +83,7 @@ def write(ws, note, step=None, error=None):
 
 def main(argv):
     ap = argparse.ArgumentParser(prog='report_issue.py', description=__doc__.split('\n\n')[0], allow_abbrev=False)
-    ap.add_argument('ws', type=common.named_workspace)
+    ap.add_argument('ws')
     ap.add_argument('--note', required=True)
     ap.add_argument('--step')
     ap.add_argument('--error')

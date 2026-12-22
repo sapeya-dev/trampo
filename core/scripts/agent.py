@@ -1789,11 +1789,11 @@ def approved(ws, commit, paths):
     team's copy already, so each is read as the hook reads a standing one."""
     try:
         approvers = common.listed(common.parse_yaml(prepush.at(ws, f'{commit}^', 'workspace.yaml')), 'approvers')
-        ledger, message = prepush.records(ws, commit), prepush.git(ws, 'log', '-1', '--format=%B', commit)
-        spent = prepush.cited(prepush.git(ws, 'log', '-i', '--grep=^Approved-by:', '--format=%B', f'{commit}^'))
+        ledger, [message] = prepush.records(ws, commit), prepush.messages(ws, '-1', commit).values()
+        spent = prepush.cited(prepush.messages(ws, f'{commit}^').values(), ledger)
         standing = set(ledger)
         return prepush.adopted(ws, commit, approvers, ledger, standing) or all(
-            prepush.not_covered(ws, message, p, approvers, ledger, standing, spent) is None for p in paths)
+            prepush.not_covered(ws, message, p, approvers, ledger, standing, spent, landed=True) is None for p in paths)
     except prepush.CannotTell:
         return False
 
@@ -2385,7 +2385,7 @@ def new(ws, name, kind):
 
 def main(argv=None):
     p = argparse.ArgumentParser(prog='agent.py')
-    p.add_argument('--ws', type=common.named_workspace, default='.')
+    p.add_argument('--ws', default='.')
     p.add_argument('verb', choices=('run', 'new', 'tick', 'monitor', 'release', 'review', 'reviewed', 'not-reviewed', 'wait', 'close-watch',
                                     'handover', 'pause', 'resume', 'last', 'questions', 'recover', 'estimate', 'let-go', *JUDGING))
     p.add_argument('name')

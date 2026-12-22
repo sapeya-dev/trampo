@@ -15,7 +15,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import approval
-import common
 from untrusted import state_note
 
 COLOURS = ('green', 'amber', 'red')
@@ -260,7 +259,7 @@ def main(argv=None):
     import argparse
     import sys
     p = argparse.ArgumentParser(prog='colours.py')
-    p.add_argument('--ws', type=common.named_workspace, default='.')
+    p.add_argument('--ws', default='.')
     sub = p.add_subparsers(dest='verb', required=True)
     sub.add_parser('sweep', help='grade the open items from a folder of answers; dry until colours: live: on').add_argument('--answers', required=True)
     a = sub.add_parser('set', help='write one colour: an agent only into an empty one, a person also upward')

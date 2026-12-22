@@ -13,6 +13,7 @@ and the approver is one the team's copy named before this push. A memory entry t
 date and re-check line. A person who must push past it uses git's own switch; the assistant's sessions are stopped
 from that by the gate hook, and docs/decisions.md says what stands behind both.
 """
+import ast
 import os
 import re
 import json
@@ -36,20 +37,62 @@ MARK = 'trampo pre-push'
 TRANSCRIPTS = None
 
 
+# what git hands its hooks about the place a push was run from: a path given to git is read from there
+PLACES = ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_IMPLICIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_PREFIX')
+
+
 class CannotTell(Exception):
     pass
 
 
+def own_env(ws):
+    """The environment for a git call on the workspace's repository from its top, wherever and however the push was run."""
+    env = {k: v for k, v in os.environ.items() if k not in PLACES and not k.endswith('_PATHSPECS')}
+    dot = Path(os.path.abspath(ws)) / '.git'
+    if dot.exists():
+        env.update(GIT_DIR=str(dot), GIT_WORK_TREE=str(dot.parent))
+    return {**env, 'GIT_GRAFT_FILE': os.devnull}
+
+
+def call(ws, *args, **how):
+    """One git call whose answer rests on the objects alone: no replace ref, graft, commit graph or pathspec setting counts."""
+    return subprocess.run([*common.GIT, '-c', 'core.commitGraph=false', '-C', str(ws), *args], capture_output=True, timeout=60,
+                          env=own_env(ws), **how)
+
+
 def git(ws, *args):
-    r = subprocess.run([*common.GIT, '-C', str(ws), *args], capture_output=True, text=True, timeout=60)
+    r = call(ws, *args, encoding='utf-8', errors='surrogateescape')
     if r.returncode != 0:
         raise CannotTell(f'git {" ".join(args[:2])} failed: {r.stderr.strip()[:200]}')
     return r.stdout
 
 
+def message_text(raw):
+    """A commit message as text, the same on every machine: the commit's own encoding header and git's settings are not read."""
+    try:
+        text = raw.decode('utf-8')
+    except UnicodeDecodeError:
+        text = raw.decode('latin-1')
+    return text.replace('\r\n', '\n').replace('\r', '\n')
+
+
+def messages(ws, *span):
+    """{commit: its whole message} for the commits `git rev-list` gives for this span, oldest first."""
+    commits = git(ws, 'rev-list', '--reverse', '--topo-order', *span).split()
+    held, out, at = call(ws, 'cat-file', '--batch', input='\n'.join(commits).encode()).stdout, {}, 0
+    for commit in commits:
+        body = held.find(b'\n', at) + 1
+        head = held[at:body].split()
+        if len(head) != 3 or not head[2].isdigit():
+            raise CannotTell(f'commit {commit[:10]} could not be read')
+        at = body + int(head[2]) + 1
+        out[commit] = message_text(held[body:at - 1].partition(b'\n\n')[2])
+    return out
+
+
 def at(ws, commit, rel):
     """The file as that commit holds it, or '' when it does not hold it."""
-    r = subprocess.run([*common.GIT, '-C', str(ws), 'show', f'{commit}:{rel}'], capture_output=True, text=True, timeout=60)
+    r = call(ws, 'show', f'{commit}:{rel}', encoding='utf-8')
     return r.stdout if r.returncode == 0 else ''
 
 
@@ -58,7 +101,8 @@ def records_check(ws, old, new):
     the check reaches a checkout it is refusing, and a push cannot swap the check it is judged by. A team branch that holds
     none yet is judged by the copy that ships with the core."""
     source = at(ws, old, records_check_path) or (Path(__file__).resolve().parent / 'records_check.py').read_text(encoding='utf-8')
-    r = subprocess.run([sys.executable, '-B', '-', str(ws), old, new], input=source, capture_output=True, text=True, timeout=120)
+    r = subprocess.run([sys.executable, '-I', '-B', '-', str(ws), old, new], input=source, capture_output=True, text=True, timeout=120,
+                       env=own_env(ws))
     if r.returncode not in (0, REFUSED):
         raise CannotTell(f'the records check could not run: {(r.stderr or r.stdout).strip()[-200:]}')
     return r.stdout.splitlines() if r.returncode else []
@@ -67,8 +111,8 @@ def records_check(ws, old, new):
 def records(ws, tip):
     """The approve lines in the pushed ledger, by id. Only the gate hook writes one, and each ties to a typed message."""
     found = {}
-    for name in git(ws, 'ls-tree', '-r', '--name-only', tip, '--', 'telemetry/events').split():
-        for line in at(ws, tip, name).splitlines():
+    for name in filter(None, git(ws, 'ls-tree', '-r', '-z', '--name-only', tip, '--', 'telemetry/events').split('\0')):
+        for line in git(ws, 'cat-file', 'blob', f'{tip}:{name}').splitlines():
             try:
                 e = json.loads(line)
             except ValueError:
@@ -92,44 +136,50 @@ def unproven(ws, ref, e, approvers, standing):
     return approval.proof_problem(ws, e, approvers, transcripts=TRANSCRIPTS)
 
 
-def cited(text):
-    """Every word of the Approved-by lines in these commit messages: the references among them are spent."""
-    return {word for line in TRAILER.findall(text) for word in line.split()}
+def cited(texts, ledger):
+    """The ids an Approved-by line of these messages holds in any shape, so nothing `signed` ever took is left unspent."""
+    lines = '\n'.join(line for text in texts for line in TRAILER.findall(text))
+    return {ref for ref in ledger if ref in lines}
 
 
-def not_covered(ws, message, path, approvers, ledger, standing, spent):
+def used(texts, ledger):
+    """The ids these messages cite and the yes behind each, so a copy under another id is spent with it."""
+    refs = cited(texts, ledger)
+    return refs | {approval.yes_of(ledger[ref]) for ref in refs}
+
+
+def not_covered(ws, message, path, approvers, ledger, standing, spent, landed=False):
     """Why this commit message does not carry a recorded yes for a change to this control path, or None. Each
     "Approved-by: <approver> <reference>" line names an approver of the team's copy and the id of the approve line the
     gate hook wrote when that approver typed their yes: a name and a reference a session typed itself are not enough.
-    A record stands for one commit: one another commit already cites is spent."""
+    A yes stands for one commit: one another commit already cites is spent, and so is a copy of its record."""
     label = approval.control_label(path)
     lines = TRAILER.findall(message)
     if not lines:
         return 'carries no "Approved-by: <approver> <reference>" line'
     why = None
     for line in lines:
-        named = next((a for a in approvers if line.casefold().startswith(a.casefold())), None)
-        ref = line[len(named):].split() if named else []
+        named, ref = approval.signed(line, approvers, landed) or (None, '')
         if not named:
-            why = f'its line "{shown(line, 60)}" names no approver of the team\'s copy ({", ".join(approvers) or "nobody yet"})'
-        elif not ref:
-            why = f'its "Approved-by: {named}" line carries no reference (the id of the approve line: event.py approvals)'
-        elif ref[0] not in ledger:
-            why = (f'there is no approve record {shown(ref[0], 40)} in the pushed ledger (commit the session ledger '
+            why = (f'its line "Approved-by: {shown(line, 60)}" is not an approver of the team\'s copy ({", ".join(approvers) or "nobody yet"}), '
+                   'a space and the id of the approve line, with nothing after it (event.py approvals lists the ids)')
+        elif ref not in ledger:
+            why = (f'there is no approve record {shown(ref, 40)} in the pushed ledger (commit the session ledger '
                    'telemetry/events/<sid>.jsonl that holds it)')
-        elif ref[0] in spent:
-            why = (f'approve record {ref[0][:10]} already stood for another commit: one yes covers one commit, so the '
-                   'approver is asked again for this change')
+        elif ref in spent or approval.yes_of(ledger[ref]) in spent:
+            why = (f'the yes in approve record {ref[:10]} already stood for another commit: one yes covers one commit. Either the approver '
+                   'types "Yes, I approve commit <commit>" and prepush.py adopt <workspace> <commit> is run, or they type a new yes '
+                   f'for {label}, the edit is made again under it and the commit is amended to cite that record')
         else:
-            e = ledger[ref[0]]
+            e = ledger[ref]
             if not same_name(e.get('by'), named):
-                why = f"approve record {ref[0][:10]} is {shown(e.get('by'), 40)}'s, not {named}'s"
+                why = f"approve record {ref[:10]} is {shown(e.get('by'), 40)}'s, not {named}'s"
             elif e.get('gate') != 'control file':
-                why = f"approve record {ref[0][:10]} is for {shown(e.get('gate'), 40)}, not for a control file"
+                why = f"approve record {ref[:10]} is for {shown(e.get('gate'), 40)}, not for a control file"
             elif e.get('key') != label:
-                why = f"approve record {ref[0][:10]} is for {shown(e.get('key'), 40)}, not {label}"
+                why = f"approve record {ref[:10]} is for {shown(e.get('key'), 40)}, not {label}"
             else:
-                why = unproven(ws, ref[0], e, approvers, standing)
+                why = unproven(ws, ref, e, approvers, standing)
                 if why is None:
                     return None
     return why
@@ -159,7 +209,7 @@ def control_changes(ws, commit):
     one parent is that parent's own change, judged on the parent's commits."""
     parents = git(ws, 'rev-list', '--parents', '-n', '1', commit).split()[1:]
     flags = ['-c'] if len(parents) > 1 else []
-    names = git(ws, 'diff-tree', '--no-commit-id', '--name-only', '-r', *flags, commit).splitlines()
+    names = git(ws, 'diff-tree', '--ignore-submodules=none', '--no-commit-id', '--name-only', '-r', *flags, commit).splitlines()
     return [p for p in names if approval.is_control(p)]
 
 
@@ -179,12 +229,17 @@ def problems(ws, old, new):
         if ref not in standing and e.get('gate') in ('control file', ADOPTED) and e.get('via') == 'typed':
             why = unproven(ws, ref, e, approvers, standing)
             if why:
-                out.append(f'approve record {ref[:10]} is new to the team\'s copy and {why}. It is pushed from the machine where '
-                           'the yes was typed')
-    spent = cited(git(ws, 'log', '-i', '--grep=^Approved-by:', '--format=%B', old))
-    for commit in git(ws, 'rev-list', '--reverse', f'{old}..{new}').split():
+                then = ('It is pushed from the machine where the yes was typed' if approval.ELSEWHERE in why else
+                        'A person takes its line out of the ledger, and the approver types the yes again')
+                out.append(f'approve record {ref[:10]} is new to the team\'s copy and {why}. {then}')
+    if git(ws, 'rev-parse', '--is-shallow-repository').strip() != 'false':
+        out.append('this clone holds only part of the history, and which yes was already used is read from all of it: run '
+                   'git fetch --unshallow origin, then push again')
+    spent = used(messages(ws, old).values(), {**ledger, **before})
+    out += [f'this push removes or changes approve record {ref[:10]}, which a commit on the team branch cites: a used yes stays '
+            'in the ledger as it was, so put its line back' for ref, e in before.items() if ref in spent and ledger.get(ref) != e]
+    for commit, message in messages(ws, f'{old}..{new}').items():
         merge = len(git(ws, 'rev-list', '--parents', '-n', '1', commit).split()) > 2
-        message = git(ws, 'log', '-1', '--format=%B', commit)
         for path in control_changes(ws, commit):
             why = not_covered(ws, message, path, approvers, ledger, standing, spent)
             if why and adopted(ws, commit, approvers, ledger, standing):
@@ -193,11 +248,11 @@ def problems(ws, old, new):
                 out.append(f'{"merge commit" if merge else "commit"} {commit[:10]} changes {shown(path, 80)}, a control file, and {why}')
             else:
                 covered.add(path)
-        spent |= cited(message)
-    for path in git(ws, 'diff', '--name-only', old, new).splitlines():
+        spent |= used([message], ledger)
+    for path in git(ws, 'diff-tree', '--ignore-submodules=none', '-r', '--name-only', old, new).splitlines():
         if approval.is_control(path) and path not in covered and not any(path in o for o in out):
             out.append(f'this push changes {shown(path, 80)}, a control file, and no commit in it carries a recorded yes for it')
-    for rel in git(ws, 'diff', '--name-only', old, new, '--', 'memory').splitlines():
+    for rel in git(ws, 'diff-tree', '-r', '--name-only', old, new, '--', 'memory').splitlines():
         if not rel.endswith('.md'):
             continue
         before = set(doctor.unstamped_claims(at(ws, old, rel)))
@@ -421,6 +476,24 @@ def install(ws, transcripts=None, kept=None):
     return hooks_dir(ws) / 'pre-push'
 
 
+RUNS_FOR = re.compile(r"""^sys\.exit\(prepush\.main\(\['run', ('[^\n]*'|"[^\n]*"), \*sys\.argv""", re.M)
+
+
+def held_by(ws):
+    """Another workspace whose push check is in place in this repository and stays there, or None."""
+    try:
+        named = RUNS_FOR.search((hooks_dir(ws) / 'pre-push').read_text(encoding='utf-8', errors='replace'))
+    except OSError:
+        return None
+    held = Path(ast.literal_eval(named[1])) if named else None
+    if not held or not (held / 'workspace.yaml').is_file() or os.path.samefile(held, ws):
+        return None
+    dot = Path(ws) / '.git'
+    # the push check reads the workspace.yaml at the top of the team's copy, and a planted folder is never that one
+    top = dot.is_dir() and not dot.is_symlink()
+    return None if top and at(ws, common.team_ref(ws), 'workspace.yaml') else held
+
+
 def ours(ws):
     """Whether git is running this hook for the workspace's own repository. With one hooks folder set for the whole
     machine, every repository runs it, and the others are none of its business."""
@@ -432,7 +505,7 @@ def ours(ws):
         if here.returncode != 0:
             raise CannotTell('it was not run from inside a repository')
         here_dir = Path(here.stdout.strip())
-    return here_dir == common_git_dir(ws)
+    return os.path.samefile(here_dir, common_git_dir(ws))
 
 
 def then(ws, name, args, text=None):
@@ -459,8 +532,9 @@ def message(ws, args):
             if dot.is_dir() and not dot.is_symlink():
                 replay = any((dot / n).exists() for n in ('CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge'))
             else:
-                replay = any(Path(git(ws, 'rev-parse', '--git-path', n).strip()).exists()
-                             for n in ('CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge'))
+                paths = subprocess.run(['git', 'rev-parse', *(a for n in ('CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge')
+                                                             for a in ('--git-path', n))], capture_output=True, text=True)
+                replay = any(Path(p).exists() for p in paths.stdout.splitlines())
             body = subprocess.run(['git', 'stripspace', '--strip-comments'], input=Path(args[0]).read_text(encoding='utf-8'),
                                   capture_output=True, text=True).stdout.strip() if not replay else ''
             if not replay and body:

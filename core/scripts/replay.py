@@ -15,7 +15,6 @@ import subprocess
 import sys
 
 import claims
-import common
 import outward
 from untrusted import shown
 
@@ -125,7 +124,7 @@ def block_of(ws, item):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog='replay.py')
-    ap.add_argument('--ws', type=common.named_workspace, required=True)
+    ap.add_argument('--ws', required=True)
     sub = ap.add_subparsers(dest='cmd', required=True)
     left = sub.add_parser('leftovers')
     left.add_argument('item')
