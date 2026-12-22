@@ -964,6 +964,7 @@ def sid(n):
 
 
 OPUS = 'claude-opus-5-6'
+claims_stamp = claims.stamp
 ORDERS = int(os.environ.get('ORDERS', 15))
 
 
@@ -1510,16 +1511,14 @@ class DeadWorker(DispatchWorld):
             f.unlink()
         self.printed(self.refused('cannot be told', 'this machine did not dispatch it', without=['"parked"']), 'gone')
         self.park(self.refused('its worker is gone'))
-        self.assertEqual(self.asked, 0)
         self.go()
 
     def test_an_item_parked_for_days_whose_session_left_the_list_is_dispatched_with_what_was_checked(self):
         self.coding(1)
         self.rows = []
-        self.to('parked')
+        self.park(self.refused(f"its worker has ended: session {sid(1)} is no longer in this machine's session list"))
         self.aged(5 * 86400, *common.binding_files())
         self.aged(5 * 86400 - 60, self.mark(1))
-        self.printed(self.refused('cannot be told', f"session {sid(1)} is no longer in this machine's session list"), 'gone')
         self.go()
         self.assertIn('A worker before you may have left work', (self.ws / 'sessions/export/workers/W-1.goal').read_text())
 
@@ -1558,13 +1557,13 @@ class DeadWorker(DispatchWorld):
             self.listed((2, 'failed'))
             self.unchecked(f'session {sid(1)} ran under another runtime folder', '/one')
 
-    def test_a_worker_that_left_the_list_is_never_called_ended_for_another_that_did(self):
+    def test_workers_that_ended_and_left_a_list_that_was_read_are_replaced_and_an_unread_list_still_asks(self):
         self.coding(1, 2)
         self.listed((1, 'failed'))
-        gone = f"session {sid(2)} is no longer in this machine's session list"
-        self.assertNotIn('has ended', self.cmd('state'))
-        self.printed(self.refused('cannot be told', gone, without=['has ended', '"parked"']), 'gone')
-        self.park(self.refused('its worker is gone'))
+        self.rows, whole = None, self.rows
+        self.refused('cannot be told', without=['"parked"'])
+        self.rows = whole
+        self.park(self.refused(f'lists session {sid(1)} as failed'))
         self.go()
 
     def test_a_worker_of_another_workspace_with_the_same_item_id_holds_nothing_and_is_never_offered_to_be_stopped(self):
@@ -1597,7 +1596,8 @@ class DeadWorker(DispatchWorld):
                 os.environ.pop('CLAUDE_CONFIG_DIR')
                 if asks is not None:
                     os.environ['CLAUDE_CONFIG_DIR'] = asks and str(home / asks)
-                self.refused("no longer in this machine's session list")
+                self.go()
+                self.aged(60, *common.binding_files())
 
     def test_a_first_worker_that_ended_says_nothing_of_the_second(self):
         self.coding(1)
@@ -1772,13 +1772,93 @@ class DeadWorker(DispatchWorld):
                     said = self.refused('cannot be told', f'the session {sid(n)} in its worker cell {why}', without=['"parked"'])
                     self.assertNotIn('Sessions started since then', said)
 
-    def test_a_live_session_two_worker_cells_name_still_holds_the_item(self):
+    def test_a_live_session_two_worker_cells_name_is_never_offered_to_be_stopped_and_the_wrong_cell_is_cleared(self):
+        for phase in ('Coding', 'parked', 'Open'):
+            self.coding()
+            self.to(phase)
+            for item in ('W-1', 'W-3'):
+                self.write({'op': 'item', 'item': item, 'set': {'worker': sid(1)}})
+            self.listed(self.unseen(1))
+            said = self.refused('the worker cell of W-3 names it too', without=['"gone"', '"parked"', 'claude stop'])
+            self.assertNotIn('claude stop', self.cell('gone', status=1) + self.cmd('state', 'W-1'))
+            self.printed(said, 'worker": "')
+            self.assertEqual([run.Run(self.ws, 'export').ledger()[i]['worker'] for i in ('W-1', 'W-3')], ['', sid(1)])
+            self.printed(self.refused('cannot be told'), 'gone')
+            if phase == 'Coding':
+                self.park(self.refused())
+            self.go()
+            self.cell('gone')
+            self.to('parked')
+
+    def test_a_marked_worker_another_cell_names_is_kept_and_only_that_cell_is_cleared(self):
+        self.coding(1)
+        self.write({'op': 'item', 'item': 'W-3', 'set': {'worker': sid(1)}})
+        self.listed((1, 'working'))
+        self.printed(self.refused('names it too', without=['claude stop']), 'worker": "')
+        self.held_until(self.stop, 'Send it back to that worker')
+
+    def test_a_live_session_only_the_cell_names_comes_with_the_command_that_clears_the_cell(self):
         self.coding()
-        for item in ('W-1', 'W-2'):
-            self.write({'op': 'item', 'item': item, 'set': {'worker': sid(1)}})
+        self.cell(sid(1))
         self.listed(self.unseen(1))
-        self.refused(f'lists session {sid(1)} as working', 'the worker cell of W-2 names it too', without=['"gone"', '"parked"'])
-        self.assertIn('has a worker', self.cell('gone', status=1))
+        self.printed(self.refused('only its worker cell says that'), 'worker": "')
+        self.refused('cannot be told', 'no session of it was seen')
+
+    def test_a_commit_git_could_not_make_is_reported(self):
+        lock = Path(testenv.sh(self.ws, 'git', 'rev-parse', '--absolute-git-dir')) / 'index.lock'
+        for value in ('a', 'a'):
+            lock.write_text('')
+            self.assertIn('the commit was refused', self.write({'op': 'item', 'item': 'W-1', 'set': {'next': value}}, status=1))
+            lock.unlink()
+        for _ in range(2):
+            self.write({'op': 'item', 'item': 'W-1', 'set': {'next': 'a'}})
+        self.assertEqual(testenv.sh(self.ws, 'git', 'status', '--short', '--', 'sessions/export/run-ledger.md'), '')
+
+    def away(self, key='app', at=None):
+        """Another copy of the workspace claims a work area for W-1, as it does for a worker of its own."""
+        with mock.patch.object(claims, 'copy_of', lambda ws: 'another-copy'), mock.patch.object(claims, 'stamp', lambda: at or claims_stamp()):
+            self.assertIsNone(claims.take(self.ws, 'area', key, 'W-1', 'run export'))
+
+    def test_the_word_that_a_worker_is_gone_covers_no_claim_made_after_it(self):
+        self.go()
+        self.away('before', '2026-01-05T10:00:00Z')
+        self.cell('gone')
+        self.assertIn('its worker is gone', run.worker_next(run.Run(self.ws, 'export'), 'W-1', *self.fate()))
+        self.away('after')
+        for phase in ('Coding', 'parked'):
+            self.to(phase)
+            self.refused('another copy of the workspace holds a claim', without=['"parked"'])
+
+    def fate(self):
+        return run.worker_fate(run.Run(self.ws, 'export'), 'W-1', runtime.listing)
+
+    def test_a_used_start_line_is_refused_whatever_else_cannot_be_checked(self):
+        for n, config in ((1, None), (2, '/two')):
+            self.listed()
+            line = next(l for l in self.go().splitlines() if l.startswith('( cd '))
+            self.away(f'app{n}')
+            self.assertIsNone(run.start_why(self.ws, line))
+            with mock.patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': config} if config else {}):
+                self.prompt(n)
+            self.assertIn('then dispatch W-1 again', run.start_why(self.ws, line))
+            time.sleep(1)
+            self.cell('gone')
+
+    def test_an_item_closed_before_it_reached_coding_still_asks_for_the_worker_it_was_dispatched_to(self):
+        self.go()
+        self.listed(self.unseen(1))
+        self.to('Abandoned')
+        self.to('Open')
+        self.assertIsNone(run.last_dispatch(self.ws, 'W-1'))
+        self.printed(self.refused('cannot be told', sid(1)), 'gone')
+        self.go()
+
+    def test_a_name_with_a_bar_in_it_keeps_the_items_row(self):
+        self.go()
+        testenv.sh(self.ws, 'git', 'config', 'user.name', 'A | `B`')
+        self.cell('gone')
+        self.assertRegex(run.Run(self.ws, 'export').ledger()['W-1']['worker'], r"^gone \S+ by A / 'B'$")
+        self.go()
 
     def test_nobody_says_a_worker_is_gone_while_its_session_is_seen_and_no_worker_says_it(self):
         self.coding(1)
@@ -1822,7 +1902,13 @@ class DeadWorker(DispatchWorld):
 
     def order(self, rnd):
         """One random order. `mine` are the item's real sessions, `line` a printed start line nobody has typed yet."""
-        listed, mine, line = [self.unseen(900, 'done'), self.unseen(901)], [], None
+        listed, mine, line, away = [self.unseen(900, 'done'), self.unseen(901)], [], None, False
+        (self.ws / 'sessions/export/phase-log.md').write_text('# Phase log: export\n\n')
+        shutil.rmtree(self.mark(1).parent, ignore_errors=True)
+        run.unbind(self.ws, 'export', 'W-1')
+        shutil.rmtree(self.ws / 'sessions/export/workers', ignore_errors=True)
+        self.cell('')
+        self.write({'op': 'item', 'item': 'W-3', 'set': {'worker': sid(901)}})
         numbers = itertools.count(1000 + rnd.randrange(10 ** 6) * 100)
 
         def live():
@@ -1858,38 +1944,51 @@ class DeadWorker(DispatchWorld):
                     sys.stdin = old
         trail = []
         for _ in range(rnd.randrange(4, 14)):
-            step = rnd.choice(('dispatch', 'dispatch', 'start', 'start', 'end', 'phase', 'cell', 'list', 'gone'))
+            step = rnd.choice(('dispatch', 'dispatch', 'start', 'start', 'end', 'phase', 'cell', 'list', 'gone', 'gone', 'claim', 'reopen', 'reopen'))
             trail.append(step)
             self.rows = listed
             if step == 'dispatch':
-                passed, _ = dispatch()
-                self.assertFalse(passed and live(), trail)
-                line = passed or line
+                passed, said = dispatch()
+                self.assertFalse(passed and (live() or away), trail)
+                line = next(l for l in said.splitlines() if l.startswith('( cd ')) if passed else line
             elif step == 'start' and line:
-                if run.worker_fate(run.Run(self.ws, 'export'), 'W-1', lambda: ([], ''))[0] not in ('left', 'gone'):
+                if run.start_why(self.ws, line) is None:
                     start()
                 line = None
             elif step == 'end':
                 end()
+                away = False
+            elif step == 'claim' and not live() and not line:
+                self.away(f'app{next(numbers)}')
+                away = True
+            elif step == 'reopen':
+                self.to('Abandoned')
+                self.to('Open')
             elif step == 'phase':
                 self.to(rnd.choice(('Coding', 'Local checks', 'parked', 'Open')))
             elif step == 'cell':
-                self.cell(rnd.choice(('', 'free name', sid(5), sid(5)[:8], *(r['sessionId'] for r in mine[-2:]))))
+                self.cell(rnd.choice(('', 'free name', sid(5), sid(901), sid(901)[:8], *(r['sessionId'] for r in mine[-2:]))))
             elif step == 'list':
                 self.rows = None
-                self.assertFalse(dispatch()[0] and live(), trail)
-            elif step == 'gone' and not live():
-                self.cell('gone')
+                passed, _ = dispatch()
+                self.assertFalse(passed and (live() or away), trail)
+                line = None if passed else line
+            elif step == 'gone' and not live() and not away:
+                typed(run.cell_command(run.Run(self.ws, 'export'), 'W-1', 'gone').strip('`'))
         self.rows = listed
+        if 'claim' in trail:
+            time.sleep(1)
         for _ in range(6):
             passed, said = dispatch()
-            self.assertFalse(passed and live(), trail)
+            self.assertFalse(passed and (live() or away), trail)
             if passed:
                 return start()
             end()
-            commands = {w: next((c for c in re.findall(r'`([^`]+)`', said) if f'"{w}"' in c), None) for w in ('parked', 'gone')}
-            if commands['parked'] or commands['gone']:
-                self.assertEqual(typed(commands['parked'] or commands['gone']), 0, (trail, said))
+            away = False
+            commands = {w: next((c for c in re.findall(r'`([^`]+)`', said) if f'"{w}"' in c), None) for w in ('parked', 'gone', 'worker": "')}
+            command = next(filter(None, commands.values()), None)
+            if command:
+                self.assertEqual(typed(command), 0, (trail, said))
         self.fail(f'stuck after {trail}: {said}')
 
     def test_the_run_mode_says_to_look_for_a_worker_that_ended_without_a_word(self):
