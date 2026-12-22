@@ -101,11 +101,21 @@ Every commit in the push is read, the first commit of a merged branch included, 
 deletion, a rename, a file mode, a link or a submodule in place of a file or of a whole control folder. A name counts in
 any letter case and with any characters in it. After a push the check allows, each control file reads as the team last
 shared it, or as an approver said yes to in a commit that already had the team's last change to that file in its history.
-A file whose name differs only in letter case from a control file is an exception on a disk that ignores case (#234).
+Names that differ only in the case of the letters a to z count as one file here, since a clone on a disk that ignores case
+holds only one of them. What is left: names that such a disk takes for one by any other letter (`É` and `é`, or the long
+`ſ` and `s`) each count as a file of their own, so an approved change to one can come in beside a later change to the
+other. And when the team's copy already holds two spellings, a change to one needs a yes and says nothing about the other,
+so after an approved deletion of one, such a clone reads the other in its place.
 So a merge needs its own yes when its version is in no parent, or when it replaces what the team reads now by a version
 written without it: an approver the team removed doesn't come back through an edit approved on a branch that had not seen
 the removal. A merge needs none for bringing in approved changes, or for settling a conflict with the team's version,
 also when the team changes the file again before the push.
+
+A branch whose name differs from the team branch only in letter case, any letter's, or in how an accent is stored may
+be the same branch to the remote, and the check can't see the remote's disk. A push that creates or deletes such a
+branch is refused. One that updates it is checked as a push to the team branch, against the team's copy as this clone
+last fetched it. So once the team changes a control file, that branch has to take the team branch in before its next
+push, and it can still undo a control-file change that the clone has not fetched.
 
 Known limits: a copy that reached the team branch before this rule, or past the hook, with another time or none cannot
 be told from a second message.
