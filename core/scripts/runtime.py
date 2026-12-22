@@ -27,6 +27,8 @@ LIVE = ('busy', 'idle', 'waiting', 'blocked')
 ENDED = ('done', 'stopped', 'exited', 'failed', 'errored', 'killed')
 RUNNING = ('working', *LIVE)
 PREFIX = re.compile(r'[0-9a-f]{8,}')
+FULL = re.compile(r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}')
+OPEN = 'a person has its session open'
 
 
 def of(cfg):
@@ -119,17 +121,22 @@ def named(row, ident):
                for x in (row['session'], row['id']) if x)
 
 
+def is_id(ident):
+    """Whether what a start recorded has the shape of a session's id, full or short: a launcher may have printed any word."""
+    return bool(FULL.fullmatch(str(ident or '')) or PREFIX.fullmatch(str(ident or '')))
+
+
 def may_act(rows, ident):
     """(yes, no or unsure, why) to an agent acting on the session its recorded start names; a person's row settles it."""
-    ident = str(ident or '')
-    if rows is None or not ident:
-        return 'unsure', 'the session list was not read' if rows is None else 'no session was recorded for its worker'
+    if rows is None or not is_id(ident):
+        return 'unsure', 'the session list was not read' if rows is None else 'no session id was recorded for its worker'
     ids = {r['session'] for r in rows if named(r, ident)}
     found = [r for r in rows if r['session'] in ids]
     if any(r['who'] == 'person' for r in found):
-        return 'no', 'a person has its session open'
+        return 'no', OPEN
     if not found:
-        return 'yes', ''
+        # a short word may be a commit's or a build's, so only a full id proves its session gone
+        return ('yes', '') if FULL.fullmatch(ident) else ('unsure', 'only a short id was recorded and no listed session has it')
     row = found[0]
     if len(found) > 1:
         return 'unsure', 'its recorded session has several rows in the session list'

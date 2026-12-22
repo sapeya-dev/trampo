@@ -125,6 +125,9 @@ class Adapter(StandIn):
                 ('no', [person(1)], full(1)), ('no', [person(1)], full(1)[:8]), ('no', [worker(1, 'failed'), person(1)], full(1)),
                 ('no', [worker(1, 'failed'), person(1)], full(1)[:8]), ('no', [person(1), {**worker(1, 'done'), 'kind': 'cloud'}], full(1)),
                 ('no', [cleared, person(1)], full(1)[:8]), ('no', [cleared, person(8)], full(1)),
+                ('yes', [worker(1, 'failed')], full(1)[:8]), ('unsure', [person(9)], full(1)[:8]), ('unsure', [], 'deadbeef01'),
+                ('unsure', [person(9)], 'launched'), ('unsure', [person(9)], ''), ('unsure', [person(1)], f' {full(1)}'),
+                ('unsure', [], full(1).upper().replace('A1', 'B2')), ('unsure', [], 7),
                 ('unsure', [worker(1, 'done'), worker(1, 'failed')], full(1)), ('unsure', [worker(1, 'paused')], full(1)),
                 ('unsure', [{**worker(1, 'done'), 'kind': 'cloud'}], full(1)), ('unsure', [{**worker(1, 'done'), 'kind': None}], full(1)),
                 ('unsure', [worker(1, 'failed', pid=3)], full(1)), ('unsure', [cleared], full(1)), ('unsure', [worker(1, 'done')], None)):
@@ -458,7 +461,7 @@ class PersonsSession(RecoveryWorld):
         with mock.patch.object(runtime, 'sessions', listed):
             notes = self.recover()[1]
         self.assertEqual(len(self.launched.read_text().splitlines()), 1)
-        self.assertTrue(any('was not replaced' in n for n in notes), notes)
+        self.assertTrue(any('was not resumed' in n for n in notes), notes)
         self.assertIn(self.a, agent.load(self.bot, 'card-agent', 'pool'))
 
     def test_a_tick_stops_no_session_a_person_has_at_a_permission_prompt(self):
@@ -481,8 +484,8 @@ class PersonsSession(RecoveryWorld):
         cfg = agent.spec(self.bot, 'card-agent')
         agent.let_go(self.bot, 'card-agent', cfg, [item], time.time())
         self.assertFalse((self.top / 'ended').exists())
-        self.raw(person(9))
-        agent.let_go(self.bot, 'card-agent', cfg, [item], time.time())
+        self.raw(worker(1, 'done'), person(9))
+        agent.let_go(self.bot, 'card-agent', cfg, [], time.time())
         self.assertEqual((self.top / 'ended').read_text().split(), [item])
 
     def test_no_new_worker_starts_on_an_item_whose_last_session_a_person_has_open(self):
@@ -494,6 +497,109 @@ class PersonsSession(RecoveryWorld):
         self.assertFalse(ok)
         self.assertIn('a person has its session open', why)
         self.assertEqual(len(self.sent()), sent)
+
+    def test_a_launcher_that_prints_no_session_id_gets_no_second_worker_beside_a_persons_session(self):
+        (self.top / 'prints').write_text('launched\n')
+        claims.release(self.bot, holder='agent card-agent')
+        self.assertEqual(self.tick(), 'launched')
+        item, sent = self.items[0], len(self.sent())
+        self.assertNotIn('launched', [r.get('session') for _, r in claims.shared(self.bot)])
+        self.raw(person(9))
+        for old in ('launched', None, ' ', 'deadbeef'):
+            agent.mark(self.bot, 'card-agent', 'sessions', json.dumps({item: {'session': old}}))
+            agent.mark(self.bot, 'card-agent', 'opened', json.dumps({item: old} if old else {}))
+            for controller in (f'c{old}', f'c{old}'):
+                notes = self.recover(controller=controller)[1]
+                self.assertTrue(any('let-go command' in n for n in notes), (old, notes))
+        self.assertEqual(len(self.sent()), sent)
+        self.assertIn(item, agent.load(self.bot, 'card-agent', 'pool'))
+        self.raw(worker(9, 'working'))
+        self.recover(controller='cdeadbeef')
+        self.assertIn(item, agent.load(self.bot, 'card-agent', 'pool'))
+        agent.mark(self.bot, 'card-agent', 'opened', '{}')
+        agent.mark(self.bot, 'card-agent', 'sessions', '{}')
+        self.recover(controller='new')
+        self.assertNotIn(item, agent.load(self.bot, 'card-agent', 'pool'))
+
+    def test_a_worker_held_back_from_recovery_is_tried_again_at_the_next_tick(self):
+        self.opened(self.a)
+        self.raw(worker(1, 'failed'), person(1))
+        self.recover()
+        self.raw(worker(1, 'failed'))
+        self.assertEqual(self.recover()[0], 'recovered')
+        self.assertIn(f'resume={full(1)}', self.launched.read_text())
+        self.assertEqual(self.recover()[0], 'already-recovered')
+
+    def test_a_stop_held_back_by_one_unread_list_runs_at_the_next_tick(self):
+        self.stopper()
+        item = self.start_one()
+        self.raw(worker(1, 'working'))
+        (self.fake / 'unreadable').write_text('')
+        with mock.patch.object(agent, 'slot_rows', lambda ws, slot, verb, *a: []):
+            agent.tick(self.bot, 'card-agent')
+            self.assertFalse((self.top / 'ended').exists())
+            (self.fake / 'unreadable').unlink()
+            agent.tick(self.bot, 'card-agent')
+            agent.tick(self.bot, 'card-agent')
+        self.assertEqual((self.top / 'ended').read_text().split(), [item])
+
+    def test_a_worker_whose_prompt_was_answered_before_the_stop_works_on(self):
+        item, real = self.start_one(), runtime.log
+        self.raw(worker(1, 'waiting'))
+
+        def log(*a):
+            self.raw(worker(1, 'working'))
+            return real(*a)
+        with mock.patch.object(runtime, 'log', log):
+            agent.tick(self.bot, 'card-agent')
+        self.assertEqual(self.stopped(), [])
+        self.assertIn(item, agent.load(self.bot, 'card-agent', 'pool'))
+
+    def test_a_resume_that_reports_failure_while_its_session_works_starts_no_second_worker(self):
+        self.opened(self.a)
+        (self.top / 'resume-fails').write_text('')
+        self.raw(worker(1, 'failed'))
+        real = runtime.sessions
+
+        def listed(rt='claude'):
+            if self.launched.exists():
+                self.raw(worker(1, 'working'))
+            return real(rt)
+        with mock.patch.object(runtime, 'sessions', listed):
+            self.recover()
+        self.assertEqual(len(self.launched.read_text().splitlines()), 1)
+        self.assertIn(self.a, agent.load(self.bot, 'card-agent', 'pool'))
+
+    def test_the_let_go_command_settles_a_cleared_session_and_the_items_next_worker_starts(self):
+        item = self.start_one()
+        self.raw({**worker(1, 'working'), 'sessionId': full(8)})
+        self.assertIn('let-go command', ' '.join(self.recover()[1]))
+        research = ' '.join(n.get('research', '') for f in agent.kept(self.bot).glob('agent-*.notices') for n in json.loads(f.read_text()).values())
+        self.assertIn(f'let-go card-agent {item}', research)
+        self.raw(person(1))
+        self.assertEqual(agent.main(['--ws', str(self.bot), 'let-go', 'card-agent', item]), 1)
+        self.raw({**worker(1, 'working'), 'sessionId': full(8)})
+        sent = self.sent().count(item)
+        self.assertEqual(agent.main(['--ws', str(self.bot), 'let-go', 'card-agent', item]), 0)
+        self.assertEqual(self.tick(), 'launched')
+        self.assertEqual((self.sent().count(item), self.stopped()), (sent + 1, []))
+
+    def test_the_recorded_start_of_a_done_item_is_forgotten(self):
+        item = self.start_one()
+        self.tick()
+        self.assertIn(item, agent.load(self.bot, 'card-agent', 'opened'))
+        run.slot_rows(self.lead, 'tracker', 'move', item, 'done')
+        self.tick()
+        self.assertNotIn(item, agent.load(self.bot, 'card-agent', 'opened'))
+
+    def test_a_gone_holders_claim_stays_when_a_person_opens_its_session_before_the_release(self):
+        rec = {'kind': 'env', 'key': 'staging', 'item': self.a, 'copy': claims.copy_of(self.bot), 'session': full(1)}
+        self.raw(worker(1, 'failed'))
+        rows = runtime.sessions()[0]
+        self.raw(worker(1, 'failed'), person(1))
+        with mock.patch.object(claims, 'shared', lambda ws: [('x.json', rec)]), mock.patch.object(claims, 'drop') as drop:
+            self.assertEqual(outward.free_gone(self.bot, rows)[0], [])
+        drop.assert_not_called()
 
     def test_a_claim_is_not_released_while_a_person_has_its_holders_session_open(self):
         rec = {'kind': 'env', 'key': 'staging', 'item': self.a, 'copy': claims.copy_of(self.bot), 'session': full(1)}
@@ -512,7 +618,7 @@ class AnyList(StandIn):
         self.yaml = self.bot / 'agents/card-agent.yaml'
         self.yaml.write_text(self.yaml.read_text() + 'stop: agents/launch.sh\n')
         self.reads, self.last, self.acts = [], [], []
-        self.recorded = {self.items[0]: full(1), self.items[1]: full(2)[:8]}
+        self.recorded = {self.items[0]: full(1), self.items[1]: full(2)}
 
         def call(verb, *args):
             if verb == 'agents':
@@ -535,8 +641,6 @@ class AnyList(StandIn):
             patch = mock.patch.object(where, name, what)
             patch.start()
             self.addCleanup(patch.stop)
-        self.held = [(f'{n}.json', {'kind': 'env', 'key': f'e{n}', 'item': i, 'copy': 'here', 'session': s})
-                     for n, (i, s) in enumerate(self.recorded.items())]
 
     def dropped(self, ws, names, message):
         self.acts += [('release', rec['session'], self.last) for name, rec in self.held if name in names]
@@ -556,6 +660,8 @@ class AnyList(StandIn):
 
     def run_one(self, reads):
         self.reads, self.acts, now = list(reads), [], time.time()
+        self.held = [(f'{n}.json', {'kind': 'env', 'key': f'e{n}', 'item': i, 'copy': 'here', 'session': s})
+                     for n, (i, s) in enumerate(self.recorded.items())]
         for f in agent.kept(self.bot).glob('agent-*'):
             f.unlink()
         for suffix, value in (('pool', dict.fromkeys(self.recorded, agent.stamp(now))), ('opened', self.recorded),
@@ -575,15 +681,31 @@ class AnyList(StandIn):
         return part, [(verb, session) for verb, session, _ in self.acts]
 
     def test_no_act_names_a_session_that_has_a_persons_row_or_that_no_start_recorded(self):
-        self.rnd, done = random.Random(211), 0
+        self.rnd, done, acted = random.Random(211), 0, set()
         for _ in range(self.CASES):
-            self.run_one([[self.some_row(False) for _ in range(self.rnd.randint(0, 4))] for _ in range(self.rnd.randint(1, 4))])
+            self.recorded = {i: self.rnd.choice((full(n), full(n), full(n)[:8], 'launched', '', ' ', 'deadbeef', f' {full(n)}'))
+                             for n, i in enumerate(self.items[:2], 1)}
+            first = [self.some_row(False) for _ in range(self.rnd.randint(0, 4))] if self.rnd.random() < .4 else [
+                *(worker(n, self.rnd.choice(('waiting', 'failed'))) for n in (1, 2)), *(person(n) for n in (1, 2, 9) if self.rnd.random() < .3)]
+            reads = [first] + [[{**r, 'state': self.rnd.choice(('working', 'waiting', 'failed', 'done'))} if 'state' in r and self.rnd.random() < .5
+                                else r for r in first] if self.rnd.random() < .5 else
+                               [self.some_row(False) for _ in range(self.rnd.randint(0, 4))] for _ in range(self.rnd.randint(0, 3))]
+            part, acts = self.run_one(reads)
+            acted |= {part} if acts else set()
             for verb, session, rows in self.acts:
                 done += 1
-                self.assertTrue(any(session.startswith(s[:8]) for s in self.recorded.values()), (verb, session, rows))
                 people = [r['sessionId'] for r in rows if r.get('kind') == 'interactive']
+                if not runtime.is_id(session):
+                    self.assertFalse([r for r in rows if r.get('kind') != 'background'], (verb, session, rows))
+                    continue
+                self.assertTrue(any(session.startswith(s[:8]) for s in self.recorded.values() if s.strip()), (verb, session, rows))
                 self.assertFalse([p for p in people if p.startswith(session[:8])], (verb, session, rows))
-        self.assertGreater(done, self.CASES // 4)
+                if len(session) < 36:
+                    self.assertTrue([r for r in rows if session in (r.get('id'), str(r.get('sessionId'))[:8])], (verb, session, rows))
+                if part == 1 and verb == 'stop':
+                    self.assertEqual([r['state'] for r in rows if r.get('sessionId') == session], ['waiting'])
+        self.assertGreater(done, self.CASES // 5)
+        self.assertEqual(acted, set(range(5)))
 
     def test_with_no_person_in_the_list_each_reader_answers_as_it_did_before(self):
         self.rnd = random.Random(212)
