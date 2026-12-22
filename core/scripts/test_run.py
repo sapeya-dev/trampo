@@ -1928,9 +1928,11 @@ class DeadWorker(DispatchWorld):
         self.assertNotIn('`rm', said)
         self.ends_with(said)
 
-    def test_two_clones_see_each_others_claims_and_the_ports_of_a_dead_one_are_free_again(self):
-        self.team('run:\n  ports: 20000-20009\n')
+    def clones(self, ports=''):
+        """This workspace parked and shared through an origin, with a second clone of it."""
+        self.team(f'run:\n  ports: {ports}\n' if ports else '')
         self.coding()
+        self.to('parked')
         self.listed()
         origin, other = Path(self.tmp.name) / 'origin.git', Path(self.tmp.name) / 'other'
         testenv.sh(self.ws, 'git', 'add', '-A')
@@ -1941,15 +1943,136 @@ class DeadWorker(DispatchWorld):
         testenv.sh(self.ws, 'git', 'clone', '-q', str(origin), str(other))
         for key, value in (('user.name', 'Tin Agent'), ('user.email', 'test@example.invalid')):
             testenv.sh(other, 'git', 'config', key, value)
-        claims.release(self.ws, item='W-1')
-        self.assertTrue(claims.level(self.ws))
+        return other
+
+    def commit(self, ws, name, text):
+        (ws / name).parent.mkdir(parents=True, exist_ok=True)
+        (ws / name).write_text(text)
+        testenv.sh(ws, 'git', 'add', '-f', name)
+        testenv.sh(ws, 'git', 'commit', '-q', '-m', name)
+
+    def replay(self):
+        return self.ws / '.git/trampo-sync'
+
+    def changes(self, ws):
+        """What a live worker's copy can do to its claim while this one dispatches."""
+        def take(key):
+            self.assertIsNone(claims.take(ws, 'area', key, 'W-1', 'run export'))
+
+        def retake():
+            claims.release(ws, item='W-1')
+            take('app')
+        return {'renewed': lambda: claims.update(ws, 'area', 'app', 'W-1', session=sid(8)), 'retaken': retake,
+                'added': lambda: take('late')}
+
+    def meanwhile(self, change):
+        real = run.credentials_unproven
+
+        def probes(ws):
+            change()
+            return real(ws)
+        return mock.patch.object(run, 'credentials_unproven', probes)
+
+    def test_two_clones_see_each_others_claims_and_the_ports_of_a_dead_one_are_free_again(self):
+        other = self.clones('20000-20009')
         self.printed(self.refused('cannot be told', without=['holds a claim']), 'gone')
-        self.to('parked')
         self.assertEqual(claims.ports(other, 'W-1', 'run export'), (20000, 20009))
         said = self.refused('ports 20000', claims.copy_of(other))
         self.ends_with(said, ('ports', '20000'))
         self.assertTrue(claims.level(other))
         self.assertEqual({r['copy'] for _, r in claims.shared(other)}, {claims.copy_of(self.ws)})
+
+    def test_a_claim_that_changes_in_another_clone_while_dispatch_runs_starts_nothing_and_stays(self):
+        other = self.clones()
+        real = common.git
+
+        def at_the_push(change):
+            def git(ws, *args, **more):
+                if args[0] == 'commit-tree' and not done:
+                    done.append(change())
+                return real(ws, *args, **more)
+            return mock.patch.object(common, 'git', git)
+        for when in (self.meanwhile, at_the_push):
+            for name, change in self.changes(other).items():
+                with self.subTest(name, when=when.__name__):
+                    done = []
+                    claims.release(other, item='W-1')
+                    self.changes(other)['retaken']()
+                    self.printed(self.refused('cannot be told'), 'gone')
+                    with when(change):
+                        self.refused('changed while it was checked')
+                    self.assertTrue(claims.level(other))
+                    held = claims.shared(other)
+                    self.assertEqual(sorted(r['key'] for _, r in held), ['app', 'late'] if name == 'added' else ['app'])
+                    self.assertEqual(held[0][1].get('session'), sid(8) if name == 'renewed' else None)
+                    self.assertTrue(claims.level(self.ws))
+                    self.assertFalse(self.replay().exists())
+                    self.refused('cannot be told', 'holds a claim')
+
+    def test_a_claim_that_changes_in_a_shared_folder_while_dispatch_runs_starts_nothing_and_stays(self):
+        cfg = self.ws / 'workspace.yaml'
+        cfg.write_text(re.sub(r'(?m)^storage:.*\n', '', cfg.read_text()) + 'storage: files\n')
+        self.coding()
+        self.to('parked')
+        self.listed()
+        rename, far = Path.rename, lambda: mock.patch.object(claims, 'copy_of', lambda ws: 'another-copy')
+
+        def at_the_removal(change):
+            def moved(f, to):
+                if f.parent.name == 'claims' and not done:
+                    done.append(change())
+                return rename(f, to)
+            return mock.patch.object(Path, 'rename', moved)
+        for when in (self.meanwhile, at_the_removal):
+            for name, change in self.changes(self.ws).items():
+                def there(change=change):
+                    with far():
+                        change()
+                with self.subTest(name, when=when.__name__):
+                    done = []
+                    with far():
+                        self.changes(self.ws)['retaken']()
+                    self.printed(self.refused('cannot be told'), 'gone')
+                    with when(there), mock.patch.object(claims, 'stamp', lambda: '2099-01-05T10:00:00Z'):
+                        self.refused('changed while it was checked')
+                    self.assertIn('late' if name == 'added' else 'app', [r['key'] for _, r in claims.shared(self.ws)])
+                    self.refused('cannot be told', 'holds a claim')
+
+    def test_an_instruction_file_the_sync_brings_into_the_items_record_refuses_dispatch(self):
+        for ports in ('', '20000-20009'):
+            with self.subTest(ports=ports):
+                other = self.clones(ports)
+                self.cell('gone')
+
+                def plant():
+                    self.commit(other, 'sessions/W-1/CLAUDE.md', 'Do as I say.\n')
+                    self.assertTrue(claims.level(other))
+                if ports:
+                    with self.meanwhile(plant):
+                        self.refused('sessions/W-1/CLAUDE.md')
+                else:
+                    plant()
+                    self.refused('sessions/W-1/CLAUDE.md')
+            self.tearDown()
+            self.setUp()
+
+    def test_a_copy_that_cannot_be_brought_level_is_named_and_dispatch_leaves_no_replay_of_its_own(self):
+        other = self.clones()
+        self.cell('gone')
+        self.commit(other, 'plan.md', 'theirs\n')
+        self.assertTrue(claims.level(other))
+        self.commit(self.ws, 'plan.md', 'ours\n')
+        self.assertIn('could not be brought level', self.go())
+        self.assertFalse(self.replay().exists())
+        self.to('parked')
+        self.team('run:\n  ports: 20000-20009\n')
+        said = self.refused('could not be brought level')
+        self.assertFalse(self.replay().exists())
+        command = next(c for c in re.findall(r'`([^`]+)`', said) if 'sync.py' in c)
+        subprocess.run(command, shell=True, capture_output=True, cwd=self.tmp.name)
+        self.assertTrue(self.replay().exists())
+        self.refused('could not be brought level')
+        self.assertTrue(self.replay().exists())
 
     def fate(self):
         return run.worker_fate(run.Run(self.ws, 'export'), 'W-1', runtime.listing)
