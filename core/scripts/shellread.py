@@ -813,7 +813,7 @@ class Level:
 
     def begin(self, here):
         self.here = self.line = self.pipe = self.base = here
-        self.piped, self.failed, self.empty = False, [], False
+        self.piped, self.failed, self.empty, self.back = False, [], False, None
 
     def branch(self):
         self.ends.append(self.here)
@@ -821,6 +821,9 @@ class Level:
         self.empty = True
 
     def operator(self, op):
+        if self.back and op not in ('&&', '|', '|&'):
+            self.here = self.pipe = self.back
+            self.back = None
         if op.startswith((';;', ';&')):
             return self.branch()
         if op in ('|', '|&'):
@@ -1076,10 +1079,29 @@ def step(here, to):
     return short if len(short) < LONGEST_PATH / 2 else path
 
 
-def moved_to(here, args):
+def moved_to(here, args, step=step):
     """The folder `cd` leads to, or None when the text can't tell."""
     to = os.path.expanduser(next((a for a in args if not re.fullmatch(r'-[LPe@]+|--', a)), '~'))
     return None if here is None and not os.path.isabs(to) else step(here or '', to)
+
+
+# a folder the text doesn't tell
+UNTOLD = re.compile(r'[$`*?\[{]')
+# `|| exit` or `|| { echo ...; exit; }`, with \0 between words and \x02 after each step; one that a pipe or & ends leaves the shell running
+GIVES_UP = re.compile(r'(?s)\|\|\x02(?:exit(?:\0\d+)?(?=\x02(?!\||&\x02).)|\{(?:\0|\x02\n\x02)(?:(?:echo|printf)\0[^\x02{]*\x02[;\n]\x02)*exit(?:\0\d+)?(?=\x02[;\n]\x02\}\x02(?!\||&\x02).))')
+
+
+@functools.lru_cache(maxsize=None)
+def enterable(folder):
+    # the /. asks for the right to enter it, not only to see it
+    return os.path.isdir(folder + '/.')
+
+
+@functools.lru_cache(maxsize=None)
+def enters(path):
+    """Whether `cd` works by both readings of `..`: a shell takes it off the text once what stands before it is there, the system follows links."""
+    left = [m.start() for m in re.finditer(r'/\.\.(?=/|$)', path)]
+    return (not left or enterable(path)) and all(enterable(os.path.normpath(path[:end])) for end in [*left, None])
 
 
 def take(toks, count, levels, header):
@@ -1107,14 +1129,17 @@ def take(toks, count, levels, header):
 
 
 @functools.lru_cache(maxsize=8)
-def placed(text, cwd='.'):
-    """(folder, or None when the text can't tell it and '' when it is too long to, words, in a group or after one that moved) of each command that bash runs."""
-    out, bodies, inside = [], [], [(None, True, [Level(cwd)])]
-    steps = read_shell(text)[2]
+def placed(text, cwd='.', stays=False):
+    """(folder, or None when the text can't tell it and '' when it is too long to, words, in a group or after one that moved) of each command that bash runs.
+    Every `cd` is read as one that works, or with `stays` as one that fails when its folder can't be entered now: None is then also what doesn't run."""
+    out, bodies, inside, last = [], [], [(None, True, [Level(cwd)])], None
+    steps = [*read_shell(text)[2], ';']
+    # a line break after && or || ends nothing
+    steps = [s for was, s in zip(['', *steps], steps) if s != '\n' or not isinstance(was, str)] if stays else steps
     for step in steps:
         if isinstance(step, Command):
             step.taken = 0
-    for step in steps:
+    for at, step in enumerate(steps):
         opener, runs, levels = inside[-1]
         if isinstance(step, str):
             levels[-1].operator(step)
@@ -1138,25 +1163,41 @@ def placed(text, cwd='.'):
                 out.append([level.here, rest, bool(opener or step.taken or len(levels) > 1 or level.moved)])
                 bodies += [out[-1]] if level.function else []
                 said = unwrapped(rest)
-                if said[:1] in (['cd'], ['pushd'], ['popd']):
+                to = moved_to(level.here, said[1:]) if said[:1] in (['cd'], ['pushd']) else None
+                if at == last:
+                    level.here = None
+                elif stays and to and not UNTOLD.search(' '.join(said)) and not enters(moved_to(level.here and os.path.normpath(level.here), said[1:], os.path.join)):
+                    after = [] if '!' in step[:step.taken] else steps[at + 1:at + 12]
+                    if after[:1] == ['&&']:
+                        level.here, level.back = None, level.here
+                    quits = GIVES_UP.match(''.join((s if isinstance(s, str) else '\0'.join(s).replace('\x02', '{') if isinstance(s, Command) else '{') + '\x02' for s in after))
+                    last = at + 1 + quits[0].count('\x02') if quits else last
+                elif said[:1] in (['cd'], ['pushd'], ['popd']):
                     # a function runs where it is called, which a later cd may move
                     for entry in [] if level.function else bodies:
                         entry[0] = None
                     bodies = bodies if level.function else []
-                    level.here = moved_to(level.here, said[1:]) if said[0] != 'popd' else None
+                    level.here = to
     return out
 
 
-def placed_within(text, cwd, depth=0):
+def placed_within(text, cwd, stays=False, depth=0):
     """(folder, words) of each command of the text and of the texts it hands to a shell, eval, trap or a heredoc."""
-    out = [(folder, toks) for folder, toks, _ in placed(text, cwd)]
+    out = [(folder, toks) for folder, toks, _ in placed(text, cwd, stays)]
     if depth == RUN_TEXT_DEPTH:
         return out
     inner = [(folder, t) for folder, toks in out for t in texts_to_run(toks)]
     bodies = split_heredocs(text, carried)[1] if '<<' in text else []
     # the text doesn't say which command reads a heredoc: the last one's folder stands for it
     inner += [(out[-1][0] if out else cwd, b) for b in bodies if '<<' in b or not isinstance(b, Expanded)]
-    return out + [found for folder, t in inner for found in placed_within(t, folder, depth + 1)]
+    return out + [found for folder, t in inner for found in placed_within(t, folder, stays, depth + 1)]
+
+
+@functools.lru_cache(maxsize=8)
+def placed_if_cd_fails(text, cwd):
+    """placed_within() with each `cd` that would fail now read so, or [] when that puts no command in another folder."""
+    stayed = placed_within(text, cwd, True)
+    return stayed if any(there and there != here for (there, _), (here, _) in zip(stayed, placed_within(text, cwd))) else []
 
 
 TO_GIT = re.compile(r'^git\s+(?:commit|tag|add)\b')
