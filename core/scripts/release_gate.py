@@ -228,7 +228,7 @@ def same_session(a, b):
 
 def other_review(ws, item, review, head):
     """(whether a session other than the item's own finished a review of `review` at `head`, what the records say if none did)."""
-    events, earlier, why = common.load_events(ws)[0], '', ''
+    events, earlier, why = common.whole_ledger(ws), '', ''
     opened = [e for e in events if e.get('ev') == 'start' and e.get('subject') == item and e.get('kind') != 'review']
     wrote = {e['sid'] for e in opened}
     own = {x for e in events if e['sid'] in wrote for x in (e['sid'], e.get('worker' if e.get('ev') == 'spawn' else 'sitting')) if x}

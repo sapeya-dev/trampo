@@ -164,7 +164,9 @@ def approver(ws, rel):
         said = git(ws, 'log', '-1', '--format=%B', common.team_ref(ws), '--', rel)[1]
         return next((a for line in TRAILER.findall(said) for a in approvers
                      if f'{line} '.casefold().startswith(f'{a} '.casefold())), None)
-    events = common.load_events(ws)[0]
+    events, bad = common.load_events(ws)
+    if common.skipped_files(bad):
+        return None
     last = next((e for e in reversed(events) if e.get('ev') in ('write', 'remove') and e.get('path') == rel), {})
     if last.get('ev') != 'write' or last.get('text') != approved_text(ws, rel):
         return None
