@@ -457,7 +457,7 @@ class Dispatch2(DispatchWorld):
             with self.subTest(open=answer):
                 self.assertTrue(run.left_open(f'value: {answer}'))
         for answer in ('the assumed role of the export job is reader', 'assumed-role session', '**assumed-role** session', 'assumed_role',
-                       'https://data.example.test/TBD-2024/export', '/TBD-2024/export', 'TBD/2024', 'TBD-2024', 'TBD2024',
+                       'https://data.example.test/tbd-2024/export', '/tbd-2024/export', 'TBD/2024', 'tbd-2024', 'TBD2024',
                        'unknown regions are rejected', 'unknown-region rows are dropped', 'rows marked TBD are skipped',
                        'the user is asked to confirm', 'nightly, to be confirmed by a mail to the user', 'none'):
             with self.subTest(settled=answer):
