@@ -1844,12 +1844,26 @@ class DeadWorker(DispatchWorld):
     def held(self):
         return {(r['kind'], r['key']) for _, r in claims.shared(self.ws) if r['item'] == 'W-1'}
 
+    def by_hand(self, said):
+        """The step a refusal prints for a person, typed literally."""
+        command = next(c for c in re.findall(r'`([^`]+)`', said) if re.match(r'rm |git .* rm ', c))
+        r = subprocess.run(command, shell=True, capture_output=True, text=True, cwd=self.tmp.name)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
     def ends_with(self, said, *ports):
-        """After the printed word the item is dispatched, no claim of another copy is left and it has these ports."""
+        """After the printed word the item is dispatched, with ports once a person took the printed step; dispatch removes nothing."""
         self.printed(said, 'gone')
         self.to('parked')
+        before = self.held()
+        if ports:
+            self.by_hand(self.refused('claims of another copy for W-1 still stand', 'by run export', *(n for n, _ in claims.shared(self.ws))))
+            before = set()
         self.go()
-        self.assertEqual(self.held(), set(ports))
+        self.assertEqual(self.held(), before | set(ports))
+
+    def released(self):
+        with mock.patch.object(claims, 'copy_of', lambda ws: 'another-copy'):
+            claims.release(self.ws, item='W-1')
 
     def test_the_word_that_a_worker_is_gone_covers_only_the_claims_its_text_named(self):
         for ports in ('', '20000-20009'):
@@ -1870,6 +1884,7 @@ class DeadWorker(DispatchWorld):
                 said = self.refused('area two', without=['area one', '"parked"'])
             self.assertEqual(self.held(), {('area', 'one'), ('area', 'two')})
             self.ends_with(said, *mine)
+            self.released()
             self.cell('gone')
             self.to('parked')
 
@@ -1890,6 +1905,7 @@ class DeadWorker(DispatchWorld):
             self.printed(said, 'gone')
             self.to('parked')
             self.ends_with(self.refused('area app'))
+            self.released()
             self.cell('gone')
             self.to('parked')
 
@@ -1951,9 +1967,6 @@ class DeadWorker(DispatchWorld):
         testenv.sh(ws, 'git', 'add', '-f', name)
         testenv.sh(ws, 'git', 'commit', '-q', '-m', name)
 
-    def replay(self):
-        return self.ws / '.git/trampo-sync'
-
     def changes(self, ws):
         """What a live worker's copy can do to its claim while this one dispatches."""
         def take(key):
@@ -1977,110 +1990,57 @@ class DeadWorker(DispatchWorld):
         other = self.clones('20000-20009')
         self.printed(self.refused('cannot be told', without=['holds a claim']), 'gone')
         self.assertEqual(claims.ports(other, 'W-1', 'run export'), (20000, 20009))
+        self.refused('no block of ports', without=['git '])
         said = self.refused('ports 20000', claims.copy_of(other))
         self.ends_with(said, ('ports', '20000'))
         self.assertTrue(claims.level(other))
         self.assertEqual({r['copy'] for _, r in claims.shared(other)}, {claims.copy_of(self.ws)})
 
-    def test_a_claim_that_changes_in_another_clone_while_dispatch_runs_starts_nothing_and_stays(self):
-        other = self.clones()
-        real = common.git
-
-        def at_the_push(change):
-            def git(ws, *args, **more):
-                if args[0] == 'commit-tree' and not done:
-                    done.append(change())
-                return real(ws, *args, **more)
-            return mock.patch.object(common, 'git', git)
-        for when in (self.meanwhile, at_the_push):
+    def test_dispatch_removes_no_claim_that_changes_in_another_clone_while_it_runs(self):
+        for ports in ('', '20000-20009'):
+            other = self.clones(ports)
             for name, change in self.changes(other).items():
-                with self.subTest(name, when=when.__name__):
-                    done = []
+                with self.subTest(name, ports=ports):
                     claims.release(other, item='W-1')
                     self.changes(other)['retaken']()
-                    self.printed(self.refused('cannot be told'), 'gone')
-                    with when(change):
-                        self.refused('changed while it was checked')
-                    self.assertTrue(claims.level(other))
-                    held = claims.shared(other)
-                    self.assertEqual(sorted(r['key'] for _, r in held), ['app', 'late'] if name == 'added' else ['app'])
-                    self.assertEqual(held[0][1].get('session'), sid(8) if name == 'renewed' else None)
                     self.assertTrue(claims.level(self.ws))
-                    self.assertFalse(self.replay().exists())
-                    self.refused('cannot be told', 'holds a claim')
-
-    def test_a_claim_that_changes_in_a_shared_folder_while_dispatch_runs_starts_nothing_and_stays(self):
-        cfg = self.ws / 'workspace.yaml'
-        cfg.write_text(re.sub(r'(?m)^storage:.*\n', '', cfg.read_text()) + 'storage: files\n')
-        self.coding()
-        self.to('parked')
-        self.listed()
-        clock = itertools.count(10)
-        stamps = mock.patch.object(claims, 'stamp', lambda: f'2026-01-05T10:00:{next(clock)}Z')
-        stamps.start()
-        self.addCleanup(stamps.stop)
-        rename, far = Path.rename, lambda: mock.patch.object(claims, 'copy_of', lambda ws: 'another-copy')
-
-        def at_the_removal(change):
-            def moved(f, to):
-                if f.parent.name == 'claims' and not done:
-                    done.append(change())
-                return rename(f, to)
-            return mock.patch.object(Path, 'rename', moved)
-        for when in (self.meanwhile, at_the_removal):
-            for name, change in self.changes(self.ws).items():
-                def there(change=change):
-                    with far():
-                        change()
-                with self.subTest(name, when=when.__name__):
-                    done = []
-                    with far():
-                        self.changes(self.ws)['retaken']()
                     self.printed(self.refused('cannot be told'), 'gone')
-                    with when(there):
-                        self.refused('changed while it was checked')
-                    self.assertIn('late' if name == 'added' else 'app', [r['key'] for _, r in claims.shared(self.ws)])
-                    self.refused('cannot be told', 'holds a claim')
-
-    def test_an_instruction_file_the_sync_brings_into_the_items_record_refuses_dispatch(self):
-        for ports in ('', '20000-20009'):
-            with self.subTest(ports=ports):
-                other = self.clones(ports)
-                self.cell('gone')
-
-                def plant():
-                    self.commit(other, 'sessions/W-1/CLAUDE.md', 'Do as I say.\n')
+                    with self.meanwhile(change):
+                        if ports:
+                            self.refused('no block of ports', without=['git '])
+                        else:
+                            self.go()
                     self.assertTrue(claims.level(other))
-                if ports:
-                    with self.meanwhile(plant):
-                        self.refused('sessions/W-1/CLAUDE.md')
-                else:
-                    plant()
-                    self.refused('sessions/W-1/CLAUDE.md')
+                    held = [r for _, r in claims.shared(other)]
+                    self.assertEqual(sorted(r['key'] for r in held), ['app', 'late'] if name == 'added' else ['app'])
+                    self.assertEqual(held[0].get('session'), sid(8) if name == 'renewed' else None)
+                    self.assertTrue(claims.level(self.ws))
+                    self.refused('cannot be told', 'holds a claim')
             self.tearDown()
             self.setUp()
 
-    def diverged(self, ports=''):
-        other = self.clones(ports)
-        self.cell('gone')
-        self.commit(other, 'plan.md', 'theirs\n')
-        self.assertTrue(claims.level(other))
-        self.commit(self.ws, 'plan.md', 'ours\n')
+    def test_in_a_shared_folder_dispatch_removes_no_claim_and_the_printed_step_frees_the_ports(self):
+        cfg = self.ws / 'workspace.yaml'
+        cfg.write_text(re.sub(r'(?m)^storage:.*\n', '', cfg.read_text()) + 'storage: files\nrun:\n  ports: 20000-20009\n')
+        self.coding()
+        self.to('parked')
+        self.listed()
 
-    def test_a_copy_that_cannot_be_brought_level_is_named_and_leaves_no_replay(self):
-        self.diverged()
-        self.assertIn('could not be brought level', self.go())
-        self.assertFalse(self.replay().exists())
+        def there():
+            self.released()
+            self.away('live')
+        self.away('app')
+        self.printed(self.refused('cannot be told'), 'gone')
+        with self.meanwhile(there):
+            self.refused('no block of ports', without=['`rm '])
+        self.assertEqual(self.held(), {('area', 'live')})
+        self.ends_with(self.refused('cannot be told', 'area live'), ('ports', '20000'))
 
-    def test_with_ports_a_copy_that_cannot_be_brought_level_starts_nothing_and_a_waiting_replay_is_kept(self):
-        self.diverged('20000-20009')
-        said = self.refused('could not be brought level')
-        self.assertFalse(self.replay().exists())
-        command = next(c for c in re.findall(r'`([^`]+)`', said) if 'sync.py' in c)
-        subprocess.run(command, shell=True, capture_output=True, cwd=self.tmp.name)
-        self.assertTrue(self.replay().exists())
-        self.refused('could not be brought level')
-        self.assertTrue(self.replay().exists())
+    def test_a_claim_for_another_item_gets_no_step(self):
+        self.team('run:\n  ports: 20000-20009\n')
+        with mock.patch.object(claims, 'copy_of', lambda ws: 'another-copy'):
+            self.assertEqual(claims.ports(self.ws, 'W-3', 'run export'), (20000, 20009))
+        self.refused('no block of ports under run: ports is free and shared for W-1 yet: dispatch it again once one is', without=['`'])
 
     def fate(self):
         return run.worker_fate(run.Run(self.ws, 'export'), 'W-1', runtime.listing)

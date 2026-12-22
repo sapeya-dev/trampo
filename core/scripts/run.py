@@ -604,17 +604,15 @@ def last_word(run, item):
 
 
 def claimed_away(run, item):
-    """{digest: (file, claim, what it says)} of the claims other copies of the workspace hold for the item. The digest is of the whole
-    claim, so a renewed one is a new one: two machines' clocks say no order."""
+    """{digest of the whole claim: (file, what it says)} of what other copies hold for the item: two machines' clocks say no order."""
     here = claims.copy_of(run.ws)
     return {hashlib.sha256(f'{n} {json.dumps(r, sort_keys=True)}'.encode()).hexdigest()[:8]:
-            (n, r, '{} {}, by {} in copy {} at {}'.format(*(shown(r.get(k), 60).replace('`', "'") for k in ('kind', 'key', 'holder', 'copy', 'at'))))
+            (n, '{} {}, by {} in copy {} at {}'.format(*(shown(r.get(k), 60).replace('`', "'") for k in ('kind', 'key', 'holder', 'copy', 'at'))))
             for n, r in run.shared if r.get('item') == item and r.get('copy') != here}
 
 
 def said_gone(run, item, typed):
-    """The worker cell that records who says the item's worker is gone, when, and beside which claims, as the printed command
-    carries them; refused while a session of it is seen."""
+    """The worker cell that records who says the item's worker is gone, and when; refused while a session of it is seen."""
     if os.environ.get(WORKER_ENV) or os.environ.get('TRAMPO_AGENT'):
         raise Refused('only a person or the controller says that a worker is gone')
     fate, why, session = worker_fate(run, item, runtime.listing)
@@ -689,7 +687,7 @@ def worker_fate(run, item, listing):
             return 'unsure', f'{says}, a word not known here. End it with `claude stop {session}` and ask again', session
         if max(r['started'], marks.get(session, (0,))[0]) >= since and (not shared or session in marks or fits(r)):
             ended.append((r['started'], says, session))
-    unchecked = [f'another copy of the workspace holds a claim for it ({what})' for digest, (*_, what) in claimed_away(run, item).items()
+    unchecked = [f'another copy of the workspace holds a claim for it ({what})' for digest, (_, what) in claimed_away(run, item).items()
                  if not gone or digest not in seen]
     if gone and not unchecked:
         return 'gone', f'{who} said so at {datetime.fromtimestamp(said, timezone.utc).strftime(common.TS)}', None
@@ -740,13 +738,11 @@ def worker_next(run, item, fate, why, session):
                 f'waits on). To replace it, end it first with `claude stop {session}`. {unheard(run, item, session)}').rstrip()
     me = typed(run)
     if fate in ('unsure', 'unseen'):
-        away = claimed_away(run, item)
         find = ('Find its session: `claude agents --json --all` lists them, and `claude logs` with an id shows what one works on. Write '
                 f'its id in place of SESSION_ID, and ask again: {cell_command(run, item, "SESSION_ID")}.') if fate == 'unseen' else 'Check that and ask again.'
         return f'whether its worker still runs cannot be told: {why}.' + ('' if session else (
             f' {find} Only when you know that none runs, since it never started, it ended or its machine is gone, say so, which records '
-            f"your name and the time{' and lets the next dispatch remove the claims of other copies for it' if away else ''}, and ask again: "
-            f'{cell_command(run, item, " ".join(["gone", *away]))}. If you do not know, ask the person.'))
+            f'your name and the time, and ask again: {cell_command(run, item, " ".join(["gone", *claimed_away(run, item)]))}. If you do not know, ask the person.'))
     try:
         waiting, asked = outward.undelivered(run.ws, item), open_question(run.ws, item)
     except (outward.Unread, OSError, ValueError):
@@ -1483,26 +1479,27 @@ def unplanted(ws, item):
                       f'{instructions.STEERS}, in a folder a worker writes: a person reads it and removes it first')
 
 
-def not_level(ws, item):
-    """Why this copy could not be brought level with the team's and what to do, or None. A replay this sync could not finish is
-    dropped; one that waited before it may hold what a person settled."""
-    waits = Path(common.git(ws, 'rev-parse', '--path-format=absolute', '--git-common-dir')[1]) / 'trampo-sync'
-    before = waits.exists()
-    if claims.level(ws):
-        return None
-    sync = [sys.executable, '-B', str(Path(__file__).resolve().with_name('sync.py')), str(Path(ws).resolve())]
-    if waits.exists() and not before:
-        subprocess.run([*sync, '--abort'], capture_output=True)
-    return (f"this copy could not be brought level with the team's, so what other copies claim for {item} may be out of date: run "
-            f'`{shlex.join(["python3", *sync[1:]])}` and settle what it names')
+def by_hand(run, item):
+    """The step for a person that removes other copies' claims for the item, once the word `gone` covers every one, or ''."""
+    # read again: taking the ports brought this copy level
+    away, top = claimed_away(Run(run.ws, run.name), item), str(Path(run.ws).resolve())
+    if not away or away.keys() - last_word(run, item)[2]:
+        return ''
+    files, git = [f'{claims.DIR}/{n}' for n, _ in away.values()], ['git', '--literal-pathspecs', '-C', top]
+    steps = [[*git, 'rm', '-q', '--', *files], [*git, 'commit', '-q', '-m', f'claims for {item} removed: its worker is gone', '--', *files],
+             ['python3', '-B', str(Path(__file__).resolve().with_name('sync.py')), top]]
+    steps = steps if claims.on_git(run.ws) else [['rm', '--', *(f'{top}/{f}' for f in files)]]
+    return (f"its worker is said to be gone, and claims of another copy for {item} still stand: {'; '.join(f'{n} ({what})' for n, what in away.values())}. "
+            f"A person removes them and shares that: `{' && '.join(map(shlex.join, steps if claims.store(run.ws) != 'HEAD' else steps[:2]))}`. "
+            f'Then dispatch {item} again')
 
 
 def dispatch(run, item, brief, worktree):
-    stale = not_level(run.ws, item)
     apart(run, item)
     why = linked(run.ws.resolve() / 'sessions' / item)
     if why:
         raise Refused(why)
+    unplanted(run.ws, item)
     ledger = run.ledger()
     if item not in ledger:
         raise Refused(f'{item} is not in the run ledger: plan it first')
@@ -1536,19 +1533,9 @@ def dispatch(run, item, brief, worktree):
     unproven = credentials_unproven(run.ws)
     if unproven:
         raise Refused('; '.join(unproven))
-    away, ranged = {n: r for n, r, _ in claimed_away(run, item).values()}, claims.port_range(worker_config(run.ws))
-    if stale and (away or ranged):
-        raise Refused(f'{stale}, then dispatch {item} again')
-    if stale:
-        print(f'{item}: {stale}', file=sys.stderr)
-    elif not claims.withdraw(run.ws, item, away):
-        raise Refused(f"what other copies of the workspace claim for {item} changed while it was checked, or the team's copy could not be "
-                      f'reached: no worker is started. Dispatch {item} again, which asks about what is there then')
-    ports = claims.ports(run.ws, item, f'run {run.name}') if ranged else ()
+    ports = claims.ports(run.ws, item, f'run {run.name}') if claims.port_range(worker_config(run.ws)) else ()
     if ports is None:
-        raise Refused(f'no block of ports under run: ports is free and shared for {item} yet: dispatch it again once one is')
-    # after the last sync, which can bring such a file
-    unplanted(run.ws, item)
+        raise Refused(by_hand(run, item) or f'no block of ports under run: ports is free and shared for {item} yet: dispatch it again once one is')
     controller, (model, effort) = dispatcher(), worker_model(approval.approved_config(run.ws))
     # worked out before the binding, which replaces the item's running one, so a refusal here leaves that one as it was
     start, rules = settings(run.ws, item, tree, hosts, ports, controller), handover.rules(run.ws)

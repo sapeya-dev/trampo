@@ -24,8 +24,6 @@ import os
 import posixpath
 import re
 import secrets
-import subprocess
-import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -274,53 +272,6 @@ def drop(ws, names, message, hold=None):
         committed(ws, rels, message)
     else:
         hold += rels
-
-
-def withdraw(ws, item, covered):
-    """Remove the claims other copies hold for the item, each only while it is still exactly the one in `covered`, {file: claim}.
-    False when one changed, another came, or that cannot be told or shared."""
-    at, me = store(ws) if on_git(ws) else 'HEAD', copy_of(ws)
-    if at != 'HEAD' and not common.git(ws, 'fetch', '-q', 'origin', timeout=60)[0]:
-        return False
-    # read before the claims, so a push of what was judged is refused once origin has moved on
-    tip = common.git(ws, 'rev-parse', at)[1]
-
-    def left():
-        return {n: r for n, r in shared(ws) if r.get('item') == item and r.get('copy') != me}
-    now = left()
-    if any(covered.get(n) != r for n, r in now.items()):
-        return False
-    message, rels = f'claims released: the worker of {shown(item, 60)} is gone', [f'{DIR}/{n}' for n in now]
-    if now and at != 'HEAD':
-        return pushed_without(ws, tip, rels, message)
-    for name, rec in now.items():
-        take_out(Path(ws) / DIR / name, rec)
-    committed(ws, rels, message)
-    return not left()
-
-
-def pushed_without(ws, tip, rels, message):
-    """Whether origin's branch went from `tip` to the same without these files; nothing changes here when it did not."""
-    with tempfile.TemporaryDirectory() as d:
-        for args in (('read-tree', tip), ('update-index', '--force-remove', '--', *rels), ('write-tree',)):
-            r = subprocess.run([*common.GIT, '-C', str(ws), *args], capture_output=True, text=True,
-                               env={**os.environ, 'GIT_INDEX_FILE': f'{d}/index'})
-            if r.returncode:
-                return False
-    ok, commit = common.git(ws, 'commit-tree', r.stdout.strip(), '-p', tip, '-m', message)
-    return ok and common.git(ws, 'push', '-q', 'origin', f'{commit}:refs/heads/{common.branch_of(ws)}', timeout=60)[0]
-
-
-def take_out(f, rec):
-    """Remove the claim file if it holds this claim. It is moved aside before it is read: a released claim's name is used again."""
-    aside = f.with_name(f'.{f.stem}.{secrets.token_hex(4)}.draft')
-    try:
-        f.rename(aside)
-        if parsed(aside.read_text(encoding='utf-8')) != rec:
-            os.link(aside, f)
-    except (FileNotFoundError, FileExistsError):
-        pass
-    aside.unlink(missing_ok=True)
 
 
 def release(ws, item=None, holder=None, keep=(), kinds=KINDS, hold=None):
