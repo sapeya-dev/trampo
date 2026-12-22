@@ -2168,13 +2168,24 @@ class NothingReachedTheCheck(MachineWideHooksWorld):
         self.assertIn('changes workspace.yaml, a control file', r.stderr)
         self.assertNotIn(self.SAID, r.stderr)
 
-    def test_an_eaten_or_closed_input_goes_on_and_says_so(self):
-        for text in (f'cat > /dev/null; "{self.stub}" "$@"', f'"{self.stub}" "$@" <&-', f'TRAMPO_PASS_PRE_PUSH=1 "{self.stub}" "$@" <&-',
+    def test_an_eaten_input_or_a_closed_and_marked_one_goes_on_and_says_so(self):
+        for text in (f'cat > /dev/null; "{self.stub}" "$@"', f'TRAMPO_PASS_PRE_PUSH=1 "{self.stub}" "$@" <&-',
                      f'cd / && TRAMPO_PASS_PRE_PUSH=1 "{self.stub}" "$@" <&-'):
             with self.subTest(text):
                 self.first(text)
                 self.unapproved()
                 self.assertIn(str(self.shared / 'pre-push'), self.goes_on(self.push())[0])
+
+    def test_a_closed_input_with_no_mark_is_still_refused(self):
+        self.first(f'"{self.stub}" "$@" <&-')
+        self.unapproved()
+        team = testenv.sh(self.origin, 'git', 'rev-parse', 'main')
+        r = self.push()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(testenv.sh(self.origin, 'git', 'rev-parse', 'main'), team)
+        self.assertIn('push refused: the pre-push check could not tell whether this push is in order (no pushed refs reach it: the hook '
+                      'that calls this check has to pass its own input on). Fix what it names and push again', r.stderr)
+        self.assertNotIn(self.SAID, r.stderr)
 
     def test_the_printed_command_puts_ours_first_and_ends_the_message(self):
         self.first(f'cat > /dev/null; "{self.stub}" "$@"')

@@ -907,13 +907,13 @@ def main(argv=None, beside=()):
     ws, remote = argv[1], (argv[2] if len(argv) > 2 else 'origin')
     marked = os.environ.get(chain_mark('pre-push'))
     # git always hands over its refs, so only a chained hook that closed its input leaves none
-    text = '' if sys.stdin is None else None
+    text = '' if marked and sys.stdin is None else None
     for w in (ws, *beside):
         by = '' if w == ws else (f' (by {w}, where a session started too: if it is no workspace, a person removes its workspace.yaml, '
                                  'from the team branch too if it is there)')
         try:
             # anyone can set the mark, so with the terminal as input nothing shows that a first call judged this push
-            if text is None and sys.stdin.isatty():
+            if text is None and (sys.stdin is None or sys.stdin.isatty()):
                 raise ValueError('no pushed refs reach it: the hook that calls this check has to pass its own input on')
             text = sys.stdin.read() if text is None else text
             found = run(w, remote, text.splitlines()) if (w == ws or is_asked(w, text.splitlines())) and ours(w) else None
