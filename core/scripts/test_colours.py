@@ -230,7 +230,7 @@ class Rules(unittest.TestCase):
 
     def test_a_changed_control_file_is_the_agent_controls_fact(self):
         self.assertEqual(colours.facts_for_paths(['README.md', '.claude/settings.json']), ['agent-controls'])
-        self.assertEqual(colours.facts_for_paths(['README.md', 'src/app.py']), [])
+        self.assertEqual(colours.facts_for_paths(['README.md', 'src/app.py', 'AGENTS.md', 'CLAUDE.md']), [])
 
     def test_the_rules_version_follows_the_questions_and_nothing_else(self):
         v = colours.rules_version(self.ws)

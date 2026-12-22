@@ -123,7 +123,8 @@ def yes_no(value):
 
 
 def facts_for_paths(paths):
-    return ['agent-controls'] if any(approval.is_control(p) for p in paths) else []
+    # a changed path names no repository, and most code repositories hold an AGENTS.md or a CLAUDE.md of their own
+    return ['agent-controls'] if any(approval.control_label(p) not in (None, *approval.INSTRUCTIONS) for p in paths) else []
 
 
 def grade(qs, answers, facts=()):

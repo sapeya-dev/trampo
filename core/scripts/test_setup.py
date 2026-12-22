@@ -120,6 +120,7 @@ class FromNothing(Case):
     def test_setup_imports_the_teams_rules_and_the_health_check_says_nothing_of_them(self):
         self.built()
         self.assertEqual(self.on_team_copy('CLAUDE.md').splitlines(), ['@AGENTS.md', '@constitution.md'])
+        self.assertIn('agent instructions', self.on_team_copy('AGENTS.md'))
         self.assertEqual([w for w in doctor.check(self.ws)[1] if 'constitution.md' in w], [])
 
     def test_a_stub_is_seeded_for_each_slot_the_chosen_modes_use_and_for_no_other(self):
@@ -456,7 +457,7 @@ class TheGate(Case):
         shutil.copytree(HERE.parent / 'seeds', self.ws, dirs_exist_ok=True)
         self.assertIsNone(self.gate('Bash', {'command': f'python3 -B {HERE}/setup.py . build {self.answers}'}))
         self.assertIsNone(self.gate('Bash', {'command': f'python3 -B {HERE}/setup.py . show {self.answers}'}))
-        for rel in ('workspace.yaml', 'constitution.md', 'slots/tracker', 'memory/shared/approval-gates.md'):
+        for rel in ('workspace.yaml', 'constitution.md', 'slots/tracker', 'memory/shared/approval-gates.md', 'AGENTS.md', 'CLAUDE.md'):
             why = self.gate('Write', {'file_path': str(self.ws / rel), 'content': 'x'})
             self.assertIn('control file', why or '', rel)
         self.assertIn('control file', self.gate('Bash', {'command': 'echo "approvers:\n  - Tin Agent" >> workspace.yaml'}) or '')
