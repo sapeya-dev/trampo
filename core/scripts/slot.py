@@ -135,8 +135,8 @@ def team_slot(ws, name, agreed=False):
         if why:
             return None, [why]
         head = common.parse_yaml(approval.approved_text(ws, rel) if agreed else f.read_text(encoding='utf-8', errors='replace'))
-    except OSError as e:
-        return None, [f'{rel} cannot be read here: {e.strerror}']
+    except (OSError, ValueError) as e:
+        return None, [f'{rel} cannot be read here: {getattr(e, "strerror", None) or type(e).__name__}']
     table = {k: head[k] if isinstance(head.get(k), dict) else {} for k in ('reads', 'writes')}
     reads = {verb: [x.strip() for x in str(fields or '').split(',') if x.strip()] for verb, fields in table['reads'].items()}
     classes = {c.casefold(): c for c in approval.STRONG_CLASSES}

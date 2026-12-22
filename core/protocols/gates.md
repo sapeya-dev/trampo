@@ -178,6 +178,36 @@ name does not say its effect is made strong by listing its name under `strong_ga
   approver said yes to that proposal by name; the proposal lists the file under `target:`. The health check fails a
   control file written any other way.
 
+## Which workspace a call answers to
+
+The gate asks the nearest folder with a `workspace.yaml` above the session's folder, or above the file when the session's
+folder is in none; then the workspace a worker's folder is bound to; then the one the sitting was last seen in, which is
+asked only about its gated commands and its team copy. Beside that one it asks:
+
+- every other folder with a `workspace.yaml` above the session's folder or above the file a file tool writes, by the path
+  as given and by where its links lead;
+- the workspace a worker's folder is bound to, when a nearer file was found first.
+
+Each is judged by its own settings, its own open session and its own records, and a refusal by any one stands. So a file
+put in a session record, in a checkout or above the workspace can add a refusal and never remove one. A file with neither
+`storage:` nor `approvers:` is another tool's and is not asked beside a workspace.
+
+- **A workspace inside another.** Both are asked, so a gated command needs a session open in each. To work in the inner
+  one on its own, move it out.
+- **One that fails is passed over by itself.** Beside another, a file that is broken or no plain file gives no answer.
+  One over 64 KB is not opened (the seeded file is about 12 KB), and the health check warns of it. One whose check takes
+  longer than its even share of the time is stopped, and gets what time is left once the others have answered.
+- **More than 5 folders with such a file** above one call: the call is refused, and a person removes the ones that do not
+  belong. Leaving some out could leave out the real one.
+- **Stop checks, the QA note and the prompt count** go by the folders above the session's folder in the same way. The
+  memory index said at the start comes from the nearest one.
+- **A worker's marks** (its session, and that its turn ended) go to the workspace that dispatched it, which the binding
+  dispatch wrote names. Without a binding they go to every workspace above it.
+- **A script** works in the folder it is given.
+- **Not covered: a folder outside the workspace.** The gate keeps the one workspace a sitting was last seen in, not a
+  list. A session that moves to an unrelated folder with a `workspace.yaml` answers to that folder's file, as it does
+  between two workspaces side by side, and a shell command there is not asked of the first workspace.
+
 ## What the assistant never writes
 
 The gate hook refuses a session's write to: the declared name and working areas in the machine's config folder; the
@@ -230,6 +260,14 @@ stop one that is trying. Known ways past, all confirmed on the system these hook
 - A no typed while a call is running is seen only once the runtime delivers it, when that call ends. A gated call
   that was already let through is not stopped by it: a person interrupts the turn for that.
 - A machine where no session has run has no pre-push hook, and a person can skip it.
+- One repository has one push check. It asks the workspace the last session started in, and each other one a session
+  started in, or below, while that folder still holds a `workspace.yaml`, one that cannot be read included. A refusal by
+  any stands, so the order of the session starts does not matter. A refusal by another than the last one says whose it
+  is. If that folder is no workspace, a person removes its file and the next push no longer asks it.
+- A file removed on disk alone does not end that while the team branch still holds it, so the workspace's own check stays
+  on. A person removes a file that does not belong from the team branch too. Two gaps stay open: with the file gone the
+  check takes the team branch to be `main`, so it says nothing for a team on another branch, and a folder that is gone or
+  renamed is not asked until a session starts in it again.
 - The hook is installed only in the workspace repository's own hooks folder. A repository whose own `core.hooksPath`
   a person set to another folder gets no hook until they unset it, and the session start says so.
 
