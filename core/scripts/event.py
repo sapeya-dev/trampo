@@ -65,7 +65,7 @@ SOURCES = ('tracker', 'chat', 'email', 'monitoring', 'person', 'other')
 RISKS = ('low', 'medium', 'high')
 PRIORS = ('found', 'missed', 'none')
 OUTCOMES = ('done', 'parked', 'abandoned', 'no-action', 'card-raised', 'handed-off')
-EFFORTS = ('off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
+EFFORTS = ('off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'unknown')
 WHATS = ('direction', 'action')
 SEVERITIES = ('safety', 'quality', 'velocity')
 # what became of one review finding: posted by the agent, then decided by a person or left undecided when the change
@@ -202,15 +202,35 @@ def bound_item():
         return None
 
 
+def replies(session):
+    """(model, effort) of each reply in the session's own transcript, in order; 'unknown' where it does not say."""
+    seen = {}
+    for raw in (common.pinned_transcript(session) or '').split('\n'):
+        try:
+            e = json.loads(raw)
+        except (ValueError, RecursionError):
+            continue
+        msg = e.get('message') if isinstance(e, dict) and e.get('type') == 'assistant' and not e.get('isSidechain') else None
+        model = msg.get('model') if isinstance(msg, dict) else None
+        # the runtime's own notices stand in the transcript as replies of this model
+        if isinstance(model, str) and model != '<synthetic>':
+            seen[str(msg.get('id') or len(seen))] = (model if re.fullmatch(r'[\w.:/@\[\]-]{1,80}', model) else 'unknown',
+                                                     e.get('effort') if e.get('effort') in EFFORTS else 'unknown')
+    return list(seen.values())
+
+
 def emit(ws, a):
     why = emit_problem(ws, a)
     if why:
         sys.exit(why)
-    ev = {'kind': a.kind, 'ev': a.ev, **{k: getattr(a, k) for k in FIELDS}, 'who': identity(ws) or None}
+    ev = {'kind': a.kind, 'ev': a.ev, **{k: getattr(a, k) for k in FIELDS}, 'who': identity(ws) or None,
+          'dispatched': getattr(a, 'dispatched', None)}
     if a.goal_met:
         ev['goal_met'] = a.goal_met.strip()
     if a.ev in ('start', 'end', 'spawn'):
         ev.update(sitting=getattr(a, 'session', None) or common.runtime_session_id() or None, bound=bound_item())
+    if a.kind == 'run' and a.ev in ('start', 'end'):
+        ev['model'], ev['effort'] = (replies(ev['sitting']) or [('unknown', 'unknown')])[-1]
     if a.ev == 'start':
         ev.update(core_version=common.core_version(), modes_sha=modes_sha(ws))
     return append(ws, a.sid, ev)
