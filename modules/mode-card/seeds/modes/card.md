@@ -154,7 +154,8 @@ On a bug, the first slice reproduces it before anything is fixed, following `/tr
    (`/code-review` on Claude Code) and **checks it against `memory/review/`** (the team's standards, lessons and classes
    of defect fixed before), recording one line per item that applies: pass, not applicable with why, or fixed. Every
    finding, from this self review or from the review after the push (step 6), gets a row in
-   `memory/review/findings.md`: its class, its severity, and whether it was caught by the self review. **Write the self
+   `memory/review/findings.md`: its class, its severity, its family (one of the words that file lists,
+   `other` when none fits), and whether it was caught by the self review. **Write the self
    review down** in `sessions/<item>/self-review.md` (template: `self-review.md`): one section per run, its heading naming
    the base and the full head commit, `Read:` the files it read, `Findings:` where every finding ends in its verdict
    (`: fixed <commit>`, `: refuted (<evidence>)`, `: asked`; a standard `: pass` or `: not applicable, <why>`;

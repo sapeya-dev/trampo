@@ -58,6 +58,11 @@ reject. An edit the list shows as rejected is not proposed again without new evi
 A repeat is found by its fingerprint, not by reading: `EV report` prints every `<system>:<failure-class>` seen in more
 than one session, and `memory/shared/known-issues.md` holds the sightings.
 
+Review findings repeat by family, hardly ever by their free label, and the report's "review:" line counts only the label. In
+`memory/review/findings.md`, count by the Family column the important rows the self review did not catch: a family on two
+or more items is a repeat, and `other` or an empty cell never is. Propose a standard for the most common one only, and
+name the labels behind the number.
+
 ## 4. The periodic review
 
 Every `retro.every_days` days (in `workspace.yaml`), or when a person asks, review the last `retro.window_days` days. It
