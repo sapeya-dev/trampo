@@ -54,7 +54,8 @@ AGENT_STATE = r'(?:state/agent-[\w.-]+|\.trampo/agents/[\w.-]+|sessions/agents/[
 
 def jsonl_under(folder):
     """An expression for a .jsonl file under this folder, named from the last time the word names the folder."""
-    return rf'''{folder}/(?:(?!{folder}/)[^\s;&|<>"'])*\.jsonl'''
+    again = f'(?!{folder}/)' if shellread.in_one_run(folder) else ''
+    return rf'''{folder}/(?:{again}[^\s;&|<>"'])*\.jsonl'''
 
 
 LEDGER_FILE = jsonl_under('telemetry/events')
@@ -166,8 +167,8 @@ class Place:
 
 
 def places_from(at, folder):
-    """The places the folder leads to from at[''], with each folder on the way kept in `at`, so that one below it is one step."""
-    key, way = ('/' if folder.startswith('/') else '') + folder, []
+    """The places the folder leads to, with each folder on the way kept in `at`, so that one below it is one step."""
+    key, way = folder, []
     while key not in at:
         way.append(key)
         key = key.rpartition('/')[0]
@@ -415,7 +416,7 @@ def transcripts_why(cmd, path, cwd, data=None):
         resolved = str(here.then(p)).lower()
         return resolved.endswith('.jsonl') and (resolved in files or os.path.dirname(resolved) in flat or resolved.startswith(under))
     here = Place(cwd)
-    if path and guarded(path):
+    if path and guarded(os.path.abspath(path)):
         return said
     if not cmd:
         return None
@@ -458,7 +459,7 @@ def stub_why(ws, cmd, path, cwd):
 
     def is_stub(p):
         return str(here.then(p)).casefold() in stubs
-    if path and is_stub(path):
+    if path and is_stub(os.path.abspath(path)):
         return said
     named = [re.escape(t) for t in dict.fromkeys(PATH_WORD.findall(cmd or '')) if name.search(t) and is_stub(t)]
     return said if named and shellread.shell_write(cmd, [f'(?i:{n})' for n in named], raw=True) else None
@@ -598,7 +599,7 @@ def store_write(ws, cwd, cmd, path):
     `.git` folder, or in the folder the workspace's or this checkout's worktrees share, wherever it is kept and however
     the path to it is spelled."""
     runs = shellread.write_texts(cmd) if cmd and not path else ''
-    if not re.search(r'(?i)refs|config', runs or str(path or '')) or runs and not any(shellread.write_forms(runs)):
+    if not re.search(r'(?i)refs|config', runs or str(path or '')) or not path and not any(shellread.write_forms(runs)):
         return False, False
     found = [common.git(f, 'rev-parse', '--path-format=absolute', '--git-common-dir') for f in (ws, cwd)]
     stores = [Place(d) for ok, d in found if ok and d]
@@ -886,9 +887,9 @@ def direct_slot_why(ws, data, cmd, places=None, slots=None):
     places = places or (Place(os.path.abspath(cwd), links=False), Place(cwd))
     slots = slots or (Place(os.path.abspath(top), links=False), Place(top))
 
-    def why(places, toks):
+    def why(cwd, places, toks):
         if '-c' in toks[1:-1] and RUNS_A_FILE.fullmatch(toks[0].rsplit('/', 1)[-1]):
-            return direct_slot_why(ws, data, toks[toks.index('-c') + 1], places, slots)
+            return direct_slot_why(ws, {**data, 'cwd': cwd}, toks[toks.index('-c') + 1], places, slots)
         if toks and RUNS_A_FILE.fullmatch(toks[0].rsplit('/', 1)[-1]):
             toks = [t for t in toks[1:] if not t.startswith('-')]
         prog = toks[0] if toks else ''
@@ -899,16 +900,16 @@ def direct_slot_why(ws, data, cmd, places=None, slots=None):
         return None
     # the second reading starts in the shell's own folder again
     for said in (shellread.typed_words(cmd), [toks for _, toks in shellread.calls(cmd)]):
-        here = [p.then() for p in places]
+        here, typed = [p.then() for p in places], cwd
         for toks in map(shellread.unwrapped, said):
             if toks[:1] == ['cd'] and len(toks) > 1:
-                here = [p.go(toks[1]) for p in here]
-            elif found := why(here, toks):
+                here, typed = [p.go(toks[1]) for p in here], os.path.join(typed, os.path.expanduser(toks[1]))
+            elif found := why(typed, here, toks):
                 return found
-    at = {'': places, '/': [Place('/', links=False), Place('/')]}
-    for folder, toks, in_group in shellread.placed(cmd):
+    at = {'': [Place('/', links=False), Place('/')], cwd: places}
+    for folder, toks, in_group in shellread.placed(cmd, cwd):
         toks = shellread.unwrapped(toks) if in_group and folder is not None else []
-        if toks and toks[0] != 'cd' and (found := why(places_from(at, folder), toks)):
+        if toks and toks[0] != 'cd' and (found := why(folder, places_from(at, folder), toks)):
             return found
     return None
 
@@ -1560,8 +1561,7 @@ def moved_to(stage, folders, moved):
         out += [None] if EXPANDS.search(name) else []
         for folder in folders:
             path = os.path.join(folder or '/', name)
-            real = [os.path.realpath(path)] if '..' in name or os.path.isdir(path) else []
-            out += [p for p in (os.path.normpath(path), *real) if (folder or name.startswith('/')) and os.path.isdir(p)]
+            out += [p for p in (os.path.normpath(path), os.path.realpath(path)) if (folder or name.startswith('/')) and os.path.isdir(p)]
     return out, True
 
 

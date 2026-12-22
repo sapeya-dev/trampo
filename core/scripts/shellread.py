@@ -467,6 +467,10 @@ ENDS_A_NAME = re.compile(r"""["']?(?:[\s;&|)]|\Z)""")
 SETS = re.compile(r'(?:^|[\s;&(])(\w+)=')
 USES = re.compile(r"""(?<=\$)(\{?)(\w+)(?=\}?["']?(?:[\s;&|)]|\Z))""")
 VALUE = re.compile(r"""["']?[^\s;&|<>"']*+""")
+CLASS = r'\[(?:\\.|[^\]\\])*\]'
+# what a group that only looks around holds, or a piece of an expression that can match a character
+PIECES = re.compile(rf'\(\?<?[=!]((?:{CLASS}|\\.|[^()\[\]\\])*)\)|({CLASS}|\(\?>|\\.|.)', re.S)
+KEEPS_THE_RUN = re.compile(r"""\[(?!\^)(?:\\[wd]|\\?[^\w\s;&|<>"'\\]|\w)*\]|\\(?:[wd]|[^\w\s;&|<>"'])|\(\?>|[^\s;&<>"'\\.\[]""")
 OPTION_WORD = re.compile(r'-[\w-]*=?')
 WRITERS = {'tee': 'tee', 'truncate': 'truncate', 'in place': 'sed|perl', 'copy': 'cp|mv|install|rsync|ln|dd', 'curl': 'curl', 'wget': 'wget'}
 IN_PLACE = re.compile(r'\s-\w*i')
@@ -498,7 +502,15 @@ def write_forms(cmd):
     return forms, bool(INTERPRETER.search(cmd) and WRITE_API.search(cmd))
 
 
-def names_set(cmd, name, in_one_run):
+@functools.lru_cache(maxsize=64)
+def in_one_run(name):
+    """Whether no match of the expression can hold a quote, a space or a separator, or look past one; no when that can't be told."""
+    def keeps(piece):
+        return all(c in piece for c in (r'\s', *';&|<>"\'')) if piece.startswith('[^') else KEEPS_THE_RUN.fullmatch(piece)
+    return all(keeps(piece) if piece else re.fullmatch(CLASS, looks) or in_one_run(looks) for looks, piece in PIECES.findall(name))
+
+
+def names_set(cmd, name):
     """(variable, where the word stands) for each variable the command sets to a word that ends in the name."""
     out, at, passed, value = [], 0, 0, re.compile(f'({TOKEN}{name}){END}')
     for m in SETS.finditer(cmd):
@@ -506,7 +518,7 @@ def names_set(cmd, name, in_one_run):
         if m.start() < at or m.end() < passed:
             continue
         end = VALUE.match(cmd, m.end()).end()
-        could = not in_one_run or ENDS_A_NAME.match(cmd, end) or ')' in cmd[m.end():end]
+        could = not in_one_run(name) or ENDS_A_NAME.match(cmd, end) or ')' in cmd[m.end():end]
         found = could and value.match(cmd, m.end())
         if found:
             out.append((m[1], found.span(1)))
@@ -522,17 +534,15 @@ def write_rules(cmd, names, raw=False, by_target=False):
     name = '(?:' + '|'.join(names if raw else map(re.escape, names)) + ')'
     if not (forms or interpreter) or not re.search(name, cmd):
         return False, False
-    # a name with \S in it may run on past a quote or a separator
-    in_one_run = r'\S' not in name
-    held = [v for v, _ in names_set(cmd, name, in_one_run)] if forms and '$' in cmd else []
-    target = f'(?:{TOKEN}{name}{END}' + (rf"""|["']?\$\{{?{held[0]}\}}?{END}""" if held else '') + ')'
+    held = [v for v, _ in names_set(cmd, name)] if forms and '$' in cmd else []
     same = {v: held[0] for v in held}
 
     def writes(form, text):
-        text = without_dead_runs(text) if in_one_run else text
-        text = USES.sub(lambda m: m[1] + same.get(m[2], m[2]), text) if held else text
-        return re.search(write_rule(form, target), text)
-    form = any(writes(*f) for f in forms.items())
+        if re.search(write_rule(form, f'(?:{TOKEN}{name}{END})'), without_dead_runs(text) if in_one_run(name) else text):
+            return True
+        # apart from the names, which may hold a $ of their own
+        return held and re.search(write_rule(form, rf"""(?:["']?\$\{{?{held[0]}\}}?{END})"""), USES.sub(lambda m: m[1] + same.get(m[2], m[2]), text))
+    form = any(bool(writes(*f)) for f in forms.items())
     named = interpreter and by_target and re.search(rf"""["'][^\s"']*{name}["']""", cmd)
     return form, bool(interpreter and (named or not by_target))
 
@@ -557,7 +567,7 @@ def written_among(cmd, paths, start):
                 out.add(text[at:end])
     name = rf"""(?>[^\s;&|<>"']*?{start}[^\s;&|<>"']*)"""
     held = {}
-    for variable, word in names_set(cmd, name, True) if forms and '$' in cmd else ():
+    for variable, word in names_set(cmd, name) if forms and '$' in cmd else ():
         held.setdefault(variable, []).append(word)
     for form, text in forms.items():
         for m in re.finditer(write_rule(form, rf"""((?>["']?{name})|["']?\$\{{?\w+\}}?){END}"""), text):

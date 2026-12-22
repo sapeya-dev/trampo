@@ -103,6 +103,43 @@ class Grows(unittest.TestCase):
                 self.assertFalse(self.linear(read, piece))
 
 
+class SameAnswers(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(os.path.realpath(tmp.name))
+        self.ws = testenv.workspace(self.root / 'ws')
+        (self.ws / 'sub').mkdir()
+
+    def test_a_slot_program_is_judged_in_the_folder_it_runs_in(self):
+        for cmd, refused in (('[ -d x ] || cd WS; (cd sub); { slots/run.py; }', True), ('if x; then cd WS; else true; fi && { f() { bash slots/run.py; }; }', True),
+                             ("[ -d x ] || cd WS; (cd sub); { sh -c '( slots/run.py )'; }", True), ('$(cd "" || cd /tmp; cd ..) & { cd WS || ../slots/run.py; } & bash slots/run.py', False)):
+            with self.subTest(cmd):
+                self.assertEqual(bool(hooks.direct_slot_why(self.ws, {'cwd': str(self.ws)}, cmd.replace('WS', str(self.ws)))), refused)
+
+    def test_a_transcript_is_known_whatever_its_folder_is_called(self):
+        for name in ("o'b", 'o"b', 'a b', 'a\\b', 'a$b', 'é', 'a<b'):
+            folder = self.root / name
+            folder.mkdir()
+            said = str(folder / 'c1.jsonl')
+            q = "'" if '"' in name or '$' in name else '"'
+            for cmd in (f'x={q}{said}{q}; cp y "$x"', f'x={q}{said}{q}\necho a > $x', f'echo a > {q}{"./" * 200}{said}{q}', f'cp y {q}{said}{q}'):
+                with self.subTest(cmd):
+                    self.assertTrue(hooks.transcripts_why(cmd, None, str(self.ws), {'transcript_path': said}))
+
+    def test_a_control_folder_is_known_whatever_the_workspace_is_called(self):
+        for name in ("a'b c", 'a"b c', 'a b'):
+            ws = testenv.workspace(self.root / name / 'ws')
+            for path in (f'/{"./" * 200}{ws}/slots/x', f'{ws}/slots/x'):
+                with self.subTest(path):
+                    self.assertEqual(hooks.written_controls(ws, f"echo a > n; tee -a '{path}' n")[0], {'slots/'})
+
+    def test_a_variable_is_read_as_the_name_without_changing_other_text(self):
+        for cmd in ('a=refs/y; b=refs/z; echo x > refs/x$b', 'a=refs/y; b=refs/z; echo x > $b'):
+            with self.subTest(cmd):
+                self.assertTrue(shellread.shell_write(cmd, ['refs/y', 'refs/z', 'refs/x$b']))
+
+
 class SameWords(unittest.TestCase):
     def test_words_are_split_as_shlex_splits_them(self):
         pick = random.Random(197)
