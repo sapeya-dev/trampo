@@ -502,8 +502,10 @@ class Rounds(test_run.Case):
         self.assertIn('cannot be read', self.write({'op': 'move', 'item': 'W-1', 'to': 'Ready', 'why': 'evidence is in'}, status=1))
 
 
+UNREAD = 'cannot be read: a person repairs it. Removing it makes Trampo forget what every item asked, shared and posted'
 DAMAGED = {
-    'empty': '', 'not JSON': '{not json', 'nested too deep': '[' * 200000, 'a list': '[]', 'an entry of text': '{"W-1": "x"}', 'an entry of null': '{"W-1": null}',
+    'empty': '', 'not JSON': '{not json', 'nested too deep': '[' * 200000, 'a list': '[]',
+    'an entry of text': '{"W-1": "x"}', 'an entry of null': '{"W-1": null}',
     'another item\'s entry': '{"W-2": "x"}', 'a nested proof': '{"W-1": {"commit": "aaa1111", "proof": {"p": 1}}}',
     'proofs of text': '{"W-1": {"commit": "aaa1111", "proof": "p", "proofs": "p"}}',
     'a commit in proofs': '{"W-1": {"commit": "aaa1111", "proof": "p", "proofs": {"p": 7}}}', 'no permission': None}
@@ -650,7 +652,7 @@ class ReadyThenCommit(test_run.Case):
                                  (('confirm', 'W-1'), 1)):
                 with self.subTest(what, args=args), mock.patch('slot.main', return_value=0) as merged:
                     said = self.cmd(*args, status=status)
-                    self.assertIn(f'{f} cannot be read: a person repairs it. Removing it makes Trampo forget what every item asked, shared and posted', said)
+                    self.assertIn(f'{f} {UNREAD}', said)
                     self.assertNotIn('publish W-1', said)
                     self.assertFalse(merged.called)
             if text is not None:

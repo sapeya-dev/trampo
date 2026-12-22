@@ -279,7 +279,7 @@ class Verdict(unittest.TestCase):
         for what, text in test_outward.DAMAGED.items():
             with self.subTest(what):
                 f = test_outward.damage(self.ws, text)
-                self.assertEqual(self.verdict()['waits'], [f'{f} cannot be read: a person repairs it. Removing it makes Trampo forget what every item asked, shared and posted'])
+                self.assertEqual(self.verdict()['waits'], [f'{f} {test_outward.UNREAD}'])
                 self.assertIn(str(f), release_gate.proof_check(self.ws, 'W-1', self.head)['why'])
 
     def test_a_green_item_whose_checks_were_never_recorded_waits_and_is_not_raised(self):
