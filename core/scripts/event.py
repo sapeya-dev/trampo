@@ -730,7 +730,7 @@ RUNBOOK_LINE = re.compile(r'(?mi)^runbook:[ \t]*([^<\s].*)$')
 RUNBOOK_PATH = re.compile(r'(?<![\w./-])(?:sessions/[\w.-]+/)?runbooks/[\w./-]+\.md')
 RUNBOOK_LABEL = re.compile(r'(?i)[ \t>#*+`_\d.)\[\]x-]*runbooks?[*_`]*:[*_`]*')
 # a path or a link to one that ends its item, or that a remark follows
-RUNBOOK_ITEM = re.compile(r'(?:\d+[.)]\s+)?(?:\[[^\]]*\]\()?[`*<]*([\w./-]+\.\w+)[`*>)]*(?:(?P<whole>(?:\.[`*]*)?\s*$)|[.:][`*]*(?:\s|$)|\s+[(\[\u2013\u2014-])')
+RUNBOOK_ITEM = re.compile(r'(?:\d+[.)]\s+)?(?:\[[^\]]*\]\()?[`*<]*([\w./-]+\.\w+)[`*>)]*(?:(?P<whole>(?:\.[`*]*)?\s*$)|(?P<topic>[.:][`*]*(?:\s|$))|\s+[(\[\u2013\u2014-])')
 LIST_BULLET = re.compile(r'(?:[-*+]|\d+[.)])\s')
 
 
@@ -774,24 +774,27 @@ def named_runbooks(ws, item):
         text = record.read_text(encoding='utf-8', errors='replace') if record.is_file() else ''
     except OSError:
         text = ''
-    names, listing, remark = set(), False, None
+    names, listing, remark, key = set(), False, None, -1
     for line in text.splitlines():
         label = RUNBOOK_LABEL.match(line)
         indent = len(line) - len(line.lstrip(' \t>'))
         if not label and remark is not None and indent > remark and line[indent:]:
             continue
-        # a wrapped remark may put a path first on its line, so only the next bullet beside it goes on with the list
+        # a wrapped remark may put a path first on its line, and a bullet beside a bulleted key may be another topic
+        key = key if not label else indent if LIST_BULLET.match(line, indent) else -1
         listing = bool(label or line[indent:] and (listing or indent == remark and LIST_BULLET.match(line, indent)))
         listed, remark = False, None
         for part in re.split(r'[,;]|(?:^|\s)and\s', line[label.end() if label else 0:]) if listing else ():
             part = part.lstrip(' \t>*+`<-')
             found = RUNBOOK_ITEM.match(part)
+            if found and found['topic'] and not label and indent <= key:
+                found = None
             listed = listed or bool(found)
             path = found and Path(found[1])
             if path and path.parent.name in ('', 'runbooks', 'systems') and ('sessions' not in path.parts or f'sessions/{item}/' in path.as_posix()):
                 names.add(path.name)
             if part and not (found and found['whole'] is not None):
-                listing, remark = False, indent if listed else None
+                listing, remark = False, indent if listed and indent > key else None
                 break
     return names
 

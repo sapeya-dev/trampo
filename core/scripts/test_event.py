@@ -1149,7 +1149,9 @@ class CardClose(Case):
         'bullets with a colon': 'runbook:\n- {A}: closes at midnight\n- {B}: yearly', 'bold bullets with a colon': 'runbook:\n- **{A}:** new\n- `{B}`: new',
         'the owner\'s example': 'runbook:\n- {A} (new)\n- runbooks/billing.md: written after the incident, see c\n- {B}',
         'a remark after a comma': 'runbook:\n- {A}, closes at midnight\n- {B}', 'a remark that wraps': 'runbook:\n  - {A} (new, see\n    the notes: all of them)\n  - {B}',
-        'a nested remark': 'runbook:\n1. {A}: new\n   - said: by the owner\n2. {B}', 'on the line, then a bullet': 'runbook: {A} (new)\n- {B}'}
+        'a nested remark': 'runbook:\n1. {A}: new\n   - said: by the owner\n2. {B}', 'on the line, then a bullet': 'runbook: {A} (new)\n- {B}',
+        'a bullet key, deeper bullets': '- runbook:\n  - {A} (new)\n  - {B}: yearly', 'a numbered key, deeper bullets': '1. runbook:\n   - {A}: new\n   - {B} - yearly',
+        'a quoted bullet key, deeper bullets': '> - **Runbook:**\n>   - {A} (new)\n>   - {B} (new)', 'a bullet key, bullets beside it': '- runbook:\n- {A}\n- {B} (new)'}
     NAMES_NOTHING = {
         'folder only': 'runbook: sessions/item-12/runbooks/', 'braces': 'runbook: sessions/item-12/runbooks/{{ledger,audit}}.md', 'none learned': 'runbook: none learned',
         'none learned, a note': 'runbook: none learned, ledger.md and audit.md are notes', 'no line': 'nothing', 'placeholder': 'runbook: <the staged paths>',
@@ -1195,7 +1197,12 @@ class CardClose(Case):
         'the same line': ('runbook:\n- {A} (new), {N}', 'ledger.md'), 'a heading': ('runbook:\n- {A} (new)\n## Notes\n- {N}', 'ledger.md'),
         'another key': ('runbook:\n- {A} (new)\nnotes:\n- {N}', 'ledger.md'), 'another key in a bullet': ('runbook:\n- {A} (new)\n- notes: {N}\n- {N}', 'ledger.md'),
         'prose, then a bullet': ('runbook:\n- {A} (new)\nThe diff is in\n- {N}', 'ledger.md'), 'a blank line': ('runbook:\n- {A} (new)\n\n- {N}', 'ledger.md'),
-        'a bullet of an outer list': ('- close-out\n  - runbook: {A} (new)\n- {N}', 'ledger.md'), 'words, then a bullet': ('runbook:\n- {A} (new)\n- wrote the diff\n- {N}', 'ledger.md')}
+        'a bullet of an outer list': ('- close-out\n  - runbook: {A} (new)\n- {N}', 'ledger.md'), 'words, then a bullet': ('runbook:\n- {A} (new)\n- wrote the diff\n- {N}', 'ledger.md'),
+        'beside a bullet key': ('- runbook: {A} (new)\n- CHANGES.md: what I changed', 'ledger.md'), 'beside a bullet key alone': ('- runbook:\n- {A} (new)\n- CHANGES.md: what I changed', 'ledger.md'),
+        'beside a numbered key': ('1. runbook: {A} (new)\n2. CHANGES.md: what I changed', 'ledger.md'), 'beside a quoted key': ('> - runbook: {A} (new)\n> - CHANGES.md: what I changed', 'ledger.md'),
+        'beside a ticked key': ('- [x] **runbook:** {A} - new\n- CHANGES.md - what I changed', 'ledger.md'), 'beside an indented key': ('- close-out\n  - runbook: {A} (new)\n  - {N}', 'ledger.md'),
+        'a topic beside a bullet key': ('- runbook: {A}\n- CHANGES.md: what I changed', 'ledger.md'), 'a topic beside a bullet list': ('- runbook:\n- {A}\n- **CHANGES.md:** what I changed', 'ledger.md'),
+        'less deep than a bullet key': ('  - runbook:\n- {A} (new)\n- {N}', 'ledger.md')}
 
     def test_a_file_the_entry_mentions_and_does_not_list_stays_staged(self):
         self.card('runbook: none learned')
