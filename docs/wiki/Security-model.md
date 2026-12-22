@@ -96,9 +96,16 @@ must carry the text and the time of a message in the transcript, and a record a 
 or change in it.
 
 Known limits: a copy that reached the team branch before this rule, or past the hook, with another time or none cannot
-be told from a second message. A merge yes is weaker: an exact copy of a used one opens no second merge, but a merge
-reads the ledger alone and never the transcript, so a record written by hand, a copy with another time included, does.
-What stands before that is the gate hook, which keeps a session from writing the ledger.
+be told from a second message.
+
+A merge yes is used once for each review it names. It counts as used by the message's hash or the reply's id, the gate
+and the review, so a copy of a used record opens no second merge, whatever its time, session or approver says. The same
+words typed again are no new yes. A yes is used up when the code host reports the merge done, not when it refuses or
+fails. A merge reads the ledger alone and never the transcript, so that it also runs on a machine without it. These
+still pass: a record written by hand, which a copy with an invented hash, with its hash removed or given another
+review's id is; a copy of a record whose use this clone has not received; and two merges of one review started at the
+same moment, which both reach the code host. What stands before the first is the gate hook, which keeps a session from
+writing the ledger.
 
 The text of the change is not bound to the yes. The branch rule on the code host is what stands behind that.
 

@@ -174,6 +174,10 @@ name does not say its effect is made strong by listing its name under `strong_ga
   is refused. Which yes was used is read from every commit of the team branch, and an id in any older shape of the
   line counts as used. So a push from a shallow clone is refused until `git fetch --unshallow origin` has run. The
   text of the change is not bound to the yes; the branch rule on the code host is what stands behind that.
+
+  A merge yes is used once for each review it names, by the message's hash or the reply's id, whatever time its record
+  carries: a merge does not read the transcript, so the time proves nothing there. The same words typed again are no new
+  yes for that review. A record with an invented hash, or with its hash removed, still opens a merge.
 - **storage: files.** The file changes only through `event.py journal --approval proposals/<file>.md`, after an
   approver said yes to that proposal by name; the proposal lists the file under `target:`. The health check fails a
   control file written any other way.
