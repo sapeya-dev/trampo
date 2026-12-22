@@ -281,10 +281,15 @@ These are stated in `core/protocols/gates.md` as known ways past the hooks.
   a backslash is missed by the `secret-read` check. A second reading that is not done 10 seconds into the hook is
   dropped, so a very long command that only this reading would refuse goes through.
 - A command in a `{ }` or `( )` group, a loop, an `if`, a `case`, a function (also one that is only defined), a
-  substitution, or after `!`, `time` or `coproc` is read as if it stood alone. Still missed there: a command in a
-  heredoc whose body is given to a shell, or in a `case` inside a quoted substitution (`"$(case a in a) ...;; esac)"`);
-  a control file written, or a push piped, in backticks or a quoted substitution; and the folder of a push, when an
-  earlier group on the line also ran a relative `cd`.
+  substitution, or after `!`, `time` or `coproc` is read as if it stood alone in the folder it runs in: a `cd` in round
+  brackets, a substitution, a pipeline or a `&` ends with it, one in curly brackets, an `if` or a loop stays. Where the
+  text can't tell the folder, a check that needs it lets the command through: after branches that end in different
+  folders, after a `cd` behind `||`, and for a function's commands when a later `cd` moves. An `if`, a `&&` or a loop
+  with a `cd` is read as if it ran once. The agent check does not read a quoted argument this way, so a commit message
+  in single quotes that names a command in backticks passes in a worker. Still missed: a command in a heredoc whose body
+  is given to a shell, or in a `case` inside a substitution that is an argument (`cat "$(case a in a) ...;; esac)"`,
+  `cat <(case a in a) ...;; esac)`); a control file written, or a push piped, in backticks or a quoted substitution; and
+  zsh's own forms `repeat 3 { }`, `=( )`, `{x}` with no spaces and `if [[ ]] { }`.
 - A hook that reads a command is passed by rewording it: quoting, a variable, a wrapper script, a function,
   command substitution, a tool the wiring does not list.
 - A hook that times out or throws lets the call through. Every hook lets the call through when it cannot tell.
