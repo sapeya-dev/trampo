@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import os
+import random
 import shutil
 import signal
 import subprocess
@@ -19,6 +20,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import testenv  # noqa: E402
 import common  # noqa: E402
+import hooks  # noqa: E402
 import sync  # noqa: E402
 
 
@@ -62,6 +64,26 @@ class Case(unittest.TestCase):
 
     def rev(self, name, repo=None):
         return testenv.sh(repo or self.ws, 'git', 'rev-parse', name).strip()
+
+    def session(self):
+        """What a session start says, and the exit code of the sync it starts, run to its end here."""
+        ran = []
+        with unittest.mock.patch.object(hooks, 'detach', lambda argv, log: ran.append(self.sync(argv[-1]))), \
+                unittest.mock.patch.object(hooks, 'install_hooks', return_value=[]):
+            said = hooks.start({'cwd': str(self.ws)})
+        return said['say'] if said else '', ran[0][0]
+
+    def files(self, top):
+        return {p.relative_to(top): p.read_bytes() if p.is_file() else None for p in top.rglob('*')}
+
+    def move_the_workspace(self, w):
+        self.ws = self.ws.rename(self.ws.with_name('moved ws'))
+
+    def half_clean(self, w):
+        (w / 'sub').mkdir()
+        for p in w.iterdir():
+            if p.is_file():
+                p.unlink()
 
     def level(self):
         return self.rev('HEAD') == self.rev('refs/heads/main', self.origin)
@@ -277,6 +299,819 @@ class Appends(Case):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class Accounted(Case):
+    """Every local commit is replayed, named as skipped, or named in an error that keeps the local commits."""
+    MODE = ()
+    LEDGER = 'telemetry/events/s1.jsonl'
+
+    def base(self, **files):
+        self.commit(self.ws, 'base', **files)
+        testenv.sh(self.ws, 'git', 'push', '-q')
+
+    def mine(self, name, *texts):
+        for n, text in enumerate(texts, 1):
+            self.commit(self.ws, f'mine {n}', **{name: text})
+
+    def ends_with(self, name, text):
+        code, said = self.sync(*self.MODE)
+        self.assertEqual(code, 0, said)
+        self.assertTrue(self.level())
+        self.assertEqual((self.ws / name).read_text(), text, said)
+        return said
+
+    def replay_folder(self, text):
+        return Path(text.split('worktree: ')[1].split('\n')[0])
+
+    def conflicts(self, subject):
+        before = self.rev('HEAD')
+        code, text = self.sync(*self.MODE)
+        self.assertEqual(code, 0 if self.MODE else 2, text)
+        self.assertIn(subject, text)
+        kept = testenv.sh(self.ws, 'git', 'for-each-ref', '--format=%(objectname)', 'refs/sync/stranded/').strip()
+        self.assertEqual(kept if self.MODE else self.rev('HEAD'), before)
+
+    def filter(self, command):
+        testenv.sh(self.ws, 'git', 'config', 'filter.guard.required', 'true')
+        testenv.sh(self.ws, 'git', 'config', 'filter.guard.clean', 'cat')
+        testenv.sh(self.ws, 'git', 'config', 'filter.guard.smudge', command)
+
+    def test_a_second_copy_of_a_line_is_replayed(self):
+        self.base(**{'notes.md': 'Status: open\nnote\n'})
+        self.theirs('theirs', **{'theirs.md': 'theirs\n'})
+        self.mine('notes.md', 'Status: open\nnote\nStatus: open\n')
+        self.ends_with('notes.md', 'Status: open\nnote\nStatus: open\n')
+
+    def test_a_change_taken_back_ends_as_it_was(self):
+        self.base(**{'notes.md': 'right\n'})
+        self.theirs('theirs', **{'theirs.md': 'theirs\n'})
+        self.mine('notes.md', 'wrong\n', 'right\n')
+        self.ends_with('notes.md', 'right\n')
+
+    def test_a_commit_git_cannot_replay_stops_the_sync_and_is_named(self):
+        self.base(**{'.gitattributes': '*.guard filter=guard\n'})
+        self.theirs('theirs', **{'theirs.md': 'theirs\n'})
+        self.mine('a.guard', 'one\n')
+        self.commit(self.ws, 'after it', **{'b.guard': 'two\n'})
+        self.filter('false')
+        before, shared = self.rev('HEAD'), self.rev('refs/heads/main', self.origin)
+        code, text = self.sync(*self.MODE)
+        self.assertEqual(code, 1, text)
+        self.assertIn('mine 1', text)
+        self.assertIn('smudge filter', text)
+        self.assertEqual((self.rev('HEAD'), self.rev('refs/heads/main', self.origin)), (before, shared))
+        self.filter('cat')
+        self.ends_with('a.guard', 'one\n')
+        self.assertTrue((self.ws / 'b.guard').exists())
+
+    def test_only_the_commit_a_colleague_shared_with_more_is_skipped_and_named(self):
+        self.base(**{'b.md': 'one\n'})
+        self.theirs('theirs', **{'b.md': 'ONE\ntwo\nthree\n'})
+        self.commit(self.ws, 'first', **{'a.md': 'a\n'})
+        self.commit(self.ws, 'middle', **{'b.md': 'one\ntwo\n'})
+        self.commit(self.ws, 'last', **{'c.md': 'c\n'})
+        text = self.ends_with('b.md', 'ONE\ntwo\nthree\n')
+        self.assertRegex(text, 'skipped, .*middle')
+        self.assertEqual(testenv.sh(self.ws, 'git', 'log', '--format=%s', '-3').split(), ['last', 'first', 'theirs'])
+
+    def test_a_ledger_a_colleague_shared_in_another_order_keeps_each_line_once(self):
+        self.base(**{self.LEDGER: '1\n'})
+        self.theirs('theirs', **{self.LEDGER: '1\n3\n2\n'})
+        shared = self.rev('refs/heads/main', self.origin)
+        self.mine(self.LEDGER, '1\n2\n', '1\n2\n3\n')
+        self.ends_with(self.LEDGER, '1\n3\n2\n')
+        self.assertEqual(self.rev('HEAD'), shared)
+
+    def test_a_commit_that_differs_from_a_shared_one_only_in_spaces_is_replayed_or_kept(self):
+        self.base(**{'notes.md': 'a\nb\n'})
+        self.theirs('theirs', **{'notes.md': 'a\n  b\n'})
+        self.mine('notes.md', 'a\n    b\n')
+        self.conflicts('mine 1')
+
+    def test_one_shared_commit_accounts_for_one_local_commit(self):
+        self.base(**{'notes.md': 'right\n'})
+        self.theirs('theirs', **{'notes.md': 'wrong\n'})
+        self.mine('notes.md', 'wrong\n', 'right\n', 'wrong\n')
+        self.assertIn('already shared', self.ends_with('notes.md', 'wrong\n'))
+        self.assertEqual(testenv.sh(self.ws, 'git', 'log', '--format=%s', '-3').splitlines(), ['mine 3', 'mine 2', 'theirs'])
+
+    def test_a_moved_line_is_not_taken_as_shared(self):
+        self.base(**{'board.md': 'Doing\nx\n\n-\n-\n-\n\nDone\nz\n'})
+        self.theirs('theirs', **{'board.md': 'Doing\nx\nq\n\n-\n-\n-\n\nDone\nz\nw\n'})
+        self.mine('board.md', 'Doing\n\n-\n-\n-\n\nDone\nz\nx\n')
+        self.conflicts('mine 1')
+
+    def test_an_edit_made_in_a_merge_is_sent_and_an_empty_commit_is_named(self):
+        self.theirs('theirs', **{'theirs.md': 'theirs\n'})
+        self.mine('mine.md', 'mine\n')
+        testenv.sh(self.ws, 'git', 'pull', '-q', '--no-rebase', '--no-edit')
+        testenv.sh(self.ws, 'git', 'commit', '-q', '--allow-empty', '-m', 'nothing in it')
+        self.theirs('more', **{'more.md': 'more\n'})
+        testenv.sh(self.ws, 'git', 'pull', '-q', '--no-rebase', '--no-commit')
+        self.commit(self.ws, 'merge with an edit', **{'mine.md': 'mine\nedited\n'})
+        text = self.ends_with('mine.md', 'mine\nedited\n')
+        self.assertRegex(text, 'skipped, .*Merge branch')
+        self.assertRegex(text, 'skipped, .*nothing in it')
+
+    def test_commits_are_replayed_again_when_a_colleague_shares_first(self):
+        self.mine('notes.md', 'one\ntwo\n', 'one\n')
+        real, late = sync.Sync.replay, [lambda: self.theirs('late', **{'late.md': 'late\n'})]
+
+        def replay(s):
+            real(s)
+            if late:
+                late.pop()()
+        with unittest.mock.patch.object(sync.Sync, 'replay', replay):
+            self.assertIn('attempt 2', self.ends_with('notes.md', 'one\n'))
+        self.assertTrue((self.ws / 'late.md').exists())
+
+
+    def test_a_message_is_kept_as_it_is(self):
+        sh = lambda repo, *args, **kw: subprocess.run(['git', '-C', str(repo), *args], check=True, capture_output=True, **kw).stdout
+        messages = [b'#12 log\n', b'# only\n# comments\n', b';own comment char\n', b'ends in \\\n', b'caf\xe9 \xff\n', b'a\n\n\n# b  \n\n', b'']
+        sh(self.ws, 'config', 'core.commentChar', ';')
+        for n, message in enumerate(messages):
+            with self.subTest(message):
+                # git itself writes a message that is not UTF-8 as the same text in UTF-8
+                kept = message.decode('latin-1').encode() if b'\xe9' in message else message
+                self.theirs(f'theirs {n}', **{self.LEDGER: (self.ws / self.LEDGER).read_text() + f'theirs {n}\n'})
+                with (self.ws / self.LEDGER).open('a') as f:
+                    f.write(f'mine {n}\n')
+                sh(self.ws, 'commit', '-q', '-a', '--allow-empty-message', '--cleanup=verbatim', '-F', '-', input=message)
+                code, text = self.sync(*self.MODE)
+                self.assertEqual((code, self.level()), (0, True), text)
+                self.assertEqual(sh(self.ws, 'cat-file', 'commit', 'HEAD').split(b'\n\n', 1)[1], kept)
+                self.assertIn(f'theirs {n}\nmine {n}\n', (self.ws / self.LEDGER).read_text())
+
+    def test_a_line_a_colleague_shared_in_a_file_they_renamed_is_skipped(self):
+        text = ''.join(f'line {n}\n' for n in range(12))
+        self.base(**{'docs/a.md': text})
+        self.mine('docs/a.md', text + 'mine\n')
+        testenv.sh(self.other, 'git', 'pull', '-q')
+        testenv.sh(self.other, 'git', 'mv', 'docs/a.md', 'docs/z.md')
+        self.theirs('theirs', **{'docs/z.md': text + 'mine\nmore\n'})
+        self.assertRegex(self.ends_with('docs/z.md', text + 'mine\nmore\n'), 'skipped, .*mine 1')
+
+    def test_a_ledger_line_shared_out_of_turn_does_not_stop_the_ones_after_it(self):
+        self.base(**{self.LEDGER: '1\n'})
+        self.theirs('theirs', **{self.LEDGER: '1\nm1\ntheirs\n'})
+        for n, lines in enumerate(('1\nm0\n', '1\nm0\nm1\n', '1\nm0\nm1\nm2\n')):
+            self.commit(self.ws, f'mine {n}', **{self.LEDGER: lines, f'n{n}.md': 'n\n'})
+        self.assertNotIn('conflict', self.ends_with(self.LEDGER, '1\nm1\ntheirs\nm0\nm2\n'))
+        self.assertTrue(all((self.ws / f'n{n}.md').exists() for n in range(3)))
+
+
+    def test_a_commit_hook_runs_when_the_sync_settles_a_conflict_and_can_refuse(self):
+        for name in ('pre-commit', 'commit-msg'):
+            with self.subTest(name):
+                self.tearDown()
+                self.setUp()
+                self.theirs('theirs', **{self.LEDGER: '{"n": 1}\ntheirs\n'})
+                self.mine(self.LEDGER, '{"n": 1}\nmine\n')
+                self.commit(self.ws, 'clean', **{'fine.md': 'fine\n'})
+                hook, before = self.ws / '.git' / 'hooks' / name, self.rev('HEAD')
+                hook.parent.mkdir(exist_ok=True)
+                hook.write_text('#!/bin/sh\necho refused by the hook >&2\nexit 1\n')
+                hook.chmod(0o755)
+                code, text = self.sync(*self.MODE)
+                self.assertEqual(code, 0 if self.MODE else 1, text)
+                self.assertRegex(text, 'could not replay .*mine 1: refused by the hook')
+                if self.MODE:
+                    self.assertTrue(self.level() and (self.ws / 'fine.md').exists())
+                else:
+                    self.assertEqual(self.rev('HEAD'), before)
+
+
+class AccountedStranding(Accounted):
+    MODE = ('--strand',)
+
+    def test_one_commit_git_cannot_replay_is_set_aside_and_the_rest_is_shared(self):
+        self.base(**{'.gitattributes': '*.guard filter=guard\n'})
+        self.theirs('theirs', **{'theirs.md': 'theirs\n'})
+        self.mine('a.guard', 'one\n')
+        self.commit(self.ws, 'after it', **{'fine.md': 'fine\n'})
+        self.filter('false')
+        before = self.rev('HEAD')
+        text = self.ends_with('fine.md', 'fine\n')
+        self.assertRegex(text, 'set aside: .*mine 1')
+        self.assertIn('smudge filter', text)
+        self.assertEqual(testenv.sh(self.ws, 'git', 'for-each-ref', '--format=%(objectname)', 'refs/sync/stranded/').strip(), before)
+
+
+class Resumed(Case):
+    mine, filter, replay_folder = Accounted.mine, Accounted.filter, Accounted.replay_folder
+
+    def waiting(self):
+        self.theirs('theirs', **{'notes.md': 'theirs\n', '.gitattributes': '*.guard filter=guard\n'})
+        self.mine('notes.md', 'mine\n')
+        self.commit(self.ws, 'after it', **{'a.guard': 'one\n'})
+        return self.replay_folder(self.sync()[1])
+
+    def settle(self, w):
+        (w / 'notes.md').write_text('both\n')
+        testenv.sh(w, 'git', 'add', 'notes.md')
+
+    def test_a_pick_dropped_by_hand_still_waits(self):
+        w = self.waiting()
+        testenv.sh(w, 'git', 'cherry-pick', '--abort')
+        code, text = self.sync('--continue')
+        self.assertEqual(code, 2, text)
+        self.assertIn('mine 1', text)
+        self.settle(w)
+        testenv.sh(w, 'git', 'commit', '-q', '-m', 'settled by hand')
+        code, text = self.sync('--continue')
+        self.assertEqual((code, (self.ws / 'notes.md').read_text()), (0, 'both\n'), text)
+
+    def test_a_conflict_not_settled_waits_again_and_its_folder_is_left_alone(self):
+        w = self.waiting()
+        (w / 'notes.md').write_text('half settled\n')
+        for _ in range(2):
+            code, text = self.sync('--continue')
+            self.assertEqual((code, (w / 'notes.md').read_text()), (2, 'half settled\n'), text)
+        self.settle(w)
+        self.assertEqual(self.sync('--continue')[0], 0)
+        code, text = self.sync('--continue')
+        self.assertEqual(code, 1, text)
+        self.assertIn('no sync in progress', text)
+
+    def killed(self, verb, nth, done, *mode):
+        """Runs a sync that dies just before or just after its nth git call of that verb."""
+        real, seen = sync.git, []
+
+        def git(cwd, *args):
+            hit = verb in args and 'worktree' not in args
+            seen.extend([1] * hit)
+            if hit and len(seen) == nth and not done:
+                raise KeyboardInterrupt
+            r = real(cwd, *args)
+            if hit and len(seen) == nth:
+                raise KeyboardInterrupt
+            return r
+        with unittest.mock.patch.object(sync, 'git', git), self.assertRaises(KeyboardInterrupt):
+            self.sync(*mode)
+        return Path((self.ws / '.git' / sync.NAME).read_text().split('worktree=')[1].split('\n')[0])
+
+    def test_what_a_killed_sync_left_half_done_is_done_again(self):
+        ledger = Accounted.LEDGER
+        states = {'before a pick': ('cherry-pick', 2, False), 'during a pick': ('cherry-pick', 2, False),
+                  'after a clean pick': ('cherry-pick', 2, True), 'after a conflicted pick': ('cherry-pick', 1, True),
+                  'while a ledger is merged': ('add', 2, False), 'after a ledger is merged': ('add', 2, True),
+                  'before the soft reset': ('--soft', 1, False), 'between the soft reset and the commit': ('--soft', 1, True),
+                  'after the commit, before the record': ('commit', 2, True), 'before the first reset': ('--hard', 1, False)}
+        for name, point in states.items():
+            with self.subTest(name):
+                self.tearDown()
+                self.setUp()
+                self.theirs('theirs', **{ledger: '{"n": 1}\nm1\n'})
+                self.commit(self.ws, 'c0', **{ledger: '{"n": 1}\nm0\n', 'n0.md': 'n\n'})
+                self.commit(self.ws, 'c1', **{ledger: '{"n": 1}\nm0\nm1\n', 'n1.md': 'n\n'})
+                w = self.killed(*point)
+                if name == 'during a pick':
+                    (w / 'n1.md').write_text('half writ')
+                    Path(testenv.sh(w, 'git', 'rev-parse', '--absolute-git-dir').strip(), 'index.lock').write_text('')
+                code, text = self.sync('--continue')
+                self.assertEqual((code, self.level()), (0, True), text)
+                self.assertEqual((self.ws / ledger).read_text(), '{"n": 1}\nm1\nm0\n')
+                self.assertEqual(testenv.sh(self.ws, 'git', 'log', '--format=%s', '-3').split(), ['c1', 'c0', 'theirs'])
+                self.assertEqual((self.ws / 'n1.md').read_text(), 'n\n')
+
+    def test_a_kill_after_a_settled_conflict_keeps_what_was_settled(self):
+        self.settle(self.waiting())
+        self.killed('cherry-pick', 1, True, '--continue')
+        code, text = self.sync('--continue')
+        self.assertEqual((code, (self.ws / 'notes.md').read_text(), (self.ws / 'a.guard').read_text()), (0, 'both\n', 'one\n'), text)
+
+    def test_a_killed_stranding_run_starts_over_and_names_what_it_had_set_aside(self):
+        self.theirs('theirs', **{'notes.md': 'theirs\n'})
+        self.mine('notes.md', 'mine\n')
+        self.commit(self.ws, 'after it', **{'fine.md': 'fine\n'})
+        self.killed('cherry-pick', 2, False, '--strand')
+        code, text = self.sync('--continue')
+        self.assertEqual(code, 2, text)
+        self.assertRegex(text, 'commit: .*mine 1')
+
+    def test_a_failure_after_a_settled_conflict_keeps_what_was_settled(self):
+        w = self.waiting()
+        self.settle(w)
+        self.filter('false')
+        code, text = self.sync('--continue')
+        self.assertEqual(code, 1, text)
+        self.assertIn('after it', text)
+        self.filter('cat')
+        code, text = self.sync('--continue')
+        self.assertEqual((code, (self.ws / 'notes.md').read_text()), (0, 'both\n'), text)
+        self.assertEqual((self.ws / 'a.guard').read_text(), 'one\n')
+
+    def test_a_settled_conflict_survives_a_colleague_sharing_first(self):
+        w = self.waiting()
+        self.settle(w)
+        self.theirs('late', **{'late.md': 'late\n'})
+        code, text = self.sync('--continue')
+        self.assertEqual((code, (self.ws / 'notes.md').read_text()), (0, 'both\n'), text)
+        self.assertTrue(self.level() and (self.ws / 'late.md').exists() and (self.ws / 'a.guard').exists())
+
+    def test_a_replay_an_older_sync_recorded_is_not_continued(self):
+        self.waiting()
+        state = self.ws / '.git' / sync.NAME
+        state.write_text(''.join(l for l in state.read_text().splitlines(True) if not l.startswith('todo=')))
+        before = self.rev('refs/heads/main', self.origin)
+        code, text = self.sync('--continue')
+        self.assertEqual(code, 1, text)
+        self.assertIn('--abort', text)
+        self.assertEqual(self.rev('refs/heads/main', self.origin), before)
+
+
+class Asked(Case):
+    """A sync that stopped and asked keeps whatever a person then does in the folder it named."""
+    mine, filter, replay_folder, killed = Accounted.mine, Accounted.filter, Accounted.replay_folder, Resumed.killed
+    LEDGER = Accounted.LEDGER
+    KINDS = ('conflict', 'hook', 'git', 'push')
+
+    def hook(self, repo, name, text):
+        hook = repo / 'hooks' / name
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text(f'#!/bin/sh\n{text}\n')
+        hook.chmod(0o755)
+        return hook
+
+    def stopped(self, kind):
+        """The folder after a settled conflict, then a stop of this kind; repair() takes its cause away."""
+        (self.ws / '.git' / 'info' / 'exclude').write_text('*.ign\n.tmp/\n')
+        self.theirs('theirs', **{'notes.md': 'theirs\n', 'b.md': 'theirs\n', self.LEDGER: '{"n": 1}\ntheirs\n',
+                                 '.gitattributes': '*.guard filter=guard\n'})
+        self.mine('notes.md', 'mine\n')
+        second = {'conflict': {'b.md': 'mine\n'}, 'hook': {self.LEDGER: '{"n": 1}\nmine\n'}}
+        self.commit(self.ws, 'second', **second.get(kind, {'a.guard': 'one\n'}))
+        self.commit(self.ws, 'third', **{'third.md': 'third\n'})
+        w = self.replay_folder(self.sync()[1])
+        self.addCleanup(shutil.rmtree, w, True)
+        (w / 'notes.md').write_text('both\n')
+        testenv.sh(w, 'git', 'add', 'notes.md')
+        self.repair = lambda: None
+        if kind == 'hook':
+            refuse = f'git show :{self.LEDGER} | grep -q "^mine$" && {{ echo refused by the hook >&2; exit 1; }}\nexit 0'
+            self.repair = self.hook(self.ws / '.git', 'pre-commit', refuse).unlink
+        if kind == 'git':
+            self.filter('false')
+            self.repair = lambda: self.filter('cat')
+        if kind == 'push':
+            self.repair = self.hook(self.origin, 'pre-receive', 'exit 1').unlink
+        code, text = self.sync('--continue')
+        self.assertEqual(code, 2 if kind == 'conflict' else 1, text)
+        return w
+
+    def shared(self, name):
+        return subprocess.run(['git', '-C', str(self.origin), 'show', f'main:{name}'], capture_output=True, text=True).stdout
+
+    def subjects(self):
+        return testenv.sh(self.origin, 'git', 'log', '--format=%s', 'main').splitlines()
+
+    def test_a_file_fixed_after_a_hook_refused_is_shared(self):
+        for how in ('added', 'committed', 'committed twice'):
+            with self.subTest(how):
+                self.tearDown()
+                self.setUp()
+                w = self.stopped('hook')
+                (w / self.LEDGER).write_text('{"n": 1}\ntheirs\nMINE\n')
+                testenv.sh(w, 'git', 'add', self.LEDGER)
+                if how != 'added':
+                    testenv.sh(w, 'git', 'commit', '-q', '-m', 'by hand')
+                if how == 'committed twice':
+                    self.commit(w, 'by hand too', **{self.LEDGER: '{"n": 1}\ntheirs\nMINE\nmore\n'})
+                code, text = self.sync('--continue')
+                self.assertEqual((code, self.level()), (0, True), text)
+                self.assertEqual(self.shared(self.LEDGER), '{"n": 1}\ntheirs\nMINE\n' + 'more\n' * (how == 'committed twice'))
+                self.assertEqual((self.shared('notes.md'), self.shared('third.md')), ('both\n', 'third\n'))
+
+    def test_a_stop_a_person_changed_nothing_after_goes_on_once_its_cause_is_gone(self):
+        for kind in self.KINDS:
+            with self.subTest(kind):
+                self.tearDown()
+                self.setUp()
+                self.stopped(kind)
+                self.repair()
+                code, text = self.sync('--continue')
+                if kind == 'conflict':
+                    self.assertEqual(code, 2, text)
+                    continue
+                self.assertEqual((code, self.level()), (0, True), text)
+                self.assertEqual(self.subjects()[:3], ['third', 'second', 'mine 1'])
+
+    def test_a_file_made_by_hand_after_git_failed_is_kept(self):
+        for how in ('edited', 'added', 'committed'):
+            with self.subTest(how):
+                self.tearDown()
+                self.setUp()
+                w = self.stopped('git')
+                self.repair()
+                (w / 'a.guard').write_text('by hand\n')
+                if how != 'edited':
+                    testenv.sh(w, 'git', 'add', '--sparse', 'a.guard')
+                if how == 'committed':
+                    testenv.sh(w, 'git', 'commit', '-q', '-m', 'by hand')
+                code, text = self.sync('--continue')
+                if how == 'edited':
+                    self.assertEqual((code, (w / 'a.guard').read_text()), (1, 'by hand\n'), text)
+                    self.assertIn('a.guard', text)
+                    continue
+                self.assertEqual((code, self.shared('a.guard')), (0, 'by hand\n'), text)
+
+    def test_work_in_no_commit_stops_every_continue_and_what_the_message_says_works(self):
+        for kind in self.KINDS:
+            for name in ('new.md', 'kept.ign'):
+                with self.subTest(kind=kind, name=name):
+                    self.tearDown()
+                    self.setUp()
+                    w = self.stopped(kind)
+                    self.repair()
+                    if kind == 'conflict':
+                        (w / 'b.md').write_text('both\n')
+                        testenv.sh(w, 'git', 'add', 'b.md')
+                    (w / name).write_text('by hand\n')
+                    for _ in range(2):
+                        code, text = self.sync('--continue')
+                        self.assertEqual((code, (w / name).read_text()), (1, 'by hand\n'), text)
+                        self.assertIn(name, text)
+                    testenv.sh(w, 'git', 'add', '-f', '--sparse', name)
+                    testenv.sh(w, 'git', 'commit', '-q', '-m', 'by hand')
+                    code, text = self.sync('--continue')
+                    self.assertEqual((code, self.shared(name)), (0, 'by hand\n'), text)
+                    self.assertEqual(self.shared('third.md'), 'third\n')
+
+    def test_a_kill_after_a_settlement_was_taken_over_and_before_its_record_keeps_it(self):
+        for text, point in (('both\n', ('commit', 1, True)), ('theirs\n', ('commit', 1, True)), ('theirs\n', ('--hard', 1, False))):
+            with self.subTest(text=text, point=point):
+                self.tearDown()
+                self.setUp()
+                w = self.stopped('conflict')
+                (w / 'b.md').write_text(text)
+                testenv.sh(w, 'git', 'add', 'b.md')
+                if text == 'theirs\n' and point[0] == 'commit':
+                    with unittest.mock.patch.object(sync.Sync, 'save', side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                        self.sync('--continue')
+                else:
+                    self.killed(*point, '--continue')
+                code, said = self.sync('--continue')
+                self.assertEqual((code, self.shared('b.md'), self.shared('third.md')), (0, text, 'third\n'), said)
+
+    def test_a_filter_that_fails_after_the_push_loses_nothing_uncommitted_in_the_workspace(self):
+        w = self.stopped('git')
+        (w / 'a.guard').write_text('by hand\n')
+        testenv.sh(w, 'git', 'add', '-f', '--sparse', 'a.guard')
+        (self.ws / 'draft.md').write_text('draft\n')
+        head = self.rev('HEAD')
+        self.kept(w, ['a.guard added, the filter still fails'])
+        self.assertFalse((self.ws / 'a.guard').exists(), 'git no longer stops half-way here')
+        self.assertEqual((self.rev('HEAD'), self.shared('a.guard'), self.shared('third.md')), (head, 'by hand\n', 'third\n'))
+
+    def test_a_kill_inside_the_commit_of_a_settlement_names_the_lock_git_left(self):
+        w = self.stopped('conflict')
+        (w / 'b.md').write_text('both\n')
+        testenv.sh(w, 'git', 'add', 'b.md')
+        lock = Path(testenv.sh(w, 'git', 'rev-parse', '--absolute-git-dir').strip(), 'index.lock')
+        lock.write_text('')
+        code, text = self.sync('--continue')
+        self.assertEqual((code, lock.exists()), (1, True), text)
+        lock_named = Path(text.split('lock file: ')[1].strip())
+        lock_named.unlink()
+        self.assertEqual((self.sync('--continue')[0], self.shared('b.md')), (0, 'both\n'))
+
+    def test_a_folder_a_sync_left_half_done_is_named_as_no_place_for_work(self):
+        self.theirs('theirs', **{'theirs.md': 'theirs\n'})
+        self.mine('notes.md', 'mine\n')
+        w = self.killed('cherry-pick', 1, True)
+        code, text = self.sync()
+        self.assertEqual(code, 2, text)
+        self.assertIn(f'keep nothing of yours in {w}', text)
+
+    SEEDS = range(12)
+
+    def test_whatever_a_person_puts_in_the_folder_is_shared_or_still_there(self):
+        for seed in self.SEEDS:
+            pick = random.Random(seed)
+            kind = self.KINDS[seed % 4]
+            with self.subTest(seed=seed, kind=kind):
+                self.tearDown()
+                self.setUp()
+                (self.ws / '.tmp').mkdir()
+                self.commit(self.ws, 'plan', **{'plan.md': 'plan\n'})
+                testenv.sh(self.ws, 'git', 'push', '-q')
+                (self.ws / 'plan.md').write_text('plan, not committed\n')
+                (self.ws / 'draft.md').write_text('draft\n')
+                late = random.Random(-seed - 1).choice([None, Case.move_the_workspace, Case.half_clean])
+                away = self.ws.parent / 'away'
+                away.mkdir()
+                with unittest.mock.patch.object(tempfile, 'tempdir', str(away if late else self.ws / '.tmp')):
+                    w = self.stopped(kind)
+                    if pick.random() < .7:
+                        self.repair()
+                    did, names = [], ['notes.md', 'b.md', 'a.guard', self.LEDGER, 'new.md', 'kept.ign']
+                    for n in range(pick.randint(1, 5)):
+                        do = pick.choice(['write', 'write', 'add', 'commit', 'drop', 'continue'])
+                        name = pick.choice(names)
+                        did.append((do, name))
+                        if not w.is_dir():
+                            break
+                        if do == 'write':
+                            (w / name).parent.mkdir(parents=True, exist_ok=True)
+                            (w / name).write_text(f'by hand {n}\n')
+                        elif do == 'continue':
+                            self.kept(w, did)
+                        else:
+                            call = {'add': ['add', '-f', '--sparse', '.'], 'drop': ['cherry-pick', '--abort'],
+                                    'commit': ['commit', '-q', '-n', '-m', 'by hand']}[do]
+                            subprocess.run(['git', '-C', str(w), *call], capture_output=True)
+                    if w.is_dir() and pick.random() < .3:
+                        (w / '.git').unlink()
+                        did.append('no .git')
+                    if w.is_dir():
+                        self.kept(w, did)
+                    if late and w.is_dir():
+                        late(self, w)
+                        self.left_for_a_new_folder(w, (seed, late.__name__, did))
+
+    def left_for_a_new_folder(self, w, did):
+        before, plan = self.files(w), (self.ws / 'plan.md').read_bytes()
+        first, second = self.session(), self.session()
+        self.assertEqual((self.files(w), (self.ws / 'plan.md').read_bytes()), (before, plan), did)
+        self.assertEqual((str(w) in first[0], str(w) in second[0]), (False, True), (did, first, second))
+        self.assertTrue(self.level() if first[1] == 0 else 'did not finish' in second[0], (did, first, second))
+        self.assertEqual(list(w.parent.iterdir()), [w], did)
+
+    def kept(self, w, did):
+        def files(top, *without):
+            return {p.relative_to(top): p.read_bytes() for p in top.rglob('*')
+                    if p.is_file() and not any(d in p.relative_to(top).parts for d in without)}
+        def uncommitted():
+            names = testenv.sh(self.ws, 'git', 'status', '--porcelain', '--untracked-files=all').splitlines()
+            return {n.split()[-1]: (self.ws / n.split()[-1]).read_bytes() for n in names if (self.ws / n.split()[-1]).is_file()}
+        put, outside, head, drafts = files(w, '.git'), files(self.ws, '.git', '.tmp'), self.rev('HEAD'), uncommitted()
+        shared = self.rev('refs/heads/main', self.origin)
+        code, text = self.sync('--continue')
+        self.assertEqual({n: (self.ws / n).read_bytes() for n in drafts}, drafts, (did, text))
+        if code:
+            self.assertEqual(self.rev('HEAD'), head, (did, text))
+        # past the push the workspace itself is moved, and only what is uncommitted there has to stay
+        if shared == self.rev('refs/heads/main', self.origin):
+            self.assertEqual(files(self.ws, '.git', '.tmp'), outside, (did, text))
+        for path, data in put.items():
+            if data.startswith(b'by hand'):
+                there = (w / path).read_bytes() if (w / path).is_file() else self.shared(path.as_posix()).encode()
+                self.assertEqual(there, data, (did, path, text))
+
+
+class OwnFolder(Case):
+    """Sync throws nothing away in a folder that is not provably its own replay."""
+    mine, replay_folder, killed = Accounted.mine, Accounted.replay_folder, Resumed.killed
+
+    def setUp(self):
+        super().setUp()
+        self.top = Path(os.path.realpath(self.tmp.name))
+        (self.ws / '.git' / 'info' / 'exclude').write_text('.tmp/\n')
+        self.tmpdir = self.ws / '.tmp'
+        self.tmpdir.mkdir()
+        patch = unittest.mock.patch.object(tempfile, 'tempdir', str(self.tmpdir))
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.state = self.ws / '.git' / sync.NAME
+
+    def left(self, asked):
+        """A replay a kill left half done, or one that stopped and asked, under a workspace with uncommitted work."""
+        self.theirs('theirs', **{'notes.md': 'theirs\n'})
+        self.mine('notes.md', 'mine\n')
+        self.commit(self.ws, 'after it', **{'fine.md': 'fine\n'})
+        w = self.replay_folder(self.sync()[1]) if asked else self.killed('cherry-pick', 1, True)
+        (self.ws / 'fine.md').write_text('not committed\n')
+        (self.ws / 'untracked.md').write_text('not committed\n')
+        return w
+
+    def name_in_state(self, folder):
+        self.state.write_text(''.join(f'worktree={folder}\n' if l.startswith('worktree=') else l
+                                      for l in self.state.read_text().splitlines(True)))
+
+    def snapshot(self):
+        skip = {'trampo-sync.lock', 'FETCH_HEAD'}
+        return {str(p): os.readlink(p) if p.is_symlink() else p.read_bytes() for p in sorted(self.top.rglob('*'))
+                if (p.is_symlink() or p.is_file()) and not skip & set(p.parts)}
+
+    def replaced(self, w):
+        w.rename(w.with_name('moved'))
+        return w
+
+    def git_file_gone(self, w):
+        (w / '.git').unlink()
+
+    def git_file_broken(self, w):
+        (w / '.git').write_text('gitdir')
+
+    def git_file_elsewhere(self, w):
+        (w / '.git').write_text(f'gitdir: {self.ws / ".git"}\n')
+
+    def git_file_of_another_worktree(self, w):
+        testenv.sh(self.ws, 'git', 'worktree', 'add', '-q', '--detach', str(self.top / 'person'), 'HEAD')
+        shutil.copy(self.top / 'person' / '.git', w / '.git')
+
+    def a_link_to_the_moved_folder(self, w):
+        self.replaced(w).symlink_to(w.with_name('moved'))
+
+    def a_link_to_the_workspace(self, w):
+        self.replaced(w).symlink_to(self.ws)
+
+    def another_repository(self, w):
+        testenv.sh(self.top, 'git', 'clone', '-q', str(self.origin), str(self.replaced(w)))
+        (w / 'notes.md').write_text('not committed\n')
+
+    def a_plain_folder(self, w):
+        self.replaced(w).mkdir()
+        (w / 'notes.md').write_text('not committed\n')
+
+    def the_workspace_is_named(self, w):
+        self.name_in_state(self.ws)
+
+    def a_folder_above_is_named(self, w):
+        self.name_in_state(self.top)
+
+    def a_persons_worktree_is_named(self, w):
+        testenv.sh(self.ws, 'git', 'worktree', 'add', '-q', '--detach', str(self.top / 'person'), 'HEAD')
+        (self.top / 'person' / 'notes.md').write_text('not committed\n')
+        self.name_in_state(self.top / 'person')
+
+    MENDED = (git_file_gone, git_file_broken, git_file_elsewhere, git_file_of_another_worktree)
+    FOREIGN = (a_link_to_the_moved_folder, a_link_to_the_workspace, another_repository, a_plain_folder,
+               the_workspace_is_named, a_folder_above_is_named, a_persons_worktree_is_named)
+
+    def refused(self, *modes):
+        before = self.snapshot()
+        for mode in modes:
+            code, text = self.sync(mode)
+            self.assertEqual(code, 1, text)
+            self.assertIn('Nothing was touched', text)
+            self.assertEqual(self.snapshot(), before)
+        return text
+
+    def fresh(self, make, asked):
+        self.tearDown()
+        self.doCleanups()
+        self.setUp()
+        w = self.left(asked)
+        make(self, w)
+        return w
+
+    def test_a_folder_whose_git_file_is_wrong_is_left_alone_and_goes_on_once_repaired(self):
+        for make in self.MENDED:
+            for asked in (False, True):
+                with self.subTest(make.__name__, asked=asked):
+                    w = self.fresh(make, asked)
+                    if asked:
+                        (w / 'notes.md').write_text('both\n')
+                    text = self.refused('--continue', '--abort')
+                    subprocess.run(text.split('To go on with it: ')[1].split(', then ')[0], shell=True, check=True, capture_output=True)
+                    if asked:
+                        testenv.sh(w, 'git', 'add', 'notes.md')
+                    (self.ws / 'fine.md').write_text('fine\n')
+                    code, text = self.sync('--continue')
+                    if not asked:
+                        self.assertEqual(code, 2, text)
+                        continue
+                    self.assertEqual((code, self.level()), (0, True), text)
+                    self.assertEqual((self.ws / 'notes.md').read_text(), 'both\n')
+
+    def test_anything_else_at_the_path_is_left_alone_and_a_new_sync_can_start(self):
+        for make in self.FOREIGN:
+            for asked in (False, True):
+                with self.subTest(make.__name__, asked=asked):
+                    self.fresh(make, asked)
+                    text = self.refused('--continue', '--abort')
+                    subprocess.run(text.split('says this again: ')[1].split(', then ')[0], shell=True, check=True)
+                    before = {k: v for k, v in self.snapshot().items() if '/.git/' not in k}
+                    code, text = self.sync()
+                    self.assertEqual(code, 2, text)
+                    self.assertIn('commit: ', text)
+                    self.assertEqual({k: v for k, v in self.snapshot().items() if k in before}, before)
+
+    def broken(self, make):
+        """A half settled conflict whose folder, outside the workspace, stopped being provably the sync's."""
+        self.tearDown()
+        self.doCleanups()
+        self.setUp()
+        away = self.top / 'away'
+        away.mkdir()
+        tempfile.tempdir = str(away)
+        w = self.left(True)
+        (w / 'notes.md').write_text('both\n')
+        (self.ws / 'fine.md').write_text('fine\n')
+        make(self, w)
+        return w
+
+    def test_a_session_start_shares_from_a_new_folder_and_names_the_old_one_once(self):
+        for make in (Case.move_the_workspace, Case.half_clean):
+            with self.subTest(make.__name__):
+                w = self.broken(make)
+                before = self.files(w)
+                said = []
+                for _ in range(3):
+                    text, code = self.session()
+                    said.append(text)
+                    self.assertEqual((code, self.level(), self.files(w)), (0, True, before), text)
+                    self.assertEqual(list(w.parent.iterdir()), [w])
+                self.assertEqual([str(w) in text for text in said], [False, True, False], said)
+                self.assertIn('settled by hand in the old folder is not in that replay', said[1])
+                self.assertRegex(said[1], '1 local commit.*set aside, not lost')
+                self.assertEqual((self.ws / 'untracked.md').read_text(), 'not committed\n')
+
+    def test_a_sync_that_still_fails_is_said_at_each_start_until_one_shares(self):
+        w = self.broken(Case.half_clean)
+        hook = self.origin / 'hooks' / 'pre-receive'
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text('#!/bin/sh\nexit 1\n')
+        hook.chmod(0o755)
+        self.assertEqual(self.session()[1], 1)
+        for _ in range(2):
+            text, code = self.session()
+            self.assertEqual(code, 1)
+            self.assertIn('did not finish', text)
+            self.assertIn('push rejected', text)
+        hook.unlink()
+        self.assertEqual(self.sync()[0], 2)
+        self.assertEqual(self.sync('--abort')[0], 0)
+        text, code = self.session()
+        self.assertEqual((code, 'did not finish' in text), (0, True), text)
+        self.assertNotIn('did not finish', self.session()[0])
+        self.assertTrue(w.is_dir())
+
+    def test_a_waiting_replay_a_session_start_drops_is_said_as_dropped(self):
+        w = self.left(True)
+        (self.ws / 'fine.md').write_text('fine\n')
+        self.assertEqual((self.session(), w.exists()), (('', 2), False))
+        text, code = self.session()
+        self.assertEqual((code, self.level()), (0, True), text)
+        self.assertRegex(text, r'(?s)did not finish.*already waiting.*is dropped since, with any conflict settled in it')
+
+    def test_what_abort_prints_for_such_a_folder_works(self):
+        for make in (Case.move_the_workspace, Case.half_clean):
+            for way in ('repair', 'rm'):
+                with self.subTest(make.__name__, way=way):
+                    self.broken(make)
+                    code, text = self.sync('--abort')
+                    self.assertEqual(code, 1, text)
+                    said = {'repair': 'To go on with it: ', 'rm': 'says this again: '}[way]
+                    subprocess.run(text.split(said)[1].split(', then ')[0], shell=True, check=True, capture_output=True)
+                    if way == 'repair':
+                        self.assertEqual(self.sync('--abort')[0], 0)
+                    code, text = self.sync()
+                    self.assertEqual(code, 2, text)
+                    self.assertIn('commit: ', text)
+
+    def test_a_folder_that_is_gone_says_to_sync_again_and_that_works(self):
+        w = self.left(True)
+        shutil.rmtree(w)
+        code, text = self.sync('--continue')
+        self.assertEqual(code, 1, text)
+        self.assertIn(f'run sync.py {self.top / "ws"},', text)
+        code, text = self.sync()
+        self.assertEqual(code, 2, text)
+        self.assertIn('commit: ', text)
+
+    def test_a_git_file_lost_while_the_sync_runs_stops_it_before_the_next_reset(self):
+        for mode in ((), ('--strand',)):
+            with self.subTest(mode=mode):
+                self.tearDown()
+                self.doCleanups()
+                self.setUp()
+                self.theirs('theirs', **{'notes.md': 'theirs\n', '.gitattributes': '*.guard filter=guard\n'})
+                self.mine('notes.md', 'mine\n')
+                (self.ws / 'draft.md').write_text('not committed\n')
+                head, real = self.rev('HEAD'), sync.git
+
+                def git(cwd, *args):
+                    if 'cherry-pick' in args:
+                        next(Path(cwd).glob('.git')).unlink()
+                        return subprocess.CompletedProcess(args, 128, b'', b'gone')
+                    return real(cwd, *args)
+                with unittest.mock.patch.object(sync, 'git', git):
+                    code, text = self.sync(*mode)
+                self.assertEqual(code, 1, text)
+                self.assertEqual((self.rev('HEAD'), (self.ws / 'draft.md').read_text()), (head, 'not committed\n'))
+
+    def test_a_setup_left_over_whose_folder_became_another_repository_is_kept(self):
+        self.commit(self.ws, 'mine', **{'fine.md': 'fine\n'})
+        w = self.tmpdir / f'{sync.NAME}.old'
+        testenv.sh(self.ws, 'git', 'worktree', 'add', '-q', '--detach', '--lock', str(w), 'HEAD')
+        lock = next((self.ws / '.git' / 'worktrees').glob('*')) / 'locked'
+        lock.write_text(sync.SETTING_UP)
+        os.utime(lock, (0, 0))
+        self.another_repository(w)
+        code, text = self.sync()
+        self.assertEqual((code, (w / 'notes.md').read_text()), (0, 'not committed\n'), text)
+
+
+class Shown(unittest.TestCase):
+    def test_a_name_the_output_cannot_encode_is_shown_in_ascii(self):
+        name = 'notes/\u65e5.md'
+        for encoding, want in (('iso8859-1', ascii(name)), ('utf-8', name)):
+            with self.subTest(encoding), contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO(), encoding=encoding)):
+                self.assertEqual(sync.shown(name), want)
 
 
 class RefusedWorktree(Case):
@@ -707,7 +1542,7 @@ class Names(Case):
                 before = self.rev('refs/heads/main', self.origin)
                 code, text = self.sync()
                 self.assertEqual(code, 0, text)
-                self.assertNotIn('replaying', text)
+                self.assertEqual(text.count('skipped'), 3, text)
                 self.assertEqual(self.rev('refs/heads/main', self.origin), before)
                 self.assertTrue(self.level())
                 self.both_hold(name, b'zero\none\ntwo\n')
@@ -757,18 +1592,6 @@ class Names(Case):
         self.commit(self.ws, 'mine', **{'notes.md': 'one\ntwo\n'})
         self.sent('mine')
         self.both_hold('notes.md', b'one\ntwo\n')
-
-    def test_a_commit_that_cannot_be_checked_is_not_held(self):
-        self.theirs('theirs', **{'notes.md': 'zero\none\ntwo\n'})
-        self.commit(self.ws, 'mine', **{'notes.md': 'one\ntwo\n'})
-        testenv.sh(self.ws, 'git', 'fetch', '-q')
-        s, real = sync.Sync(self.ws), sync.git
-        self.assertTrue(s.held_on_origin('HEAD'))
-        for broken in ('diff-tree', 'ls-tree', 'cat-file', 'diff'):
-            def git(cwd, *args, broken=broken):
-                return subprocess.CompletedProcess(args, 128, b'', b'') if broken in args else real(cwd, *args)
-            with self.subTest(broken), unittest.mock.patch.object(sync, 'git', git):
-                self.assertFalse(s.held_on_origin('HEAD'))
 
     def test_two_writers_of_one_ledger_with_such_a_name_both_keep_their_lines(self):
         for n, name in enumerate(('telemetry/events/ação.jsonl', 'telemetry/events/[s]1.jsonl', 'telemetry/events/a\nb.jsonl')):
