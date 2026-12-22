@@ -581,16 +581,14 @@ def skipped_files(bad):
 
 def ledger_text(ws, f):
     """The text of a ledger file, or the SkippedFile that stands for it."""
+    why = 'it is a link, is in a linked folder or is not a file'
     try:
-        why = path_problem(ws, f'telemetry/events/{f.name}')
-        if not why and stat.S_ISREG(f.stat().st_mode):
+        if not path_problem(ws, f'telemetry/events/{f.name}') and stat.S_ISREG(f.stat().st_mode):
             return f.read_bytes().decode('utf-8', 'replace')
-        why = why or 'it is not a file. A person moves it out of telemetry/events/ and puts back the ledger it replaced, if any'
-    except FileNotFoundError:
-        why = 'it disappeared while it was read. A person runs the health check again'
     except OSError as e:
-        why = f'it could not be read ({e.strerror}). A person gives this account the right to read it, or puts back a copy that opens'
-    return SkippedFile(f'{shown(f.name, 120)}: {why}')
+        why = f'it could not be read ({e.strerror})'
+    return SkippedFile(shown(f'{f.name}: {why}. A person makes it a ledger this account can read again, with all its lines (from git '
+                             'or a copy), and takes it away only if no ledger ever had this name', 800))
 
 
 EVENT_TYPES = {'ts': str, 'ns': (int, float), 'event_id': str}
@@ -631,7 +629,7 @@ def load_events(ws, files=None):
                 continue
             e = ledger_event(line)
             if e is None:
-                bad.append(f'{f.name}:{n}')
+                bad.append(f'{shown(f.name)}:{n}')
                 continue
             if e.get('event_id') and e['event_id'] in seen:
                 continue

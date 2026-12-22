@@ -170,6 +170,16 @@ class BadLedgerFile(Case):
         self.assertEqual(self.check()[0], [])
 
 
+    def test_a_file_name_cannot_forge_a_line_of_the_health_check(self):
+        events = self.ws / 'telemetry/events'
+        events.mkdir(parents=True)
+        for n, make in enumerate((lambda f: f.mkdir(), lambda f: f.symlink_to('gone'), lambda f: f.write_text('not json\n'))):
+            make(events / f'a\nFAIL  \x1b[2J forged {n}.jsonl')
+        fails = [f for f in self.check()[0] if 'forged' in f]
+        self.assertEqual(len(fails), 4)
+        self.assertFalse([f for f in fails if not f.isprintable()])
+
+
 class BadLedgerFileOnFiles(Case):
     storage = 'files'
     journal = Files.journal

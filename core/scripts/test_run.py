@@ -2982,7 +2982,11 @@ class OwnerValidation(Case):
                 self.assertEqual(code, 2)
                 self.assertIn(f'{used["sid"]}.jsonl', said)
                 self.assertIn('Nothing was merged', said)
+                steps = [f for f in doctor.check(self.ws)[0] if used['sid'] in f]
+                self.assertTrue(any('with all its lines' in s for s in steps), steps)
+                self.assertFalse([s for s in steps if 'or removes it' in s], steps)
                 mend()
+                self.assertEqual(self.merge_slot()[0], 2)
 
     def test_a_copy_that_names_another_approver_is_used_even_once_the_first_one_has_left(self):
         used = self.merge_yes_used()

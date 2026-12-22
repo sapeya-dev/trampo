@@ -25,6 +25,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import statistics
 import sys
@@ -981,7 +982,7 @@ def promoted_whole(ws, rel, made, in_head):
     return 'it holds text no promotion wrote', set()
 
 
-def told_once(ws, key, text, research='', sender='runbooks'):
+def told_once(ws, key, text, research=''):
     """Tell a person through the ask slot, once per key, from where agents keep their state so no worker can silence it. A
     store that cannot be read tells again rather than stay silent; a worker's own close cannot write there, and leaves the
     telling to the tick or the controller."""
@@ -994,7 +995,7 @@ def told_once(ws, key, text, research='', sender='runbooks'):
     if not isinstance(told, dict) or key in told:
         return
     try:
-        sent = notify(ws, sender, text, research)
+        sent = notify(ws, 'runbooks', text, research)
     except OSError:
         return
     if sent:
@@ -1465,20 +1466,23 @@ def journal_write(ws, sid, rel, new_text, extra=None, prior_from_journal=False):
         events, bad = load_events(ws)
         if common.skipped_files(bad) or any(e.get('ev') == 'write' and e.get('note') == extra['note'] for e in events):
             raise OSError('this text was promoted before, or a skipped ledger file may say so')
-    old = target.read_bytes() if target.is_file() else None
     prior = replay(load_events(ws)[0])[0].get(rel) if prior_from_journal else (target.read_text(encoding='utf-8') if target.exists() else None)
     base = {'path': rel, 'prev_sha': sha(prior), 'who': identity(ws) or None, **extra}
-    if new_text is None:
-        target.unlink(missing_ok=True)
-    else:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(new_text, encoding='utf-8')
+    place = Path(os.path.realpath(target))
+    tmp = place.with_name(f'.{place.name}.{os.getpid()}.tmp')
     try:
-        return append(ws, sid, {**base, 'ev': 'remove'} if new_text is None else {**base, 'ev': 'write', 'text': new_text})
-    except (OSError, SystemExit):
-        # with no line on record the next promotion would add the same text again
-        target.unlink(missing_ok=True) if old is None else target.write_bytes(old)
-        raise
+        if new_text is not None:
+            place.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(new_text, encoding='utf-8')
+        if tmp.exists() and place.exists():
+            place.open('r+').close()
+            shutil.copymode(place, tmp)
+        # the line first: a text on disk with no line would be promoted again
+        line = append(ws, sid, {**base, 'ev': 'remove'} if new_text is None else {**base, 'ev': 'write', 'text': new_text})
+        target.unlink(missing_ok=True) if new_text is None else tmp.replace(place)
+        return line
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def control_approval(ws, sid, rel, approval):

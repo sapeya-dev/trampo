@@ -741,8 +741,8 @@ def day_spend(ws, name, now):
     sid = f'{name}-{datetime.fromtimestamp(now, timezone.utc):%Y%m%d}'
     try:
         events, bad = common.session_ledger(ws, sid)
-        # agent.day_sid went on under this name while the day's own file could not be read
-        if bad or os.path.lexists(Path(ws) / 'telemetry' / 'events' / f'{sid}x.jsonl'):
+        # agent.day_sid adds an x for each file of the day that could not be read
+        if bad or any((Path(ws) / 'telemetry' / 'events').glob(f'{sid}x*.jsonl')):
             return math.inf
         costs = [review_judge.session_cost(ws, e['worker']) if e.get('worker') else None for e in events if e.get('ev') == 'spawn']
     except Exception:

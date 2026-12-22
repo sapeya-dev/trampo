@@ -566,8 +566,8 @@ def check(ws, rebuild=False):
                          'read and the cap holds nothing; a person adds the prices')
 
     files, links = walk(ws)
-    fails += [f'{l.relative_to(ws).as_posix()} is a symbolic link. A link can point anywhere on the machine that opens it, so nothing '
-              'behind it was read. A person replaces it with the real file or folder, or removes it' for l in links]
+    fails += [f'{shown(l.relative_to(ws).as_posix())} is a symbolic link. A link can point anywhere on the machine that opens it, so nothing '
+              'behind it was read. A person replaces it with the real file or folder; only a link outside telemetry/ may just be removed' for l in links]
     events, bad = load_events(ws)
     skipped = common.skipped_files(bad)
     fails += [f'ledger file skipped: {b}. Until then other results here that read the ledger may be wrong' if b in skipped
@@ -576,7 +576,6 @@ def check(ws, rebuild=False):
     if storage == 'files' and not skipped:
         fails += check_journal(ws, events, rebuild)
         files = walk(ws)[0] if rebuild else files
-
     files = [f for f in files if f.parent != ws / 'telemetry' / 'events' or f.is_file() and os.access(f, os.R_OK)]
 
     index = ws / 'memory.md'

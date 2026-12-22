@@ -1736,6 +1736,46 @@ class Journal(Case):
         self.journal('--path', 'memory/shared/tools.md', '--restore')
         self.assertEqual((Path(self.ws) / 'memory/shared/tools.md').read_text(), 'one\nby hand\n')
 
+    def test_a_write_or_a_removal_whose_line_cannot_be_written_keeps_what_others_saved_and_leaves_nothing_behind(self):
+        f = Path(self.ws) / 'memory/shared/tools.md'
+        f.parent.mkdir(parents=True)
+
+        def fails(*_):
+            f.write_text('saved by another\n')
+            raise OSError(28, 'No space left on device')
+        for text in ('new\n', None):
+            f.write_text('old\n')
+            with self.subTest(text), mock.patch.object(event, 'append', fails), self.assertRaises(OSError):
+                event.journal_write(self.ws, 's1', 'memory/shared/tools.md', text)
+            self.assertEqual([(p.name, p.read_text()) for p in f.parent.iterdir()], [('tools.md', 'saved by another\n')])
+
+    def test_a_text_that_does_not_fit_on_the_disk_leaves_the_old_one_whole_and_no_line(self):
+        f = Path(self.ws) / 'memory/shared/tools.md'
+        f.parent.mkdir(parents=True)
+        f.write_text('old\n')
+        real = Path.write_text
+
+        def full(p, text, **kw):
+            real(p, text[:1], **kw)
+            raise OSError(28, 'No space left on device')
+        with mock.patch.object(Path, 'write_text', full), self.assertRaises(OSError):
+            event.journal_write(self.ws, 's1', 'memory/shared/tools.md', 'new\n')
+        self.assertEqual([(p.name, p.read_text()) for p in f.parent.iterdir()], [('tools.md', 'old\n')])
+        self.assertEqual(self.events(), [])
+
+    def test_a_write_keeps_the_files_mode_and_never_replaces_one_nobody_may_write(self):
+        f = Path(self.ws) / 'memory/shared/tools.md'
+        f.parent.mkdir(parents=True)
+        f.write_text('old\n')
+        f.chmod(0o640)
+        self.write('memory/shared/tools.md', 'new\n')
+        self.assertEqual((f.read_text(), f.stat().st_mode & 0o777), ('new\n', 0o640))
+        if os.geteuid():
+            f.chmod(0o440)
+            with self.assertRaises(PermissionError):
+                self.write('memory/shared/tools.md', 'newer\n')
+            self.assertEqual((f.read_text(), len(self.events())), ('new\n', 1))
+
     def test_a_restore_an_adopt_and_a_diff_wait_for_the_whole_ledger_and_a_plain_write_does_not(self):
         rel = 'memory/shared/tools.md'
         self.write(rel, 'one\n')

@@ -194,6 +194,16 @@ class CardAgent(CardAgentWorld):
                 told = [e['text'] for ws in ('runbooks', 'card-agent') for e in agent.load(self.bot, ws, 'notices').values()]
                 self.assertEqual(len([t for t in told if 'ledger file' in t]), 1, told)
 
+    def test_a_ledger_file_that_breaks_again_after_it_was_mended_is_told_again_once(self):
+        told = lambda: len([n for w in ('runbooks', 'card-agent') for n in agent.load(self.bot, w, 'notices').values() if 'ledger file' in n['text']])
+        for n in (1, 2):
+            mend = testenv.spoil(self.bot / 'telemetry/events/odd.jsonl', 'folder')
+            self.tick()
+            self.tick()
+            self.assertEqual(told(), n)
+            mend()
+            self.tick()
+
     def test_no_worker_starts_while_a_credential_probe_does_not_hold_and_one_that_starts_gets_the_scoped_environment(self):
         top = Path(self.tmp.name)
         (top / 'probe.sh').write_text('#!/bin/sh\n[ "$CLOUD_PROFILE" = "$1" ]\n')
@@ -6477,6 +6487,16 @@ class LensSettings(ReviewAgentWorld):
         mend = testenv.spoil(self.ledger(), 'folder')
         self.assertEqual(agent.day_ledger(self.bot, 'review-agent', 'review', self.now), f'{self.ledger().stem}x')
         mend()
+        self.assertEqual(self.reviewer()[0], 'single')
+
+    def test_a_day_that_went_on_in_a_third_file_stays_at_the_cap_whichever_of_the_others_is_there(self):
+        self.priced_day()
+        first, second = self.ledger(), self.ledger().with_name(f'{self.ledger().stem}x.jsonl')
+        mends = [testenv.spoil(f, 'folder') for f in (first, second)]
+        self.assertEqual(agent.day_ledger(self.bot, 'review-agent', 'review', self.now), f'{first.stem}xx')
+        for mend in mends:
+            mend()
+        self.assertFalse(second.exists())
         self.assertEqual(self.reviewer()[0], 'single')
 
     def test_a_ledger_that_is_a_folder_a_link_or_unreadable_counts_as_the_cap_spent(self):
