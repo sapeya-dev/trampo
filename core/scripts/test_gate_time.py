@@ -4,6 +4,7 @@ import contextlib
 import io
 import os
 import random
+import re
 import shlex
 import sys
 import tempfile
@@ -153,6 +154,68 @@ class LongFolders(unittest.TestCase):
         long = 'cd ' + './' * 2500
         for before in ('', long + '; '):
             self.assertIn('run directly', self.why(f'{before}(cd sub); {{ {long}; }}; slots/run.py'))
+
+
+class FailedMoves(unittest.TestCase):
+    """A `cd` that fails leaves the shell where it was, so what follows is judged there as well (issue #275)."""
+    why = LongFolders.why
+    STAYS = ('cd nope; X', 'cd nope\nX', 'pushd nope; X', 'cd note.txt; X', 'cd shut; X', 'cd nope; cd nope2; X', 'cd nope; cd sub/..; X', 'cd sub; cd nope; cd ..; X', '(cd nope; X)', '{ cd nope; }; X',
+             "sh -c 'cd nope; X'", "cd nope; sh -c 'X'", 'for i in 1; do cd nope; X; done', 'if cd nope; then :; fi; X', 'f() { X; }; cd nope; f', 'cd nope && make; X', 'cd nope && make | cat; X',
+             'cd nope && make || X', '! cd nope && X', 'cd nope || X', 'cd nope || true; X', 'cd nope || cd nope2; X', 'cd nope || { X; exit 1; }', 'cd nope || exit 1 | cat; X', 'cd nope || exit 1 2; X',
+             'cd nope || { exit 1; } | cat; X', 'cd nope || { true || exit 1; }; X', '! cd nope || exit 1; X', '(cd nope || exit 1); X', 'cd nope || return; X',
+             'cd sub/nope/..; X', 'cd nope/../sub; X', 'pushd sub/../nope/../sub; X', 'cd in/../deep/../deep; X', 'cd ' + 'nope/../' * 700 + 'sub; X', 'cd -P in/../sub; X',
+             *(f'for i in 1; do cd nope || {{ {w}; exit 1; }}; done; X' for w in ('break', 'continue', 'echo a; break', 'eval break', '\\break', 'echo $(a)')), 'f() { cd nope || { return; exit 1; }; }; f; X')
+    # the text can't tell these from a `cd` that fails, or a shell may go on after it
+    ASKS_TOO = ('mkdir x; cd x; X', 'git clone u x; cd x; X', 'mkdir -p a/b\ncd a/b\nX', 'set -e; cd x; X', 'mkdir x && cd x && git init; X', 'if ! cd x; then exit 1; fi; X', 'if cd x; then X; fi', 'cd x && a || exit 1; X')
+    PASSES = ('cd nope && X', 'cd nope &&\nX', 'cd nope && make && X', 'cd nope && { X; }', 'mkdir x && cd x && X', 'cd sub; X', 'cd sub\nX', 'cd in/../code; X', 'cd sub/../code; X', 'cd in/..; cd code; X', 'cd code; cd nope; X', 'cd "$D"; X', 'cd "$D/a"; X',
+              'cd x || exit 1; X', 'cd x || exit; X', 'cd x || { echo no; exit 1; }; X', 'cd x || {\n  echo no >&2\n  exit 1\n}\nX', 'cd x || { echo "no $D"; printf no; exit 1; }; X')
+    WRITES = ('echo a>AGENTS.md', 'AGENTS.md is a control file'), ('cp n CLAUDE.md', 'CLAUDE.md is a control file'), ('slots/run.py', 'run directly')
+
+    def setUp(self):
+        LongFolders.setUp(self)
+        (self.ws / 'note.txt').touch()
+        (self.ws / 'other/code').mkdir()
+        (self.ws / 'shut').mkdir(mode=0o600)
+
+    def test_what_follows_a_failed_cd_is_judged_in_the_folder_the_shell_stays_in(self):
+        for form in self.STAYS + self.ASKS_TOO:
+            for write, said in self.WRITES:
+                with self.subTest(form.replace('X', write)):
+                    why = self.why(form.replace('X', write))
+                    self.assertIn(said, why)
+                    self.assertIn('`cd <folder> && ...`', why)
+            with self.subTest(form):
+                self.assertTrue(hooks.push_skips(form.replace('X', 'git send-pack u main'), self.ws, str(self.ws)))
+
+    def test_what_runs_only_after_the_cd_worked_passes(self):
+        for form in self.PASSES:
+            for write, _ in self.WRITES:
+                with self.subTest(form.replace('X', write)):
+                    self.assertEqual(self.why(form.replace('X', write)), 'passed')
+
+    def test_a_refusal_with_no_failed_cd_names_none(self):
+        for cmd in ('echo a>AGENTS.md', 'cd sub; cd ..; echo a>AGENTS.md', 'cd nope && echo a>WS/AGENTS.md'):
+            self.assertNotIn('`cd <folder> && ...`', self.why(cmd))
+
+    def test_nothing_refused_when_every_cd_is_read_as_one_that_works_passes(self):
+        pick = random.Random(275)
+        parts = ('cd nope', 'cd sub', 'cd ..', 'cd nope/../sub', 'cd sub/nope/..', 'break', 'pushd nope', 'popd', 'cd WS', 'cd sub/nope', 'mkdir x', 'cd x', 'exit 1', 'true', *(w for w, _ in self.WRITES), 'echo a>WS/AGENTS.md', 'rm AGENTS.md', 'git send-pack u main')
+        forms = ('X', 'X', 'X', '( X )', '{ X; }', '! X', "sh -c 'X'", 'if X; then X; fi', 'f() { X; }; f')
+        for _ in range(150):
+            cmd = ''.join(re.sub('X', lambda _: pick.choice(parts), pick.choice(forms)) + pick.choice(('; ', '; ', ' && ', ' || ', '\n', ' | ')) for _ in range(pick.randint(2, 5))) + 'true'
+            with mock.patch.object(shellread, 'enters', lambda path: True):
+                worked = self.why(cmd)
+            for kept in (shellread.placed, shellread.placed_if_cd_fails):
+                kept.cache_clear()
+            if worked != 'passed':
+                with self.subTest(cmd):
+                    self.assertNotEqual(self.why(cmd), 'passed')
+
+    def test_a_folder_is_looked_at_once_however_often_the_line_enters_it(self):
+        with mock.patch.object(shellread.os.path, 'isdir', side_effect=os.path.isdir) as looked:
+            self.why('cd sub; cd ..; ' * 50 + 'cd nope; ' * 50 + 'echo a>AGENTS.md')
+        asked = [str(call.args[0]) for call in looked.call_args_list if str(call.args[0]).endswith('/.')]
+        self.assertEqual(sorted(asked), sorted(f'{self.ws}{name}/.' for name in ('', '/nope', '/sub', '/sub/..')))
 
 
 class SameAnswers(unittest.TestCase):
