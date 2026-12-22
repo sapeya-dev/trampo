@@ -425,16 +425,27 @@ def digest(text):
     return hashlib.sha256(text.encode('utf-8')).hexdigest()
 
 
+def whole(held):
+    """Whether the hand-over record has the shape `deliver` writes: for each item a table of texts, and `proofs` one of its own."""
+    def texts(table):
+        return isinstance(table, dict) and all(v is None or isinstance(v, str) for v in table.values())
+    return isinstance(held, dict) and all(
+        isinstance(mine, dict) and texts({**mine, 'proofs': None}) and texts(mine.get('proofs', {})) for mine in held.values())
+
+
 def progress(ws):
+    """(the hand-over record's file, what it holds). Unread when any of it is damaged, so no reader takes it for an empty one."""
     import agent
     f = agent.kept(ws) / 'outward.json'
     try:
         held = json.loads(f.read_text(encoding='utf-8'))
     except FileNotFoundError:
         held = {}
-    except (OSError, ValueError):
-        raise Unread(f'{f} cannot be read: a person repairs or removes it')
-    return f, held if isinstance(held, dict) else {}
+    except (OSError, ValueError, RecursionError):
+        held = None
+    if not whole(held):
+        raise Unread(f'{f} cannot be read: a person repairs it. Removing it makes Trampo forget what every item asked, shared and posted')
+    return f, held
 
 
 def proof_gap(mine, proof):
@@ -454,14 +465,15 @@ def round_over(ws, item):
     store.write_text(json.dumps(done, indent=1, sort_keys=True), encoding='utf-8')
 
 
-def old_proof(ws, item):
-    """Why the item may not count as ready on the proof posted on it, or None. A claim alone changes nothing it proved."""
+def old_proof(ws, item, then=''):
+    """Why the item may not count as ready on the proof posted on it, or None. A claim alone changes nothing it proved.
+    `then` is what a caller adds on a new proof, which mends nothing when the record cannot be read."""
     try:
         mine = progress(ws)[1].get(item) or {}
     except Unread as e:
         return str(e)
     gap = mine.get('proof') and proof_gap({**mine, 'round': None}, mine['proof'])
-    return f'the proof on the item does not cover its newest shared commit: {gap}; its worker writes it anew' if gap else None
+    return f'the proof on the item does not cover its newest shared commit: {gap}; its worker writes it anew{then}' if gap else None
 
 
 def kept_copy(ws, item, kind, text):
