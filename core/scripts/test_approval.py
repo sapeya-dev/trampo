@@ -795,6 +795,38 @@ class GateReadsTheCommand(Case):
         self.assertIn('has no pattern', fails[0])
 
 
+class ContinuedLines(Case):
+    """A command split over lines with a backslash gets the answer of the one line bash runs."""
+    extra = GATES + 'hooks:\n  secret-read: block\n'
+    J = '\\\n'
+    WHOLE = ('cat .env', 'echo x > workspace.yaml', 'sed -i s/a/b/ workspace.yaml', 'claude --bg hello', 'git config user.name X',
+             'git push --no-verify', 'curl -o workspace.yaml http://x.invalid', OTHER)
+
+    def test_each_command_refused_on_one_line_is_refused_split_anywhere(self):
+        for whole in self.WHOLE:
+            for at in range(1, len(whole)):
+                split = whole[:at] + self.J + whole[at:]
+                with self.subTest(split):
+                    self.assertIsNotNone(self.bash(split))
+
+    def test_a_yes_covers_its_item_on_the_next_line(self):
+        self.assertIsNone(self.bash(SEND.replace(' ', f' {self.J}  '), SubjectOfTheCommand.YES))
+
+    def test_a_line_bash_does_not_join_is_still_a_command_of_its_own(self):
+        for before in (f'ls # a {self.J}', 'ls \\\\\n', "cat <<'E'\n" + f'a {self.J}E\n', 'ls \\\r\n'):
+            for whole in self.WHOLE:
+                with self.subTest(before + whole):
+                    self.assertIsNotNone(self.bash(before + whole))
+
+    def test_text_no_posix_shell_reads_is_not_joined(self):
+        write = 'echo x > workspace.yaml'
+        self.assertIsNotNone(self.gate('PowerShell', {'command': f'cd C:\\a{self.J}{write}'}))
+        for given in ({'language': 'python', 'code': f'x = "a" {self.J}"b"'}, {'commands': ['ls # a \\', write]}):
+            text = hooks.shell_text('mcp__x__ctx_batch_execute', given)
+            self.assertIn(given.get('code') or f'\\\n{write}', text)
+        self.assertEqual(hooks.shell_text('mcp__x__ctx_execute', {'language': 'shell', 'code': f'a {self.J}b'}), 'a b')
+
+
 class GateOverAnEmptySlot(Case):
     extra = GATES + '  tell the client: slot\\.py \\S+ ask notify\n'
 

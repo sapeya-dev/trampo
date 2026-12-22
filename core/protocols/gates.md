@@ -215,6 +215,14 @@ after it still run. The one check that refuses when unsure is git's pre-push hoo
 A hook reads typed text and the session's own records. It stops an assistant that lost track of a rule; it does not
 stop one that is trying. Known ways past, all confirmed on the system these hooks were ported from:
 
+- A shell command is read as bash reads it: a line that ends in a backslash is one with the next, inside a word, double
+  quotes and an unquoted heredoc too, before any check sees it. Lines stay apart where bash keeps them apart: in single
+  quotes, `$'...'`, a heredoc with a quoted end word and a comment, after an even number of backslashes, and before a
+  carriage return. PowerShell text and code in another language are read as written.
+  A split command gets the answer of its one-line form, so a gap in that form is a gap in both: some checks miss a
+  command in a group or a loop, such as `{ claude --bg x; }` and `( git update-ref <ref> HEAD )`. Not joined: text in
+  single quotes or a quoted heredoc that another shell runs (`bash -c '...'`), and a line with a `#` in a command that
+  holds `case` or an unusual space.
 - A hook that reads a command is passed by rewording it: quoting, a variable, a wrapper script, a function, command
   substitution, a tool the wiring does not list.
 - The stop hook sees files written with a file tool, the session's own ledger, and changed files that one of the

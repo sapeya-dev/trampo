@@ -87,12 +87,15 @@ def normal_path(raw, cwd):
 
 
 def shell_text(tool, given):
-    """The text a shell-capable tool was handed, or None for any other tool."""
+    """The text a shell-capable tool was handed, as its shell reads it, or None for any other tool."""
     if not SHELL_TOOL.match(tool):
         return None
-    batch = [str(c.get('command', '') if isinstance(c, dict) else c) for c in given.get('commands') or []
+    # a backslash continues no line in PowerShell, and another language has its own quotes and comments
+    shell = str if tool.lower() == 'powershell' else shellread.joined
+    code = shell if given.get('language') in (None, 'shell', 'bash', 'sh') else str
+    batch = [shell(str(c.get('command', '') if isinstance(c, dict) else c)) for c in given.get('commands') or []
              if isinstance(c, (dict, str))]
-    return '\n'.join([str(given.get('command') or ''), str(given.get('code') or ''), *batch]).strip()
+    return '\n'.join([shell(str(given.get('command') or '')), code(str(given.get('code') or '')), *batch]).strip()
 
 
 def within(path, top):
@@ -931,8 +934,8 @@ def starts_or_stops(toks):
         verbs = [w for i, w in enumerate(rest) if not w.startswith('-') and (i == 0 or rest[i - 1] != '--ws')]
         if verbs and verbs[0] not in agent.QUIET_VERBS:
             return True
-    for at, prog in enumerate(names):
-        args = [a for a in toks[at + 1:] if not a.startswith('-')]
+    for at in [n for n, name in enumerate(names) if name in ('launchctl', 'systemctl', 'crontab', 'schtasks', 'claude')]:
+        prog, args = names[at], [a for a in toks[at + 1:] if not a.startswith('-')]
         if (prog == 'launchctl' and args[:1] and args[0] in LAUNCHCTL_WRITES
                 or prog == 'systemctl' and args[:1] and args[0] in SYSTEMCTL_WRITES
                 or prog == 'crontab' and toks[at + 1:] != ['-l']

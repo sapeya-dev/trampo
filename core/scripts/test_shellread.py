@@ -2,6 +2,7 @@
 """The one reader of shell command text: what it sees as running, as a write onto a guarded file, and as a push
 that skips git's hooks. The cases under Ceilings pass on purpose: they are what a text reader cannot see."""
 import random
+import shutil
 import subprocess
 import sys
 import unittest
@@ -381,6 +382,42 @@ class Quoting(unittest.TestCase):
                 self.assertGreaterEqual(sum(map(len, sr.words(cmd))), sum(map(len, MAIN.words(cmd))))
                 self.assertGreaterEqual(len(sr.segments(cmd)), len(MAIN.segments(cmd)))
                 self.assertEqual(len(sr.feeds_a_pipe(cmd)), len(sr.segments(cmd)))
+
+
+J = '\\\n'
+SPLIT_FORMS = ('say a # b "c d" \'e f\'', 'say "a # b" $\'c\\\'d # e\' # it\'s\nsay f', 'cat <<E\n# a $(say b)\nit\'s\nE\nsay c',
+               "cat <<'E'\n# a\nb\nE\nsay c # d\nsay e", 'cat <<\\E && say a\nb\nE\nsay "$(say a # b\nsay c)"', 'say a && say `say b` | cat\nsay ${X:-a} \\# b',
+               'X=$(cat <<E\na # b\nE\n)\nsay "$X" ; say $((1 + 2))', 'say a;# "b\nsay c\r# d')
+
+
+class ContinuedLines(unittest.TestCase):
+    """joined() joins two lines where bash does and nowhere else; a comment only loses the backslash at its end."""
+
+    def test_only_what_bash_joins_is_joined(self):
+        for text, want in ((f'a{J}b', 'ab'), (f'a \\{J}b', None), (f'a \\\\{J}b', 'a \\\\b'), ('a \\\r\nb', None), (f"'a{J}b'", None), (f"$'a{J}b'", None),
+                           (f'"a{J}b"', '"ab"'), (f'a # b {J}c', 'a # b \nc'), (f'a "# b {J}c"', 'a "# b c"'), (f"cat <<'E'\na{J}b\nE\nc {J}d", f"cat <<'E'\na{J}b\nE\nc d"),
+                           (f'cat <<E\na{J}b\nE', 'cat <<E\nab\nE'), (f'cat <{J}<{J}E\na{J}b\nE', 'cat <<E\nab\nE'), (f"cat <{J}<'E'\na{J}b\nE", f"cat <<'E'\na{J}b\nE"),
+                           (f'cat <<E\n{J}E\n# a {J}b', 'cat <<E\nE\n# a \nb'), (f'"$(a # b {J}c)"', '"$(a # b \nc)"'),
+                           (f'"$(case x in x) a;; esac # b {J}c)"', None), (f'a\r# "{J}b" # c {J}d', None)):
+            with self.subTest(text):
+                self.assertEqual(sr.joined(text), text if want is None else want)
+
+    def test_bash_runs_the_same_words_for_a_split_text_and_its_joined_form(self):
+        def runs(text):
+            stand_ins = 'say() { printf "[%s]" "$@"; }\ncat() { while IFS= read -r l; do say "$l"; done; }\n'
+            got = subprocess.run([shutil.which('bash'), '-c', stand_ins + text], capture_output=True, env={'PATH': '/nonexistent'}, stdin=subprocess.DEVNULL)
+            return got.stdout, got.returncode
+        rng = random.Random(227)
+        for _ in range(120):
+            text = rng.choice(SPLIT_FORMS)
+            closed = len(sr.read_shell(text)[1])
+            for _ in range(rng.randint(1, 3)):
+                at = rng.randint(0, len(text))
+                text = text[:at] + '\\' * rng.choice((1, 1, 1, 2, 3)) + rng.choice(('\n', '\n', '\n', '\r\n')) + text[at:]
+            if sr.joined(text) != text and len(sr.read_shell(text)[1]) == closed:
+                with self.subTest(text):
+                    self.assertEqual(runs(sr.joined(text)), runs(text))
+
 
 if __name__ == '__main__':
     unittest.main()
