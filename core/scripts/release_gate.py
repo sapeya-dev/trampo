@@ -252,7 +252,7 @@ def proof_check(ws, item, head):
         return verdict_of(False, str(e))
     if proof is None:
         return verdict_of(False, 'no proof was handed over')
-    text = outward.digest(proof)
+    text = outward.proof_digest(proof)
     if posted.get('commit') != head or posted.get('proof') != text or outward.proof_gap(posted, text):
         return verdict_of(False, 'the proof on the item is not this commit\'s')
     return verdict_of(head[:7] in proof, 'the proof does not name the head')

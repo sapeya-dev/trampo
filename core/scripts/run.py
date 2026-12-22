@@ -1344,6 +1344,8 @@ def publish(run, item):
         rows = slot_rows(run.ws, 'tracker', *call)
         return rows, None if rows is not None else 'the tracker refused it'
     word, value, notes = outward.deliver(run.ws, item, f'run {run.name}', tracker, say=lambda line: print(line, flush=True))
+    if word == 'ready':
+        outward.round_over(run.ws, item)
     if word in ('continue', 'ready') and value and ledger[item].get('review') != value:
         ledger[item]['review'] = cell(value)
         run.save(ledger, [l for l in run.text('phase-log').splitlines() if MOVE.match(l)], run.blockers(),

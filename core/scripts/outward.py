@@ -252,8 +252,21 @@ def swept(ws, closed, hours, now, dry=False):
 
 def final_proof(text):
     """The proof to post, without its last line, or None when that line does not mark it final or nothing is above it."""
-    body, _, last = (text or '').rstrip().rpartition('\n')
-    return body + '\n' if last.strip() == FINAL and body.strip() else None
+    body = unmarked(text)
+    return body + '\n' if body.strip() and body != (text or '').rstrip() else None
+
+
+def unmarked(text):
+    """The proof without the marks and the blank lines at its end."""
+    body = (text or '').rstrip()
+    while body.rpartition('\n')[2].strip() == FINAL:
+        body = body.rpartition('\n')[0].rstrip()
+    return body
+
+
+def proof_digest(text):
+    """The digest of what the proof says: a mark or a blank line around it does not make an old proof a new one."""
+    return digest(unmarked(text).strip())
 
 
 def undelivered(ws, item):
@@ -261,7 +274,7 @@ def undelivered(ws, item):
     whose digest or name is not yet in the tick's record. Unread when the files or the record cannot be read."""
     files, (_, done) = handed(ws, item), progress(ws)
     mine = done.get(item) or {}
-    final = final_proof(files['proof']) is not None and digest(files['proof'])
+    final = final_proof(files['proof']) is not None and proof_digest(files['proof'])
     return any((files['ask'] is not None and digest(files['ask']) != mine.get('ask'),
                 final and final != mine.get('proof') and not proof_gap(mine, final),
                 bool(files['commit']) and files['commit'] != mine.get('commit')))
@@ -422,12 +435,19 @@ def progress(ws):
 
 def proof_gap(mine, proof):
     """Why the proof with this digest does not cover the item's newest shared commit in this round, or None when it does."""
-    proofs = mine.get('proofs') or {}
-    if proof not in proofs:
-        return 'no record says which commit it was posted for' if proof == mine.get('proof') else None
-    if mine.get('commit') not in (None, proofs[proof]):
-        return f"it was first handed over with {proofs[proof] or 'no commit'}, and {mine['commit']} is the newest shared commit"
-    return 'its work area was claimed again after it was posted' if proof == mine.get('proof') and mine.get('claimed') else None
+    proofs, commit, posted = mine.get('proofs') or {}, mine.get('commit'), proof == mine.get('proof')
+    if commit and posted and proof not in proofs:
+        return 'no record says which commit it was posted for'
+    if commit and proofs.get(proof, commit) != commit:
+        return f"it was first handed over with {proofs[proof] or 'no commit'}, and {commit} is the newest shared commit"
+    return 'its work area was claimed again after it was posted' if posted and mine.get('round') == 'new' else None
+
+
+def round_over(ws, item):
+    """The item went on to ready, so a work area it claims from here on opens a new round, which needs its own proof."""
+    store, done = progress(ws)
+    done.setdefault(item, {})['round'] = 'over'
+    store.write_text(json.dumps(done, indent=1, sort_keys=True), encoding='utf-8')
 
 
 def old_proof(ws, item):
@@ -436,7 +456,7 @@ def old_proof(ws, item):
         mine = progress(ws)[1].get(item) or {}
     except Unread as e:
         return str(e)
-    gap = mine.get('proof') and proof_gap({**mine, 'claimed': False}, mine['proof'])
+    gap = mine.get('proof') and proof_gap({**mine, 'round': None}, mine['proof'])
     return f'the proof on the item does not cover its newest shared commit: {gap}; its worker writes it anew' if gap else None
 
 
@@ -478,7 +498,10 @@ def deliver(ws, item, holder, tracker, now=None, sent=None, say=lambda line: Non
         store.write_text(json.dumps(done, indent=1, sort_keys=True), encoding='utf-8')
 
     commit, proof = files['commit'], final_proof(files['proof'])
-    text = None if files['proof'] is None else digest(files['proof'])
+    text = None if files['proof'] is None else proof_digest(files['proof'])
+    # an earlier version kept the digest of the whole posted file
+    if text and mine.get('proof') in (digest(files['proof']), digest(unmarked(files['proof']) + '\n')):
+        mine['proof'] = text
     on_item, held, fresh = text is not None and text == mine.get('proof'), [], False
     if text is not None and not on_item and text not in mine.get('proofs', {}):
         posted = {d: c for d, c in mine.get('proofs', {}).items() if d == mine.get('proof')}
@@ -536,7 +559,9 @@ def deliver(ws, item, holder, tracker, now=None, sent=None, say=lambda line: Non
             root, paths = None, f'its first line runs over {NAME_MAX} characters, and it names one repository or folder'
         if root is None:
             return 'failed', None, [f'{item}: its work area in {AREA} was not claimed: {paths}']
-        if not claims.holding(ws, 'area', root, item, paths):
+        # a round whose proof is posted only waits to be moved to ready: it needs no area for that
+        settled = on_item and not mine.get('round') and commit in (None, mine.get('commit')) and not proof_gap(mine, text)
+        if not settled and not claims.holding(ws, 'area', root, item, paths):
             claims.release(ws, item=item, kinds=('area',))
             other = claims.take(ws, 'area', root, item, holder, paths)
             where = f"{shown(root, 80)}{' (' + ', '.join(shown(p, 60) for p in paths) + ')' if paths else ''}"
@@ -545,8 +570,8 @@ def deliver(ws, item, holder, tracker, now=None, sent=None, say=lambda line: Non
             noted(ws, item, f'the work area {where} is yours: edit there and nowhere else')
             notes.append(f'{item}: claimed the work area {where}')
             granted = True
-            if mine.get('proof'):
-                mine['claimed'] = True
+            if mine.get('round') == 'over':
+                mine['round'] = 'new'
                 save()
     cfg = run.worker_config(ws)
     if sent is not None:
@@ -591,7 +616,10 @@ def deliver(ws, item, holder, tracker, now=None, sent=None, say=lambda line: Non
     gap = posting and proof_gap(mine, text)
     if gap:
         posting = False
-        hold(f'its proof does not count for this round: {gap}, so its worker writes it anew, `{FINAL}` as its last line')
+        what = mine.get('commit') or 'the item'
+        hold(f'its proof does not count for this round: {gap}. Its worker checks {what}, then writes the proof anew with '
+             f'`{FINAL}` as its last line. When nothing the proof says has changed, the worker adds one line above that, naming '
+             f'{what} as checked again')
     env = str(cfg.get('test_env') or '').strip()
     if str(cfg.get('deploy') or '').strip() and (commit or posting):
         if not NAME.fullmatch(env):
@@ -622,7 +650,7 @@ def deliver(ws, item, holder, tracker, now=None, sent=None, say=lambda line: Non
             if why:
                 return 'failed', None, notes + [f'{item}: its proof was not posted: {why}']
             mine['proof'] = text
-            mine.pop('claimed', None)
+            mine.pop('round', None)
             save()
             noted(ws, item, 'proof posted on the item')
         release(ws, item=item)

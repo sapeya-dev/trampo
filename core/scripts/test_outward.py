@@ -295,18 +295,49 @@ class Handed(test_run.Case):
         self.assertNotIn('proof posted', said)
         self.assertIn('move it on to Ready', said)
 
-    def test_a_proof_an_older_version_posted_is_held_for_want_of_a_record_and_the_status_line_makes_it_a_new_one(self):
-        hand(self.ws, 'W-1', 'aaa1111', proof=self.PROOF, final=False)
+    def upgraded(self, **record):
+        """The item as an earlier version left it: its proof posted, the record holding the digest of the whole file."""
         store, _ = outward.progress(self.ws)
         store.parent.mkdir(parents=True, exist_ok=True)
-        store.write_text(json.dumps({'W-1': {'commit': 'aaa1111', 'proof': outward.digest(self.PROOF), 'review': 'R-W-1'}}))
+        store.write_text(json.dumps({'W-1': {'proof': outward.digest(self.PROOF), **record}}))
+
+    def test_a_proof_an_older_version_posted_is_held_for_want_of_a_record_until_its_text_changes(self):
+        self.upgraded(commit='aaa1111', review='R-W-1')
+        for final in (False, True):
+            hand(self.ws, 'W-1', 'aaa1111', proof=self.PROOF, final=final)
+            said, calls = self.publish()
+            self.assertEqual(calls, [])
+            self.assertIn('no record says which commit it was posted for', said)
+            self.assertNotIn('Ready', said)
+        again = self.PROOF + 'Checked again at aaa1111.\n'
+        hand(self.ws, 'W-1', 'aaa1111', proof=again)
+        self.assertIn('move it on to Ready', self.publish()[0])
+        self.assertEqual(self.posted(), [again])
+
+    def test_an_item_with_no_commit_whose_proof_an_older_version_posted_goes_on(self):
+        self.upgraded()
+        hand(self.ws, 'W-1', proof=self.PROOF, final=False)
         said, calls = self.publish()
         self.assertEqual(calls, [])
-        self.assertIn('no record says which commit it was posted for', said)
-        self.assertNotIn('Ready', said)
-        hand(self.ws, 'W-1', 'aaa1111', proof=self.PROOF)
-        self.assertIn('move it on to Ready', self.publish()[0])
-        self.assertEqual(self.posted(), [self.PROOF])
+        self.assertIn('move it on to Ready', said)
+        self.write({'op': 'move', 'item': 'W-1', 'to': 'Ready', 'why': 'evidence is in'})
+
+    def test_a_proof_of_an_older_commit_stays_old_whatever_marks_or_blank_lines_are_added(self):
+        self.team(self.SHARES)
+        for item, final in (('W-1', True), ('W-2', False)):
+            hand(self.ws, item, 'aaa1111', proof=self.PROOF, final=final)
+            self.publish(item)
+            for text in (self.PROOF, self.PROOF + '\n', '\n' + self.PROOF + '\n\n', self.PROOF + 'Status: final\n\n'):
+                hand(self.ws, item, 'bbb2222', proof=text)
+                said, calls = self.publish(item)
+                self.assertEqual(calls, [], text)
+                self.assertNotIn('Ready', said)
+                self.assertIn('the worker adds one line above that, naming bbb2222 as checked again', said)
+            self.assertIn('naming bbb2222 as checked again', self.told(item))
+            again = self.PROOF + 'Checked again at bbb2222.\n'
+            hand(self.ws, item, 'bbb2222', proof=again)
+            self.assertIn('move it on to Ready', self.publish(item)[0])
+            self.assertEqual(self.posted(item), [self.PROOF, again] if final else [again])
 
     def test_a_post_the_tracker_refuses_is_a_failure_and_is_tried_again(self):
         hand(self.ws, 'W-1', proof=self.PROOF)
@@ -599,6 +630,37 @@ class Card(test_agent.World):
                 self.hand(first, 'aaa1111', proof=f'**{first}: draft {n}**\n', final=False)
                 self.tick()
             self.assertEqual(len(told()), n)
+
+    def refused_move(self, ticks):
+        """The proof is posted and the tracker refuses the move once: `ticks` more hand-overs finish the item, as before."""
+        first = self.items[0]
+        cfg, real = self.bot / 'agents/card-agent.yaml', agent.written
+        cfg.write_text(cfg.read_text().replace('cap: 2', 'cap: 3'))
+        posted = lambda: [c['text'] for c in run.slot_rows(self.lead, 'tracker', 'read', first)[0]['comments'] if 'works' in c['text']]
+        proof = f'**{first}: the export works**\n'
+        self.tick()
+        area(self.bot, first, 'app\n')
+        for files in ({}, {'commit': 'aaa1111'}):
+            self.hand(first, **files)
+            self.tick()
+        self.hand(first, 'aaa1111', proof=proof)
+        refuse = lambda ws, cfg, verb, *args: (None, 'the tracker refused it') if verb == 'move' else real(ws, cfg, verb, *args)
+        with mock.patch.object(agent, 'written', refuse):
+            self.tick()
+        self.assertEqual((self.states()[first], posted()), ('in progress', [proof]))
+        for _ in range(ticks):
+            self.assertEqual(self.states()[first], 'in progress')
+            self.hand(first)
+            self.tick()
+        self.assertEqual((self.states()[first], posted()), ('ready for release', [proof]))
+
+    def test_an_item_whose_move_the_tracker_refused_is_moved_at_the_next_hand_over(self):
+        cfg = self.bot / 'workspace.yaml'
+        cfg.write_text(cfg.read_text().replace('  deploy: agents/deploy.sh\n  test_env: staging\n', ''))
+        self.refused_move(1)
+
+    def test_an_item_whose_move_the_tracker_refused_is_deployed_again_and_then_moved(self):
+        self.refused_move(2)
 
     def two_rounds(self):
         """A person sends the item back. The tick moves it to ready again only on a proof of the newest commit."""

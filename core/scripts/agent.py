@@ -1681,6 +1681,7 @@ def handed_over(ws, name, cfg, item, pool, waits, notes, now, wrote):
             notes.append(f'{item}: its proof is posted and it was not moved to {READY}: {why}')
         else:
             try:
+                outward.round_over(ws, item)
                 more, files = release_gate.ready(ws, name, item, sent.get('commit'), value, now)
             except (outward.Unread, colours.Refused, OSError, ValueError) as e:
                 more, files = release_gate.unreadable(ws, name, item, e, now)

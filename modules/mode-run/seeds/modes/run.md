@@ -40,10 +40,10 @@ ready, parked or taken over, each of which `run.py write` releases. A proof goes
 lock with its commit deployed: after a release, `publish` deploys the commit again and sends the worker back to its
 checks. A work area the worker left in `sessions/<item>/area.md` is claimed first: send the worker on once `publish`
 claims it, and one held by another item waits like the lock. The `publish` that claims a work area sends nothing out:
-a commit or a final proof left beside it goes out at the next `publish`, and the output says so. An item is ready only
-on a proof of its newest shared commit: after a newer commit, or a work area claimed for a second round, `publish` keeps
-the claims and says the worker writes its proof anew, and `run.py write` refuses the move to Ready on a proof older than
-the commit. It writes what it did to `sessions/<item>/outward.md` for the worker.
+a commit or a final proof left beside it goes out at the next `publish`, and the output says so. A posted
+proof moves its item to Ready only while it covers the newest shared commit: after a newer commit, or a work area claimed
+for a second round, `publish` keeps the claims and says the worker writes its proof anew, and `run.py write` refuses the
+move to Ready on a proof older than the commit. It writes what it did to `sessions/<item>/outward.md` for the worker.
 
 ## A tick
 

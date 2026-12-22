@@ -338,8 +338,8 @@ class Evidence(unittest.TestCase):
         (d / 'proof.md').write_text(proof)
         store = agent.kept(self.ws) / 'outward.json'
         store.parent.mkdir(parents=True, exist_ok=True)
-        store.write_text(json.dumps({'W-1': {'commit': commit or self.head, 'proof': outward.digest(proof),
-                                             'proofs': {outward.digest(proof): covers or commit or self.head}}}))
+        text = outward.proof_digest(proof)
+        store.write_text(json.dumps({'W-1': {'commit': commit or self.head, 'proof': text, 'proofs': {text: covers or commit or self.head}}}))
 
     def write(self, head=None):
         return release_gate.evidence(self.ws, 'W-1', head or self.head, self.ref)
