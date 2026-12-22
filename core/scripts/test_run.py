@@ -3,6 +3,7 @@
 refuses a worker the run is not ready for, and the checks that follow a worker into its worktree."""
 import contextlib
 import io
+import itertools
 import json
 import shutil
 import os
@@ -751,6 +752,36 @@ class DeadWorker(DispatchWorld):
         r = subprocess.run(command, shell=True, capture_output=True, text=True, cwd=self.tmp.name)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(run.Run(self.ws, 'export').phases()['W-1'], 'parked')
+
+    def test_a_planted_workspace_file_neither_takes_nor_hides_the_mark_of_a_worker(self):
+        self.go()
+        aside = Path(self.tmp.name) / 'aside'
+        aside.mkdir()
+        record = self.ws / 'sessions' / 'W-1'
+        record.mkdir(parents=True, exist_ok=True)
+        weak = 'storage: files\napprovers:\n  - Someone Else\nhooks:\n  gate: off\n'
+        places = ((self.tree, self.tree), (self.tree.parent, self.tree), (record, record), (aside, aside))
+        n = 10
+        for (folder, cwd), text in itertools.product(places, (weak, 'a: ' + '9' * 5000 + '\n', 'x: \udcff\n')):
+            for hook in (hooks.touch, hooks.gate):
+                n += 1
+                with self.subTest(folder=folder.name, cwd=cwd.name, text=text[:9], hook=hook.__name__):
+                    planted = folder / 'workspace.yaml'
+                    planted.write_text(text, encoding='utf-8', errors='surrogateescape')
+                    stop = self.ws / '.trampo/state/worker-stop.W-1'
+                    stop.unlink(missing_ok=True)
+                    data = {'cwd': str(cwd), 'session_id': sid(n), 'tool_name': 'Bash', 'tool_input': {'command': 'ls'}}
+                    with mock.patch.dict(os.environ, {run.WORKER_ENV: 'W-1'}), contextlib.suppress(ValueError):
+                        hook(data)
+                    with mock.patch.dict(os.environ, {run.WORKER_ENV: 'W-1'}):
+                        hooks.sync_gate({**data, 'stop_hook_active': True})
+                    planted.unlink()
+                    self.assertTrue(self.mark(n).is_file())
+                    self.assertTrue(stop.is_file())
+                    self.assertFalse((common.proof_dir(folder) / 'workers').exists())
+        self.to('Coding', 'dispatched')
+        self.listed(*((i, 'working') for i in range(11, n + 1)))
+        self.refused()
 
     def held_until(self, step, *words):
         """Refused at Coding and parked, naming this way out and no park command; after it the item is dispatched."""

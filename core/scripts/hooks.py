@@ -1786,14 +1786,21 @@ def gated(ws, session):
 
 
 def worker_of(data):
-    """(workspace, item) when this session is a dispatched worker's, or None."""
+    """(workspaces, item) when this session is a dispatched worker's: the one that sent it, or all that may have. Or None."""
     import run
     item = os.environ.get(run.WORKER_ENV, '')
     if not run.ITEM_ID.fullmatch(item):
         return None
     cwd = data.get('cwd') or os.getcwd()
-    ws = common.find_workspace(cwd) or common.bound_workspace(cwd) or common.sitting_workspace(data.get('session_id'))
-    return (ws, item) if ws else None
+    bound = guarded(None, 'lookup', lambda: common.bound_workspace(cwd))
+    ws = (guarded(None, 'lookup', lambda: common.find_workspace(cwd)) or bound
+          or guarded(None, 'lookup', lambda: common.sitting_workspace(data.get('session_id'))))
+    every = [*([ws] if ws else []), *also_asked(ws, cwd)]
+    # dispatch wrote the bindings where no session writes, so they tell the workspace that sent it from a planted one
+    sent = {common.folder_id(b['workspace']): Path(b['workspace']) for b in common.bindings() if b.get('item') == item}
+    sender = bound or next((w for w in every if common.folder_id(w) in sent), None) or (next(iter(sent.values())) if len(sent) == 1 else None)
+    every = [sender] if sender else every
+    return (every, item) if every else None
 
 
 def mark_worker(data, prompted=False):
@@ -1803,10 +1810,14 @@ def mark_worker(data, prompted=False):
     import runtime
     here, name = worker_of(data), re.sub(r'[^\w-]', '', str(data.get('session_id') or ''))
     if here and name:
-        ws, item = here
-        mark = run.worker_marks(ws, item) / name
-        if prompted or not mark.exists():
-            common.write_record(mark, json.dumps({'copy': claims.copy_of(ws), 'config': runtime.config_home()}))
+        every, item = here
+
+        def put(ws):
+            mark = run.worker_marks(ws, item) / name
+            if prompted or not mark.exists():
+                common.write_record(mark, json.dumps({'copy': claims.copy_of(ws), 'config': runtime.config_home()}))
+        for ws in every:
+            guarded(ws, 'mark_worker', lambda: put(ws))
 
 
 def ledger_news(ws, rel):
@@ -1859,10 +1870,13 @@ def worker_stopped(data):
     import run
     here = worker_of(data)
     if here:
-        ws, item = here
-        mark = common.state_dir(ws) / f'worker-stop.{item}'
-        mark.parent.mkdir(parents=True, exist_ok=True)
-        mark.write_text(json.dumps({'at': run.now_stamp(), 'session': str(data.get('session_id') or '')}), encoding='utf-8')
+        every, item = here
+
+        def put(ws):
+            mark = common.state_dir(ws) / f'worker-stop.{item}'
+            mark.parent.mkdir(parents=True, exist_ok=True)
+            mark.write_text(json.dumps({'at': run.now_stamp(), 'session': str(data.get('session_id') or '')}), encoding='utf-8')
+        in_turn(STOP_SECONDS, every[0], every[1:], put)
 
 
 def asked_in_folder(data, seconds, ask):

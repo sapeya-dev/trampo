@@ -188,8 +188,10 @@ put in a session record, in a checkout or above the workspace can add a refusal 
   no answer, and one whose check takes longer than its even share of the time is stopped. The others still answer.
 - **More than 5 folders with such a file** above one call: the call is refused, and a person removes the ones that do not
   belong. Leaving some out could leave out the real one.
-- **Stop checks, the worker's stop mark, the QA note and the prompt count** go by the folders above the session's folder
-  in the same way. The memory index said at the start comes from the nearest one.
+- **Stop checks, the QA note and the prompt count** go by the folders above the session's folder in the same way. The
+  memory index said at the start comes from the nearest one.
+- **A worker's marks** (its session, and that its turn ended) go to the workspace that dispatched it, which the binding
+  dispatch wrote names. Without a binding they go to every workspace above it.
 - **A script** works in the folder it is given.
 - **Not covered: a folder outside the workspace.** The gate keeps the one workspace a sitting was last seen in, not a
   list. A session that moves to an unrelated folder with a `workspace.yaml` answers to that folder's file, as it does
