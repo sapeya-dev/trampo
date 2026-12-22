@@ -42,7 +42,7 @@ digits, `_`, `.` or `-`, and does not start with `.`. A line that is not a JSON 
 it by file and line until a person removes it.
 
 - `event.py open` starts a ledger or picks up the one left open; `close --park` writes a block and no end;
-  `close --outcome` ends it. A `done` end needs `--goal-met`.
+  `close --outcome` ends it. A `done` end needs `--goal-met`, and a review's names what it read: `--refs <review>,<head>`.
 - The prompt hook writes one `touch` per prompt, `cause: untagged`, with `prompt_origin` (`human`, `loop`, `peer`,
   `notification`). At close the session emits one tagged touch per prompt from a person that changed the work.
 - `--fp <system>:<failure-class>` and `--prior found|missed|none` type a failure so a repeat is found by its class.

@@ -1559,6 +1559,7 @@ def confirm(run, item):
     if unnamed:
         lacks.append(f"{row['review']} does not name its repository: {unnamed}")
     elif row.get('review'):
+        import release_gate
         rows = slot_rows(run.ws, 'code-host', 'status', row['review'])
         if rows is None:
             lacks.append(f"the code-host slot could not read {row['review']}: ask a person for its build and review state")
@@ -1568,11 +1569,18 @@ def confirm(run, item):
             lacks += [f"checks not passed on {row['review']}: {', '.join(bad)}"] if bad else []
             lacks += [f"no check ran on {row['review']} at {rows[0].get('head') or 'its head'}"] if not rows[0].get('checks') else []
             lacks += [f"{rows[0].get('open_findings')} findings still open on {row['review']}"] if rows[0].get('open_findings') else []
-            import release_gate
             head = rows[0].get('head')
             keeps, odd = release_gate.review_agents(run.ws)
             lacks += [f"{', '.join(odd)} cannot be read or names no kind, so whether a review agent must review the head is unknown"] if odd else []
             lacks += [f"no review finished at {(head or 'its head')[:7]} on {row['review']}"] if keeps and not release_gate.reviewed_at(run.ws, row['review'], head) else []
+        if rows is not None and not release_gate.review_agents(run.ws)[0]:
+            head = rows[0].get('head') if rows else None
+            shown_to, why = release_gate.other_review(run.ws, item, row['review'], head)
+            said = f"{row['review']}: no review by another session on record at {(head or 'unknown')[:7]}{why and ': ' + why}"
+            if not shown_to and str(worker_config(run.ws).get('review_required', 'off')).lower() not in ('off', 'false', 'no'):
+                lacks.append(said)
+            elif not shown_to:
+                print(said)
     else:
         lacks.append('the run ledger names no review request for this item')
     return lacks

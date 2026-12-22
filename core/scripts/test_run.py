@@ -1233,6 +1233,63 @@ class Confirm(Case):
         release_gate.save(self.ws, 'W-1', {'signature': {'commit': '0' * 40, 'by': 'person'}})
         self.assertNotIn('no review finished', self.cmd('confirm', 'W-1'))
 
+    def session(self, sid, subject, kind='review', refs=None, start=None, **more):
+        known = {'kind': kind, 'sitting': f'{sid}-sitting', 'bound': '', **more}
+        common.append(self.ws, sid, {**known, 'ev': 'start', 'subject': subject, **(start or {})})
+        common.append(self.ws, sid, {**known, 'ev': 'end', 'outcome': 'done', 'refs': refs})
+
+    def confirmed(self, records, line, head=None):
+        """Confirm W-1 with these review sessions on record, without the requirement and with it: `line` None is a review that counts."""
+        ref = self.reviewed(sitting='w1-sitting', bound='W-1')
+        self.slot('code-host', 'sim-check', ref, 'build', 'passed')
+        head = self.slot('code-host', 'status', ref)[0]['head']
+        for sid, given in records(ref, head).items():
+            self.session(sid, **{'subject': ref, **given})
+        said = None if line is None else f'{ref}: no review by another session on record at {head[:7]}{line.format(head=head[:7])}\n'
+        for value, holds in (('', False), ('false', False), ('true', True)):
+            with self.subTest(required=value):
+                with mock.patch.object(run, 'worker_config', return_value={'review_required': value} if value else {}):
+                    out = self.cmd('confirm', 'W-1', status=1 if holds and said else 0)
+                self.assertEqual(out, (said or '') + ('' if holds and said else 'W-1: every row of the close-out checklist is there\n'))
+
+    def test_confirm_says_that_nobody_reviewed_the_head(self):
+        self.confirmed(lambda ref, head: {}, '')
+
+    def test_confirm_names_the_earlier_head_a_review_read(self):
+        self.confirmed(lambda ref, head: {'r1': {'refs': [ref, 'abc1234' + '0' * 33]}}, ': reviewed at abc1234, not at the head {head}')
+
+    def test_a_review_by_the_worker_or_a_helper_it_started_does_not_count(self):
+        own = ": the review on record is by the item's own session or a helper of it"
+        for name, given in {'binding': {'bound': 'W-1'}, 'sitting': {'sitting': 'w1-sitting'}, 'parent': {'start': {'parent': 'w1'}},
+                            'spawn': {'sitting': 'helper'}}.items():
+            with self.subTest(name):
+                self.tearDown()
+                self.setUp()
+                common.append(self.ws, 'w1', {'kind': 'card', 'ev': 'spawn', 'worker': 'helper'})
+                self.confirmed(lambda ref, head: {'r1': {'refs': [ref, head], **given}}, own)
+
+    def test_a_review_by_another_session_at_the_head_counts(self):
+        self.confirmed(lambda ref, head: {'r1': {'refs': [ref, head]}, 'r2': {'refs': [ref, head], 'bound': 'W-1'}}, None)
+
+    def test_a_review_whose_records_cannot_tell_does_not_count_and_says_why(self):
+        unknown = ': the records do not show which session reviewed it'
+        for given, why in (({'bound': None}, unknown), ({'sitting': None}, unknown), ({'refs': None}, ': a review of it ended without naming the head it read')):
+            with self.subTest(given):
+                self.tearDown()
+                self.setUp()
+                self.confirmed(lambda ref, head: {'r1': {'refs': [ref, head], **given}}, why)
+
+    def test_the_requirement_is_read_from_run_in_the_teams_settings(self):
+        ref = self.reviewed()
+        self.slot('code-host', 'sim-check', ref, 'build', 'passed')
+        self.team('run:\n  review_required: true\n')
+        self.assertIn('no review by another session on record', self.cmd('confirm', 'W-1', status=1))
+
+    def test_a_request_the_code_host_lists_nothing_for_is_not_passed_in_silence(self):
+        ref = self.reviewed()
+        with mock.patch.object(run, 'slot_rows', return_value=[]):
+            self.assertIn(f'{ref}: no review by another session on record at unknown', self.cmd('confirm', 'W-1'))
+
     def test_an_unreadable_agent_spec_holds_confirm_and_is_named(self):
         ref = self.reviewed()
         self.slot('code-host', 'sim-check', ref, 'build', 'passed')
@@ -1244,7 +1301,7 @@ class Confirm(Case):
         (self.ws / 'agents' / 'odd.yaml').write_text('kind: card\nassignee: Tin Agent\n')
         self.assertNotIn('no review finished', self.cmd('confirm', 'W-1'))
 
-    def reviewed(self, report='Committed 3f9c2ab on w-1-export. Acceptance 1: PROVEN, the CSV downloads.\n'):
+    def reviewed(self, report='Committed 3f9c2ab on w-1-export. Acceptance 1: PROVEN, the CSV downloads.\n', **more):
         draft = Path(self.tmp.name) / 'r.md'
         draft.write_text('Add the export\n\nCloses W-1.\n')
         ref = self.slot('code-host', 'open-review', 'w-1-export', str(draft))[0]['review']
@@ -1252,8 +1309,8 @@ class Confirm(Case):
         (self.ws / 'sessions/W-1').mkdir(parents=True)
         (self.ws / 'sessions/W-1/report.md').write_text(report)
         (self.ws / 'sessions/W-1/qa-report.md').write_text('## Pass 1\n\nVerdict: PASS\n')
-        common.append(self.ws, 'w1', {'kind': 'card', 'ev': 'start', 'subject': 'W-1'})
-        common.append(self.ws, 'w1', {'kind': 'card', 'ev': 'end', 'outcome': 'done', 'goal_met': 'the CSV downloads'})
+        common.append(self.ws, 'w1', {'kind': 'card', 'ev': 'start', 'subject': 'W-1', **more})
+        common.append(self.ws, 'w1', {'kind': 'card', 'ev': 'end', 'outcome': 'done', 'goal_met': 'the CSV downloads', **more})
         return ref
 
     def test_a_review_request_that_reports_no_check_holds_the_item(self):

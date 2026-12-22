@@ -3,7 +3,7 @@
 
   event.py open    --ws DIR --kind KIND --subject NAME [--session ID] [--source S] [--parent SID] [--note TEXT]
                    (start a ledger for this subject, or pick up the one left open, and name it for the prompt hook)
-  event.py close   --ws DIR [--session ID] (--outcome O [--goal-met HOW] [--fp F] [--prior P] | --park --cause C [--ask A]) [--note TEXT]
+  event.py close   --ws DIR [--session ID] (--outcome O [--goal-met HOW] [--fp F] [--prior P] [--refs a,b] | --park --cause C [--ask A]) [--note TEXT]
                    (end the ledger, or park it on a person with no end; safe to run twice)
   event.py emit    --ws DIR --sid SID --kind KIND --ev EV [--subject NAME] [--parent SID] [--cause TAG] [--subtag TEXT]
                    [--ask CLASS] [--ask-kind concept|access|merge|framework|process] [--by agent|review] [--source S] [--risk R] [--prior P] [--fp SYSTEM:CLASS]
@@ -188,6 +188,14 @@ def emit_problem(ws, a):
     return None
 
 
+def bound_item():
+    """The item whose worker, or a helper of it, is writing, or '' when none is."""
+    import run
+    here = Path(os.path.realpath(os.getcwd()))
+    trees = ((Path(os.path.realpath(str(b.get('worktree')))), str(b.get('item'))) for b in common.bindings())
+    return os.environ.get(run.WORKER_ENV) or next((item for tree, item in trees if tree in (here, *here.parents)), '')
+
+
 def emit(ws, a):
     why = emit_problem(ws, a)
     if why:
@@ -195,6 +203,8 @@ def emit(ws, a):
     ev = {'kind': a.kind, 'ev': a.ev, **{k: getattr(a, k) for k in FIELDS}, 'who': identity(ws) or None}
     if a.goal_met:
         ev['goal_met'] = a.goal_met.strip()
+    if a.ev in ('start', 'end'):
+        ev.update(sitting=getattr(a, 'session', None) or common.runtime_session_id() or None, bound=bound_item())
     if a.ev == 'start':
         ev.update(core_version=common.core_version(), modes_sha=modes_sha(ws))
     return append(ws, a.sid, ev)
@@ -326,7 +336,7 @@ def open_session(ws, a):
         while (Path(ws) / 'telemetry' / 'events' / f'{sid}.jsonl').exists():
             sid += 'x'
         note = ' '.join(x for x in (f'resumes {last}' if last else '', a.note or '') if x) or None
-        emit(ws, emit_args(sid=sid, kind=a.kind, ev='start', subject=a.subject, source=a.source, parent=a.parent, note=note))
+        emit(ws, emit_args(sid=sid, kind=a.kind, ev='start', subject=a.subject, source=a.source, parent=a.parent, note=note, session=a.session))
         said = f'opened {sid} {a.kind}' + (f' (after {last})' if last else '')
     f = active_file(ws, a.session)
     f.parent.mkdir(parents=True, exist_ok=True)
@@ -976,7 +986,8 @@ def close_session(ws, a):
         why, warn = runbook_line(ws, sid)
     if why:
         sys.exit(why)
-    emit(ws, emit_args(sid=sid, kind=kind, ev='end', outcome=a.outcome, goal_met=a.goal_met, fp=a.fp, prior=a.prior, note=a.note))
+    emit(ws, emit_args(sid=sid, kind=kind, ev='end', outcome=a.outcome, goal_met=a.goal_met, fp=a.fp, prior=a.prior, note=a.note,
+                       refs=a.refs, session=a.session))
     active_file(ws, a.session).unlink(missing_ok=True)
     promoted, notes, refused = promote_runbooks(ws, subject) if card_done else ([], {}, [])
     flag = qa_flag(ws, subject) if card_done else None
@@ -1501,12 +1512,12 @@ def main(argv=None):
         s.add_argument('--goal-met')
         s.add_argument('--fp', type=fp_type)
         s.add_argument('--prior', choices=PRIORS)
+        s.add_argument('--refs', type=lambda s: [x.strip() for x in s.split(',') if x.strip()])
     e.add_argument('--ev', required=True, choices=(*EVS, *OWN_WRITER))
     e.add_argument('--ask-kind', choices=ASK_KINDS)
     e.add_argument('--subtag')
     e.add_argument('--by', choices=BYS)
     e.add_argument('--risk', choices=RISKS)
-    e.add_argument('--refs', type=lambda s: [x.strip() for x in s.split(',') if x.strip()])
     e.add_argument('--min', type=int)
     e.add_argument('--usage', type=usage_type)
     e.add_argument('--worker')

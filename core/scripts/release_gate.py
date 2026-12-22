@@ -24,6 +24,7 @@ from untrusted import state_note  # noqa: E402
 Refused = colours.Refused
 CHECKS = ('tests', 'review', 'proof')
 REMOTE = 'origin'
+COMMIT = re.compile(r'[0-9a-f]{7,64}')
 BASE = re.compile(r'[\w][\w./-]{0,99}')
 HUNK = re.compile(rb'(?m)^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@')
 INDEX = re.compile(rb'(?m)^index [0-9a-f]+\.\.[0-9a-f]+(?: \d+)?\n')
@@ -216,6 +217,32 @@ def reviewed_at(ws, review, head):
         if rec.get('state') == 'reviewed' and head and rec.get('head') == head:
             return True
     return False
+
+
+def other_review(ws, item, review, head):
+    """(whether a session other than the item's own finished a review of `review` at `head`, what the records say if none did)."""
+    events, earlier, why = common.load_events(ws)[0], '', ''
+    wrote = {e['sid'] for e in events if e.get('ev') == 'start' and e.get('subject') == item and e.get('kind') != 'review'}
+    mine = [e for e in events if e['sid'] in wrote]
+    sittings = {e.get('sitting') for e in mine if e.get('ev') in ('start', 'end')} or {None}
+    own = (wrote | sittings | {e.get('worker') for e in mine if e.get('ev') == 'spawn'}) - {None}
+    for end in reversed([e for e in events if e.get('kind') == 'review' and e.get('ev') == 'end' and e.get('outcome') == 'done']):
+        lines = [e for e in events if e['sid'] == end['sid'] and e.get('ev') in ('start', 'end')]
+        ref, at = [*(end.get('refs') or [lines[0].get('subject')]), ''][:2]
+        if ref != str(review):
+            continue
+        bound, by = {e.get('bound') for e in lines}, {e.get('sitting') for e in lines}
+        if item in bound or own & {end['sid'], *by, *(e.get('parent') for e in lines)}:
+            why = why or "the review on record is by the item's own session or a helper of it"
+        elif None in bound | by | sittings:
+            why = why or 'the records do not show which session reviewed it'
+        elif not COMMIT.fullmatch(str(at)):
+            why = why or 'a review of it ended without naming the head it read'
+        elif head and head.startswith(at):
+            return True, ''
+        else:
+            earlier = earlier or f"reviewed at {at[:7]}, not at the head {(head or 'unknown')[:7]}"
+    return False, earlier or why
 
 
 def review_agents(ws):

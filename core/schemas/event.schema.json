@@ -191,7 +191,7 @@
       "items": {
         "type": "string"
       },
-      "description": "what the line points at; on a settle, the finding the slot read back settled"
+      "description": "what the line points at; on a settle, the finding the slot read back settled; on the end of a review, the review request and the full head commit it read, in that order"
     },
     "min": {
       "type": "integer",
@@ -319,7 +319,11 @@
     },
     "sitting": {
       "type": "string",
-      "description": "on an approve, the assistant session"
+      "description": "on an approve, a start and an end, the assistant session"
+    },
+    "bound": {
+      "type": "string",
+      "description": "on a start and an end, the item whose worker or its helper wrote the line, empty when none did; absent on a line written before it was recorded"
     },
     "transcript": {
       "type": "string",

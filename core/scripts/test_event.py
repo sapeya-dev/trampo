@@ -59,6 +59,18 @@ class Emit(Case):
         self.assertEqual(e['core_version'], testenv.VERSION)
         self.assertTrue(e['event_id'] and e['ts'].endswith('Z'))
 
+    def test_a_session_records_which_sitting_and_which_items_worker_wrote_it_and_a_close_what_it_read(self):
+        tree = Path(self.tmp.name) / 'tree'
+        tree.mkdir()
+        bound = [{'worktree': str(tree), 'item': 'W-2'}]
+        for n, (env, cwd, item) in enumerate((({}, self.ws, ''), ({'TRAMPO_WORKER': 'W-1'}, self.ws, 'W-1'), ({}, str(tree), 'W-2'))):
+            with mock.patch.dict(os.environ, env), mock.patch.object(common, 'bindings', return_value=bound), contextlib.chdir(cwd):
+                self.run_cmd('open', '--kind', 'review', '--subject', f'R-{n}', '--session', f's{n}')
+                self.run_cmd('close', '--session', f's{n}', '--outcome', 'done', '--goal-met', 'read whole', '--refs', f'R-{n},abc1234')
+            start, end = [e for e in common.load_events(self.ws)[0] if e['sid'].startswith(f'R-{n}-')]
+            self.assertEqual([(e['sitting'], e['bound']) for e in (start, end)], [(f's{n}', item)] * 2)
+            self.assertEqual(end['refs'], [f'R-{n}', 'abc1234'])
+
     def test_an_end_needs_a_start_and_an_outcome_from_the_list(self):
         self.assertIn('no start', self.refused('--ev', 'end', '--outcome', 'abandoned'))
         self.emit('--ev', 'start')
