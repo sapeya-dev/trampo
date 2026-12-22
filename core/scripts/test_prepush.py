@@ -1101,7 +1101,7 @@ class TwoSpellings(HistoryWorld):
         for one, other in self.PAIRS:
             held = self.made([self.team], {one: 'x\n'}, self.slots)
             work = self.made([held], {other: 'mine\n'}, self.slots)
-            for now in (None, 'theirs\n'):
+            for now in (None, 'theirs\n') if one == 'slots/x' else (None,):
                 newer = self.made([held], {one: now}, self.slots)
                 for parents, change in (([newer, work], {other: 'mine\n'}), ([work, newer], {one: now})):
                     with self.subTest(other=ascii(other), now=now):

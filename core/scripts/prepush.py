@@ -23,6 +23,7 @@ import json
 import stat
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 
 import approval
@@ -213,6 +214,11 @@ def same_name(a, b):
     return common.same(a or '', b or '')
 
 
+def folded(name):
+    """What two spellings of a branch or a file share on a disk that ignores letter case and how an accent is stored."""
+    return unicodedata.normalize('NFC', name.casefold())
+
+
 def control_label(path):
     """The name a yes carries for a changed path: '' in place of a folder no yes names, None when ordinary."""
     here = path.casefold() + '/'
@@ -267,23 +273,25 @@ class Versions:
         return self.commits[parents[0]][0] if parents else self.empty
 
     def read(self, paths):
-        """{path: its FileHistory}, with one reading of git for all the paths not read yet."""
-        new = sorted(set(paths) - self.files.keys())
+        """{path: its FileHistory, one for all its spellings}, with one reading of git for all the paths not read yet."""
+        new = sorted(path for path in set(paths) if folded(path) not in self.files)
         if new:
             if not self.commits:
                 self.load()
             self.files.update({path: FileHistory(self, path, steps) for path, steps in self.steps(new).items()})
-        return {path: self.files[path] for path in paths}
+        return {path: self.files[folded(path)] for path in paths}
 
     def steps(self, paths):
-        """{path: {(tree before, tree after): the file's mode and object after}}, each commit against its first parent."""
+        """{folded path: {(tree before, tree after): {spelling: mode and object after}}}, each commit against its first parent."""
         pairs = {(self.before(parents), tree) for tree, parents in self.commits.values()}
         asked, pair = {f'{old} {new}': (old, new) for old, new in pairs if old != new}, None
-        r = call(self.ws, '--literal-pathspecs', 'diff-tree', '--stdin', '--raw', '--no-abbrev', *LISTED, '--', *paths,
+        # git ignores the case of plain letters only, so whole control folders are listed and the spellings matched here
+        listed = [f':(icase,literal){name}' for name in (*approval.CONTROL_FILES, *approval.CONTROL_DIRS, *approval.SKILL_DIRS)]
+        r = call(self.ws, 'diff-tree', '--stdin', '--raw', '--no-abbrev', *LISTED, '--', *listed, *(f':(literal){path}' for path in paths),
                  input=''.join(f'{line}\n' for line in asked).encode())
         if r.returncode:
             raise CannotTell(f'git diff-tree failed: {os.fsdecode(r.stderr).strip()[:200]}')
-        out, parts = {path: {} for path in paths}, iter(r.stdout.decode('utf-8', 'surrogateescape').split('\0'))
+        out, parts = {folded(path): {} for path in paths}, iter(r.stdout.decode('utf-8', 'surrogateescape').split('\0'))
         for part in parts:
             while part.partition('\n')[0] in asked:
                 head, _, part = part.partition('\n')
@@ -291,8 +299,8 @@ class Versions:
             if part:
                 _, mode, _, blob, _ = part.split()
                 path = next(parts)
-                if path in out:
-                    out[path][pair] = None if mode == '000000' else (mode, blob)
+                if folded(path) in out:
+                    out[folded(path)].setdefault(pair, {})[path] = None if mode == '000000' else (mode, blob)
         return out
 
     @functools.lru_cache(maxsize=None)
@@ -309,27 +317,28 @@ class Versions:
         return self.bases(self.team, self.tip) == [self.team]
 
     def overtook(self, commit, path):
-        return path in self.files and commit in self.files[path].overtaken
+        return folded(path) in self.files and commit in self.files[folded(path)].overtaken
 
     def asked(self, commit, paths):
         return {path for path, file in self.read(paths).items() if commit in file.asks}
 
 
 class FileHistory:
-    """One control file: its text at each commit, the commits that wrote that text, and the merges that need a yes for it."""
+    """One control file: its text at each commit under every spelling, the commits that wrote that text, and the merges that need a yes for it."""
 
     def __init__(self, history, path, steps, named=()):
         self.history, self.path, self.steps, self.named, self.asks, self.overtaken = history, path, steps, named, set(), set()
         self.text, self.wrote, self.held, self.bits = {}, {}, {}, {}
         for commit, (tree, parents) in history.commits.items():
-            self.text[commit] = steps.get((history.before(parents), tree), self.text[parents[0]] if parents else None)
+            held, step = self.text[parents[0]] if parents else {}, steps.get((history.before(parents), tree))
+            self.text[commit] = {name: now for name, now in {**held, **step}.items() if now} if step else held
         for commit, (_, parents) in history.commits.items():
             self.held[commit] = functools.reduce(operator.or_, (self.held[p] for p in parents), 0)
             kept = [p for p in parents if self.text[p] == self.text[commit]]
             left = [p for p in parents if p not in kept]
             by = set().union(*(self.wrote[p] for p in kept))
             by = {one for one in by if not any(one != other and self.holds(other, [one]) for other in by)}
-            decides, asks = self.ruling(commit, by, kept, left) if kept else (bool(left) or self.text[commit] is not None, False)
+            decides, asks = self.ruling(commit, by, kept, left) if kept else (bool(left or self.text[commit]), False)
             if asks:
                 self.asks.add(commit)
                 if any(self.gives_way(by, p) for p in left):
@@ -416,8 +425,9 @@ def control_changes(ws, commit, versions=None):
     if len(parents) < 2:
         return sorted(control_paths(changed(ws, *(parents or [empty_tree(ws)]), commit)))
     differs = [control_paths(changed(ws, p, commit)) for p in parents]
-    own = set.intersection(*differs)
-    return sorted(own | (versions or Versions(ws, commit)).asked(commit, set.union(*differs) - own))
+    every, shared = set.union(*differs), set.intersection(*({folded(path) for path in paths} for paths in differs))
+    own = {path for path in every if folded(path) in shared}
+    return sorted(own | (versions or Versions(ws, commit)).asked(commit, every - own))
 
 
 def judged(ws, old, new, texts, known):
@@ -446,7 +456,7 @@ def needs_yes(ws, commit):
 def way_out(versions, path, commit=None, why=''):
     """The refusal of a file, in one commit (`why` empty when the team overtook it) or in the whole push, with what a person does next."""
     name = shown(path, 80)
-    merges = [commit] if commit else versions.files[path].to_approve() if versions.holds_team() else []
+    merges = [commit] if commit else versions.files[folded(path)].to_approve() if versions.holds_team() else []
     if not merges:
         return f"this push leaves {name}, a control file, without the team's own change to it: merge the team branch into this one, then push again"
     kind = 'merge commit' if len(versions.parents(merges[0])) > 1 else 'commit'
@@ -497,17 +507,17 @@ def problems(ws, old, new):
                 why = None
             if why:
                 overtaken = versions.overtook(commit, path) and not TRAILER.search(message)
-                refused.add(path)
+                refused.add(folded(path))
                 out.append(way_out(versions, path, commit, '' if overtaken else why))
             else:
-                covered.add(path)
+                covered.add(folded(path))
         spent |= used([message], ledger)
     differs = changed(ws, old, new)
-    left = sorted(control_paths(differs - refused))
+    left = sorted({folded(path): path for path in control_paths(differs) if folded(path) not in refused}.values())
     for path, file in versions.read(left).items():
         if not file.follows():
             out.append(way_out(versions, path))
-        elif path not in covered:
+        elif folded(path) not in covered:
             out.append(f'this push changes {shown(path, 80)}, a control file, and no commit in it carries a recorded yes for it')
     for rel in sorted(differs):
         if not rel.startswith('memory/') or not rel.endswith('.md'):
@@ -534,16 +544,28 @@ def run(ws, remote, lines):
         if len(parts) != 4:
             raise CannotTell(f'git handed it a ref line it does not know: {line.strip()[:80]}')
         _, new, ref, old = parts
-        if ref != branch:
+        if folded(ref) != folded(branch):
             continue
+        twin = '' if ref == branch else (f'{shown(ref, 80)} differs from the team branch {branch} only in letter case or in how an accent is '
+                                         'stored, and a remote whose disk ignores that takes the two for one')
         if ZERO.fullmatch(new):
-            out.append(f'this push deletes the team branch ({branch}): a person does that, outside a session')
+            out.append(f'this push deletes the team branch ({branch}): {f"{twin}. A" if twin else "a"} person does that, outside a session')
+            continue
+        if twin and ZERO.fullmatch(old):
+            out.append(f'{twin}: to share with the team, run git push {shown(remote, 80)} <your branch>:{branch.removeprefix("refs/heads/")}. '
+                       'For a branch of its own, pick another name')
             continue
         if ZERO.fullmatch(old):
             continue  # the first push of the branch: there is no team copy yet for a change to get past
         if not SHA.fullmatch(new) or not SHA.fullmatch(old):
             raise CannotTell(f'git handed it a ref line it does not know: {line.strip()[:80]}')
-        out += problems(ws, old, new)
+        if twin:
+            old = call(ws, 'rev-parse', '--verify', '--quiet', f'{common.team_ref(ws)}^{{commit}}').stdout.decode().strip()
+            if not old:
+                raise CannotTell(f'{twin}, and this clone holds no copy of {branch} to check the push against: run git fetch origin, '
+                                 'or correct branch: in workspace.yaml if the team spells it another way')
+        found = problems(ws, old, new)
+        out += [f'{twin}, so this push is checked as one to {branch}', *found] if twin and found else found
     return out
 
 
@@ -759,8 +781,10 @@ def is_asked(folder, lines):
             return False
     except OSError:
         return True
-    pushed = [p for p in map(str.split, lines) if p[2:3] == [f'refs/heads/{common.branch_of(folder)}'] and not ZERO.fullmatch(p[-1])]
-    held = [call(folder, 'ls-tree', p[-1], '--', 'workspace.yaml') for p in pushed]
+    branch = f'refs/heads/{common.branch_of(folder)}'
+    pushed = [p for p in map(str.split, lines) if folded(' '.join(p[2:3])) == folded(branch)]
+    teams = [p[-1] if p[2] == branch else common.team_ref(folder) for p in pushed]
+    held = [call(folder, 'ls-tree', team, '--', 'workspace.yaml') for team in teams if not ZERO.fullmatch(team)]
     return any(r.returncode or r.stdout for r in held)
 
 
