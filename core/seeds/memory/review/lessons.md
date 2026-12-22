@@ -16,7 +16,7 @@ and no second family is proposed while one waits for a decision.
 
     ## candidate: check for the <class> class (<date>, <ledger sid>)
     Status: candidate
-    Class: <class or family>
+    Class: <class>, or <family>-family
     Kind: check | standard | suppression
     Counts: <labelled findings, how many fixed or accepted, how many rejected or ignored>
     Proposal: <what to add and where>

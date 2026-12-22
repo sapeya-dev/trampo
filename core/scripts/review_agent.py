@@ -79,7 +79,8 @@ LABELS_SHOWN = 12
 NEVER_SUPPRESSED = 'security'
 CANDIDATE = re.compile(r'^Status: (.*)\nClass: (.*)\nKind: (.*)\nCounts: (.*)\n', re.M)
 NO_CHECK = re.compile(r'^declined\b.*\bno check can hold it\b', re.I)
-FAMILY_IN_NOTE = re.compile(r'\S+:\d+ [^:]*: \[([a-z-]+)\] ')
+# the location is left out of a note when the path holds a space or a bracket (SPOT)
+FAMILY_IN_NOTE = re.compile(r'(?:\S+:\d+ )?[^:]*: \[([a-z-]+)\] ')
 KIND_OF_TEXT = re.compile(r'^severity: \w+\n([^:\s]+):')
 SNAPS_KEPT, SNAP_LINES = 8, 20000
 POST_CAP = 12
@@ -466,7 +467,7 @@ def counts_text(n, total):
 
 
 def proposal(form, cls, day, sid, counts, row=''):
-    kind, group = ('standard', 'family') if form == 'family' else (form, 'class')
+    kind, group, key = ('standard', 'family', f'{cls}-family') if form == 'family' else (form, 'class', cls)
     ask = {'family': 'a standard in memory/review/standards.md, with an id and a severity, for what these labels share. Each label is '
                      'too rare to be proposed by itself.',
            'check': 'a check that catches this class before a review does: a lint rule whose message names the fix, a test, a type '
@@ -476,7 +477,7 @@ def proposal(form, cls, day, sid, counts, row=''):
            'suppression': 'a suppression row in memory/review/suppressions.md, so this class is dropped before it is posted. Row: '
                           + row}[form]
     return (f'\n## candidate: {kind} for the {cls} {group} ({day}, {sid})\nStatus: candidate\n'
-            f'Class: {cls}\nKind: {kind}\nCounts: {counts}\nProposal: {ask}\n'
+            f'Class: {key}\nKind: {kind}\nCounts: {counts}\nProposal: {ask}\n'
             f'**How to apply:** none yet. A person sets Status to `accepted` and leaves the entry here, or to `declined (<who>, <why>)`'
             f'{"; a check no check can hold is declined with the words no check can hold it, and the agent then proposes a standard" if form == "check" else ""}. '
             'Until accepted, no review checks against it.\n')
@@ -485,8 +486,8 @@ def proposal(form, cls, day, sid, counts, row=''):
 def family_due(events, labelled, by, held):
     """[(family, counts)] of the one family to propose a standard for: the most common that meets the bar of a check on two or
     more changes, or none while a family's candidate waits for a person. Only labels too rare to count by themselves count."""
-    families = review_check.FAMILIES[:-1]
-    if any(c in families and k == 'standard' and status.lower().startswith('candidate') for (c, k), (status, _) in held.items()):
+    families = {f: (f'{f}-family', 'standard') for f in review_check.FAMILIES[:-1]}
+    if any(k in families.values() and status.lower().startswith('candidate') for k, (status, _) in held.items()):
         return []
     key = lambda e: (e.get('subject'), tuple(e.get('refs') or ()))
     said = {key(e): m[1] for e in events if e.get('ev') == 'finding' and e.get('verdict') == 'posted'
@@ -500,7 +501,7 @@ def family_due(events, labelled, by, held):
         n, labels = Counter(e['verdict'] for e in rows), Counter(e['category'] for e in rows)
         changes = len({e.get('subject') for e in rows})
         if (len(rows) >= CLASS_MIN and changes > 1 and 10 * sum(n[v] for v in event.PRECISE) >= 8 * len(rows)
-                and (family, 'standard') not in held):
+                and families[family] not in held):
             more = f' and {len(labels) - LABELS_SHOWN} more' if len(labels) > LABELS_SHOWN else ''
             named = ', '.join(f'{c} {k}' for c, k in sorted(labels.items(), key=lambda l: (-l[1], l[0]))[:LABELS_SHOWN])
             return [(family, f'{counts_text(n, len(rows))}, on {changes} changes, labels: {named}{more}')]
@@ -1061,8 +1062,10 @@ def checked(ws, rec, findings, diff, labels, now, hold=False):
     summary = (f"Reviewed at {shown(data.get('head_commit'), 40)}: {shown(data.get('summary'), 1500)} Posted {len(kept)} of "
                f"{len(rows)} findings.{holding} {' '.join(unchecked + passed + unlinked + lens_said)} This is not an approval.")
     lensed = lambda f: f" Lens: {f['lens']}." if rec.get('reviewer') == 'lens' and f.get('lens') else ''
-    familied = lambda f: f'[{family}] ' if (family := review_check.family_of(f.get('family'))) else ''
-    paragraphs = [f"severity: {said(f)}\n{shown(f.get('category'), 30)}: {familied(f)}{shown(f.get('title'), 160)}. "
+    # `other` in front of a title that reads as a family keeps the title from naming one for a finding that has none
+    steers = lambda f: 'other' if FAMILY_IN_NOTE.match(f": {shown(f.get('title'), 160)}") else None
+    familied = lambda f: f'[{family}] ' if (family := review_check.family_of(f.get('family')) or steers(f)) else ''
+    paragraphs = [f"severity: {said(f)}\n{shown(f.get('category'), 30).replace('[', '(')}: {familied(f)}{shown(f.get('title'), 160)}. "
                   f"{shown(f.get('body'), 1200)}{lensed(f)} ({shown(f.get('path'), 160)}:{f['line']})" for f in kept] + found
     rec['paths'] = sorted(review_check.changed(diff))
     remember = {f"{f['path']}:{f['line']}": {'path': f['path'], 'line': f['line'], 'category': f.get('category'),

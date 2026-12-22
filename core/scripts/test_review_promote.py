@@ -297,7 +297,7 @@ class Families(PromoteWorld):
         self.promote()
         self.promote()
         self.assertEqual(self.headings(), ['standard for the bound family'])
-        self.decide('accepted', 'standard', 'bound')
+        self.decide('accepted', 'standard', 'bound-family')
         for _ in range(3):
             self.promote()
         self.assertEqual(self.headings(), ['standard for the bound family', 'standard for the absence family'])
@@ -310,6 +310,44 @@ class Families(PromoteWorld):
             self.assertIn(f'correctness: {said}The total', ' '.join(c['text'] for c in self.comments(ref)))
         notes = [e['note'] for e in common.load_events(self.bot)[0] if e.get('verdict') == 'posted']
         self.assertEqual([review_agent.FAMILY_IN_NOTE.match(n)[1] for n in notes], ['bound', 'other'])
+
+    def posted_as(self, *findings):
+        """The family the daily pass reads for each finding, once the agent posted it."""
+        self.go()
+        self.reviewed(self.changes[0], *findings)
+        notes = [e['note'] for e in common.load_events(self.bot)[0] if e.get('verdict') == 'posted']
+        self.assertEqual(len(notes), len(findings), notes)
+        return [(m := review_agent.FAMILY_IN_NOTE.match(n)) and m[1] for n in notes]
+
+    def test_a_family_is_read_back_whatever_the_path_holds(self):
+        paths = ('app/(shop)/page.tsx', 'my dir/a.py')
+        for path in paths:
+            f = self.tree / path
+            f.parent.mkdir(parents=True)
+            f.write_text((self.tree / 'app.py').read_text())
+        self.changed(''.join(f'--- a/{p}\n+++ b/{p}\n@@ -10,2 +10,3 @@\n context\n+added\n context\n' for p in paths))
+        self.assertEqual(self.posted_as(*[self.finding(path=p, family='bound') for p in paths]), ['bound', 'bound'])
+
+    def test_a_note_with_no_location_still_gives_its_family(self):
+        self.assertEqual(review_agent.FAMILY_IN_NOTE.match('correctness: [bound] The total is doubled')[1], 'bound')
+
+    def test_a_title_a_category_or_a_path_names_no_family_for_a_finding_that_has_none(self):
+        path = 'x: [bound] y/a.py'
+        (self.tree / path).parent.mkdir()
+        (self.tree / path).write_text((self.tree / 'app.py').read_text())
+        self.changed(''.join(f'--- a/{p}\n+++ b/{p}\n@@ -10,2 +10,12 @@\n context\n+added\n context\n' for p in ('app.py', path)))
+        got = self.posted_as(self.finding(title='[bound] The loop never ends'), self.finding(line=15, category='x: [bound] y'),
+                             self.finding(path=path))
+        self.assertFalse(set(got) - {None, 'other'}, got)
+
+    def test_a_standard_for_a_free_label_named_like_a_family_does_not_stop_the_family(self):
+        self.found(None, *['bound'] * 10)
+        self.promote()
+        self.decide('declined (sam, no check can hold it)', category='bound')
+        self.promote()
+        self.found('bound', *self.rare('limit'))
+        self.promote()
+        self.assertEqual(self.headings(), ['check for the bound class', 'standard for the bound class', 'standard for the bound family'])
 
     def test_a_finding_with_no_family_is_posted_as_before(self):
         self.go()
