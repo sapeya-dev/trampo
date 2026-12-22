@@ -216,6 +216,11 @@ class Run:
         self.ws, self.name, self.dir = Path(ws), run, Path(ws) / 'sessions' / run
         self.files = {n: self.dir / f'{n}.md' for n in ('run-ledger', 'phase-log', 'blockers')}
 
+    @functools.cached_property
+    def shared(self):
+        """The shared claims, read once, so the command a text prints carries exactly the claims that text names."""
+        return claims.shared(self.ws)
+
     def text(self, name):
         f = self.files[name]
         return f.read_text(encoding='utf-8') if f.is_file() else ''
@@ -366,7 +371,7 @@ def apply(run, batch):
                 raise Refused(f'{where}: {unnamed}')
             given = {k: cell(v) for k, v in given.items()}
             if given.get('worker', '').lower().split()[:1] == ['gone']:
-                given['worker'] = said_gone(run, item)
+                given['worker'] = said_gone(run, item, given['worker'].lower())
             ledger.setdefault(item, dict.fromkeys(LEDGER_CELLS, '')).update(given)
         else:
             raise Refused(f'record {n}: op is one of block, edit, move, item')
@@ -599,13 +604,14 @@ def last_word(run, item):
 
 
 def claimed_away(run, item):
-    """The claims other copies of the workspace hold for the item, each as a short digest: two machines' clocks say no order."""
+    """{digest of the whole claim: (file, what it says)} of what other copies hold for the item: two machines' clocks say no order."""
     here = claims.copy_of(run.ws)
-    return {hashlib.sha256(f"{n} {r.get('at')}".encode()).hexdigest()[:8] for n, r in claims.shared(run.ws)
-            if r.get('item') == item and r.get('copy') != here}
+    return {hashlib.sha256(f'{n} {json.dumps(r, sort_keys=True)}'.encode()).hexdigest()[:8]:
+            (n, '{} {}, by {} in copy {} at {}'.format(*(shown(r.get(k), 60).replace('`', "'") for k in ('kind', 'key', 'holder', 'copy', 'at'))))
+            for n, r in run.shared if r.get('item') == item and r.get('copy') != here}
 
 
-def said_gone(run, item):
+def said_gone(run, item, typed):
     """The worker cell that records who says the item's worker is gone, and when; refused while a session of it is seen."""
     if os.environ.get(WORKER_ENV) or os.environ.get('TRAMPO_AGENT'):
         raise Refused('only a person or the controller says that a worker is gone')
@@ -613,7 +619,7 @@ def said_gone(run, item):
     if session and fate != 'ended':
         raise Refused(f'{item} is not said to be gone: {worker_next(run, item, fate, why, session)}')
     who = cell(shown(common.identity(run.ws), 40)).replace('`', "'")
-    seen = ' '.join(sorted(claimed_away(run, item)))
+    seen = typed[5:] if re.fullmatch(r'gone( [0-9a-f]{8})+', typed) else ''
     return f"gone {now_stamp()} by {who or 'someone with no name set'}" + (f' (claims seen: {seen})' if seen else '')
 
 
@@ -681,7 +687,8 @@ def worker_fate(run, item, listing):
             return 'unsure', f'{says}, a word not known here. End it with `claude stop {session}` and ask again', session
         if max(r['started'], marks.get(session, (0,))[0]) >= since and (not shared or session in marks or fits(r)):
             ended.append((r['started'], says, session))
-    unchecked = ['another copy of the workspace holds a claim for it'] if claimed_away(run, item) - (seen if gone else set()) else []
+    unchecked = [f'another copy of the workspace holds a claim for it ({what})' for digest, (_, what) in claimed_away(run, item).items()
+                 if not gone or digest not in seen]
     if gone and not unchecked:
         return 'gone', f'{who} said so at {datetime.fromtimestamp(said, timezone.utc).strftime(common.TS)}', None
     unchecked += [unread] if rows is None else []
@@ -735,7 +742,7 @@ def worker_next(run, item, fate, why, session):
                 f'its id in place of SESSION_ID, and ask again: {cell_command(run, item, "SESSION_ID")}.') if fate == 'unseen' else 'Check that and ask again.'
         return f'whether its worker still runs cannot be told: {why}.' + ('' if session else (
             f' {find} Only when you know that none runs, since it never started, it ended or its machine is gone, say so, which records '
-            f'your name and the time, and ask again: {cell_command(run, item, "gone")}. If you do not know, ask the person.'))
+            f'your name and the time, and ask again: {cell_command(run, item, " ".join(["gone", *claimed_away(run, item)]))}. If you do not know, ask the person.'))
     try:
         waiting, asked = outward.undelivered(run.ws, item), open_question(run.ws, item)
     except (outward.Unread, OSError, ValueError):
@@ -1481,6 +1488,23 @@ def unplanted(ws, item):
                       f'{instructions.STEERS}, in a folder a worker writes: a person reads it and removes it first')
 
 
+def by_hand(run, item):
+    """The step for a person that removes other copies' claims for the item, once the word `gone` covers every one, or ''."""
+    # read again: taking the ports brought this copy level
+    away, top = claimed_away(Run(run.ws, run.name), item), str(Path(run.ws).resolve())
+    if not away or away.keys() - last_word(run, item)[2]:
+        return ''
+    files, git = [f'{claims.DIR}/{n}' for n, _ in away.values()], ['git', '--literal-pathspecs', '-C', top]
+    steps = [[*git, 'rm', '-q', '--', *files], [*git, 'commit', '-q', '-m', f'claims for {item} removed: its worker is gone', '--', *files],
+             ['python3', '-B', str(Path(__file__).resolve().with_name('sync.py')), top]]
+    steps = steps if claims.on_git(run.ws) else [['rm', '--', *(f'{top}/{f}' for f in files)]]
+    return (f"its worker is said to be gone, and claims of another copy for {item} still stand: {'; '.join(f'{n} ({what})' for n, what in away.values())}. "
+            f'If some time has passed, or a claim no longer says the time shown here, dispatch {item} again instead of typing this step: a '
+            'renewed claim can keep its time, and the step would remove it. '
+            f"A person removes them and shares that: `{' && '.join(map(shlex.join, steps if claims.store(run.ws) != 'HEAD' else steps[:2]))}`. "
+            f'Then dispatch {item} again')
+
+
 def dispatch(run, item, brief, worktree):
     apart(run, item)
     why = linked(run.ws.resolve() / 'sessions' / item)
@@ -1522,7 +1546,7 @@ def dispatch(run, item, brief, worktree):
         raise Refused('; '.join(unproven))
     ports = claims.ports(run.ws, item, f'run {run.name}') if claims.port_range(worker_config(run.ws)) else ()
     if ports is None:
-        raise Refused(f'no block of ports under run: ports is free and shared for {item} yet: dispatch it again once one is')
+        raise Refused(by_hand(run, item) or f'no block of ports under run: ports is free and shared for {item} yet: dispatch it again once one is')
     controller, (model, effort) = dispatcher(), worker_model(approval.approved_config(run.ws))
     # worked out before the binding, which replaces the item's running one, so a refusal here leaves that one as it was
     start, rules = settings(run.ws, item, tree, hosts, ports, controller), handover.rules(run.ws)
