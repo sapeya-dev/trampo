@@ -249,6 +249,7 @@ class Warned(DispatchWorld):
                      + '  denied_env:\n    - TEAM_VAULT_SECRET\n')
 
     def said(self, held):
+        self.settle()
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.dict(run.os.environ, held), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = run.main(['--ws', str(self.ws), '--run', 'export', 'dispatch', 'W-1', '--brief', self.brief(BRIEF), '--worktree', str(self.tree)])
