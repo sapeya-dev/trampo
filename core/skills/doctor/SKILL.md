@@ -31,6 +31,8 @@ sending, run `telemetry.py . off` and read out what it prints. `TELEMETRY.md` at
 
 - A memory file over the team's word cap: split first, compress only with a person's yes.
 - A memory file no index routes to: add its row.
+- `constitution.md` that nothing loads at a session's start, so the team's own rules are not in force: add the line the
+  warning names to `CLAUDE.md`.
 - A gated action with no backstop named in `workspace.yaml`: ask an approver what stops it outside the hook.
 - A grant with no ceiling and no expiry that nobody has reviewed for the team's number of days.
 - Text that looks like an email address, a phone number, a street address or a secret (pattern guesses): take it out,

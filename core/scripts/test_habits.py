@@ -313,6 +313,11 @@ class Seeds(Case):
             self.assertIn(words, text)
         self.assertEqual([c for c in text if c in '\u2013\u2014'], [])
 
+    def test_a_seeded_session_loads_the_core_text_then_the_team_rules_each_saying_what_a_team_rule_may_not_do(self):
+        self.assertEqual((SEEDS / 'CLAUDE.md').read_text(), '@AGENTS.md\n@constitution.md\n')
+        for rel in ('seeds/AGENTS.md', 'seeds/constitution.md'):
+            self.assertIn('can add to a core rule and never remove one', self.flat(rel), rel)
+
     def flat(self, rel):
         return ' '.join((HERE.parent / rel).read_text().split())
 

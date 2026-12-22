@@ -209,7 +209,8 @@ A standing grant is a written entry in `memory/shared/grants.md` that opens a ga
   does not tell. The way around: `cd <folder> && grep -rn x .` alone on the line, or the folder as grep's argument.
 - `mask.py` counts only as the last stage of the pipe that prints: a `{ }` group in front of it, or a stage after it, is
   judged as if it were not there.
-- Another runtime that only reads `AGENTS.md` gets the rules as text and none of the hooks.
+- Another runtime that only reads `AGENTS.md` gets the rules as text and none of the hooks, and the team's own rules only
+  when it opens `constitution.md`, which that file names.
 
 ## The backstop each gated action must name
 

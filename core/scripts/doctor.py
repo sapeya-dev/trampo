@@ -6,6 +6,7 @@
 Exit 1 on any FAIL. On storage: files the journal in telemetry/events/ is what a missing or changed memory file
 is checked against, and --rebuild puts back what is missing. Size and routing only warn: a team tunes the caps.
 """
+import json
 import math
 import os
 import re
@@ -93,6 +94,47 @@ def check_sensitive(ws, files, patterns):
                     hits.append(f'{f.relative_to(ws).as_posix()}:{n} looks like {kind}. Nothing sensitive lives in the workspace: '
                                 'take it out, or keep a reference to where the real thing is stored')
     return hits[:SENSITIVE_SHOWN] + ([f'... and {len(hits) - SENSITIVE_SHOWN} more lines that look sensitive'] if len(hits) > SENSITIVE_SHOWN else [])
+
+
+TEAM_RULES = 'constitution.md'
+IMPORT = re.compile(r'(?<!\S)@((?:\\ |[^\s\\])+)')
+CODE_SPAN = re.compile(r'(`+)(?!`).+?(?<!`)\1(?!`)')
+SCOPED_RULE = re.compile(r'(?ms)\A---\n(?:(?!^---).)*^paths:')
+# the runtime's own limit on imports of imports
+IMPORT_HOPS = 4
+
+
+def loaded_at_start(ws, files):
+    """The workspace files the runtime loads at a session's start: its instruction files and what they import."""
+    def text(f):
+        return f.read_text(encoding='utf-8', errors='ignore')
+    known, rules = set(files), ws / '.claude' / 'rules'
+    # the runtime reads AGENTS.md by itself only where there is no CLAUDE.md
+    level = known & {ws / 'CLAUDE.md', ws / '.claude' / 'CLAUDE.md'} or known & {ws / 'AGENTS.md'}
+    level |= {f for f in files if rules in f.parents and f.suffix == '.md' and not SCOPED_RULE.match(text(f))}
+    found = set(level)
+    for _ in range(IMPORT_HOPS):
+        level = {Path(os.path.normpath(f.parent / name.replace('\\ ', ' '))) for f in level
+                 for name in IMPORT.findall(CODE_SPAN.sub('', checks.plain(text(f))))} & known - found
+        found |= level
+    return found
+
+
+def start_hook_names(ws, files, name):
+    """True when a start hook in the workspace's own settings names the file."""
+    f = ws / '.claude' / 'settings.json'
+    try:
+        return f in files and name in json.dumps(json.loads(f.read_text(encoding='utf-8'))['hooks']['SessionStart'])
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
+def check_team_rules(ws, files):
+    if ws / TEAM_RULES not in files or ws / TEAM_RULES in loaded_at_start(ws, files) or start_hook_names(ws, files, TEAM_RULES):
+        return []
+    fix = (f'Add the line `@{TEAM_RULES}` at the end of CLAUDE.md' if ws / 'CLAUDE.md' in files else
+           f'Create CLAUDE.md with the lines `@AGENTS.md` and `@{TEAM_RULES}`')
+    return [f"the team's own rules in {TEAM_RULES} are not in force: nothing a session loads at its start brings them in. {fix}"]
 
 
 def check_journal(ws, events, rebuild):
@@ -548,6 +590,7 @@ def check(ws, rebuild=False):
     (fails if storage == 'files' else warns).extend(secrets)
     warns += check_sensitive(ws, files, PERSONAL_PATTERNS)
     warns += check_stale_paths(ws, files)
+    warns += check_team_rules(ws, files)
     if storage == 'git':
         warns += check_unshared(ws)
         warns += check_file_types(ws)

@@ -117,6 +117,11 @@ class FromNothing(Case):
         for name in slot.used(self.ws):
             self.assertEqual((self.ws / 'slots' / name).read_bytes(), (HERE.parent / 'mocks/slot').read_bytes(), name)
 
+    def test_setup_imports_the_teams_rules_and_the_health_check_says_nothing_of_them(self):
+        self.built()
+        self.assertEqual(self.on_team_copy('CLAUDE.md').splitlines(), ['@AGENTS.md', '@constitution.md'])
+        self.assertEqual([w for w in doctor.check(self.ws)[1] if 'constitution.md' in w], [])
+
     def test_a_stub_is_seeded_for_each_slot_the_chosen_modes_use_and_for_no_other(self):
         self.put_answers(ANSWERS.format(storage='git', remote=f'remote: {self.remote}\n').replace('slots: mock', 'slots: stub'))
         self.built()
