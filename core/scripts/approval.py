@@ -100,6 +100,16 @@ REVIEW_DAYS = 90
 TRAILER = re.compile(r'(?mi)^Approved-by:[ \t]*(.+)$')
 
 
+def signed(line, approvers, landed=False):
+    """(approver, reference) of the text after `Approved-by:`, or None. `landed` also takes the shapes older versions did."""
+    name, ref = (line.rsplit(None, 1) + ['', ''])[:2]
+    by = next((a for a in approvers if same(name, a)), None)
+    if landed and not by:
+        by = next((a for a in approvers if line.casefold().startswith(a.casefold())), None)
+        ref = (line[len(by or ''):].split() or [''])[0]
+    return (by, ref) if by and ref else None
+
+
 def sha(text):
     return hashlib.sha256(text.encode('utf-8')).hexdigest()
 
@@ -512,12 +522,15 @@ def sitting_transcripts(ws, sitting, top=None):
 
 
 POINTS_TO = {'typed': ('msg_sha', 'msg_at'), 'bridge': ('ref',)}
+ELSEWHERE = 'cannot be read on this machine'
 
 
 def yes_of(e):
     """The yes this line records, the same under any id: what it points to, its gate and subject, else the line's own id."""
-    told = [e.get(k) for k in POINTS_TO.get(str(e.get('via')), ())]
-    return tuple(map(str, (e.get('via'), *told, e.get('gate'), e.get('key')))) if told and all(told) else str(e.get('event_id'))
+    told = [e.get(k) for k in POINTS_TO.get(str(e.get('via')), (None,))]
+    if any(v in (None, '') for v in told):
+        return str(e.get('event_id'))
+    return tuple(map(str, (e.get('via'), *told, e.get('gate'), e.get('key'))))
 
 
 def proof_problem(ws, e, approvers, strict=True, transcripts=None):
@@ -543,8 +556,8 @@ def proof_problem(ws, e, approvers, strict=True, transcripts=None):
     except OSError:
         texts = []
     if not texts:
-        return ('the approve line cannot be tied to a typed message: the transcript of its sitting cannot be read on this '
-                f'machine (looked in {project_dirs(ws, transcripts)[0]})') if strict else None
+        return (f'the approve line cannot be tied to a typed message: the transcript of its sitting {ELSEWHERE} (looked in '
+                f'{project_dirs(ws, transcripts)[0]})') if strict else None
     for t in (t for text in texts for t in typed(text)):
         if t['sitting'] == sitting and sha(t['text']) == digest and e.get('msg_at', None if strict else t['stamp']) == t['stamp'] \
                 and verdict(t['text'], str(e.get('key') or '')) == 'yes':

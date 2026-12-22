@@ -110,7 +110,7 @@ class ControlFiles(ControlFilesWorld):
     def test_a_name_with_no_reference_or_a_reference_to_nothing_is_not_a_recorded_yes(self):
         self.commit('grants\n\nApproved-by: Robin Vale', 'memory/shared/grants.md', '# Standing grants\n')
         self.assertNotEqual(self.push().returncode, 0)
-        testenv.sh(self.ws, 'git', 'commit', '-q', '--amend', '-m', 'grants\n\nApproved-by: Robin Vale session c1')
+        testenv.sh(self.ws, 'git', 'commit', '-q', '--amend', '-m', 'grants\n\nApproved-by: Robin Vale c1')
         r = self.push()
         self.assertNotEqual(r.returncode, 0)
         self.assertIn('no approve record', r.stderr)
@@ -282,10 +282,10 @@ class CopiedYesWorld(Case):
         """What reached the team branch before this version, or past the hook."""
         testenv.sh(self.ws, 'git', 'push', '-q', '--no-verify', 'origin', 'main')
 
-    def fresh_clone(self):
+    def fresh_clone(self, *options):
         """From here on the work is done in a new clone, on a machine that holds no transcript."""
         clone = Path(self.tmp.name) / 'clone'
-        testenv.sh(self.tmp.name, 'git', 'clone', '-q', str(self.origin), str(clone))
+        testenv.sh(self.tmp.name, 'git', 'clone', '-q', *options, f'file://{self.origin}', str(clone))
         testenv.sh(clone, 'git', 'config', 'user.name', 'Robin Vale')
         testenv.sh(clone, 'git', 'config', 'user.email', 'test@example.invalid')
         prepush.install(clone, Path(self.tmp.name) / 'no-transcripts')
@@ -412,14 +412,17 @@ class SeparateYeses(CopiedYesWorld):
         first = self.used()
         asks = self.ws / '.trampo/state/ask/desk.jsonl'
         asks.parent.mkdir(parents=True, exist_ok=True)
-        asks.write_text(''.join(json.dumps(e) + '\n' for e in (
-            {'ev': 'ask', 'key': 'q1', 'subject': 'workspace.yaml', 'options': []},
-            {'ev': 'answer', 'id': '17', 'key': 'q1', 'by': 'Robin Vale', 'text': 'yes', 'at': '2026-01-05T10:00:00Z'})))
-        reply = self.copy(first, via='bridge', ref='17', msg_sha=None, msg_at=None)
-        self.edit(reply)
-        self.passes()
-        self.edit(self.copy(reply, msg_at='2026-01-05T10:00:00.000Z'))
-        self.refused()
+        for ref in ('17', '0'):
+            with self.subTest(ref):
+                asks.write_text(''.join(json.dumps(e) + '\n' for e in (
+                    {'ev': 'ask', 'key': 'q1', 'subject': 'workspace.yaml', 'options': []},
+                    {'ev': 'answer', 'id': int(ref), 'key': 'q1', 'by': 'Robin Vale', 'text': 'yes', 'at': '2026-01-05T10:00:00Z'})))
+                reply = self.copy(first, via='bridge', ref=ref, msg_sha=None, msg_at=None)
+                self.edit(reply)
+                self.passes()
+                self.edit(self.copy(reply, ref=int(ref), msg_at='2026-01-05T10:00:00.000Z'))
+                self.refused()
+                self.back()
 
     def test_older_records_with_no_time_on_the_teams_copy_count_by_id(self):
         first = self.approve('workspace.yaml', msg_at=None)
@@ -442,6 +445,157 @@ class SeparateYeses(CopiedYesWorld):
         self.assertTrue(agent.approved(self.ws, 'HEAD~1', ['workspace.yaml']))
         self.edit(self.approve('workspace.yaml'))
         self.passes()
+
+
+class OneReaderOfTheLine(CopiedYesWorld):
+    """What an Approved-by line covers and what it spends are read by one function."""
+
+    def test_a_line_in_any_other_shape_covers_nothing(self):
+        ref = self.approve('workspace.yaml').split()[-1]
+        self.passes()
+        for line in (f'Robin Vale{ref}', f'Robin Vale {ref} thanks', f'Robin Vale {ref}, thanks', f'Robin Vale: {ref}', f'by Robin Vale {ref}',
+                     f'Robin {ref}', f'Robin Vale Vale {ref}', ref, 'Robin Vale', f'{ref} Robin Vale'):
+            with self.subTest(line.replace(ref, '<id>')):
+                self.edit(f'Approved-by: {line}')
+                self.refused('an approver of the team\'s copy (Robin Vale), a space and the id')
+                self.back()
+        self.edit(f'approved-by:\tROBIN VALE  {ref} \r')
+        self.passes()
+
+    def test_an_older_line_in_another_shape_has_spent_its_yes_and_its_commit_stays_valid(self):
+        import agent
+        for shape in ('Approved-by: Robin Vale{}', 'Approved-by: Robin Vale {} thanks', 'see below\rApproved-by: Robin Vale {}'):
+            with self.subTest(shape):
+                first = self.approve('workspace.yaml')
+                self.edit(shape.format(first.split()[-1]))
+                self.unchecked()
+                self.assertTrue(agent.approved(self.ws, 'HEAD', ['workspace.yaml']))
+                self.edit(first)
+                self.assertFalse(agent.approved(self.ws, 'HEAD', ['workspace.yaml']))
+                self.refused()
+                self.back()
+                self.edit(self.copy(first))
+                self.refused()
+                self.back()
+
+    def test_an_approver_whose_name_begins_with_another_approvers_is_read_whole(self):
+        self.commit('two approvers', 'workspace.yaml', (self.ws / 'workspace.yaml').read_text().replace('  - Robin Vale', '  - Robin\n  - Robin Vale'))
+        self.unchecked()
+        self.used()
+
+
+class WhatThePusherSets(CopiedYesWorld):
+    """No git setting, file or clone of the person who pushes changes which yes was used."""
+    SETTINGS = {'grep.patternType': 'fixed', 'grep.extendedRegexp': 'true', 'i18n.logOutputEncoding': 'utf-16', 'i18n.commitEncoding': 'utf-16',
+                'log.showSignature': 'true', 'log.follow': 'true', 'core.quotePath': 'false', 'core.commitGraph': 'true', 'core.useReplaceRefs': 'true',
+                'diff.relative': 'true', 'diff.renames': 'copies', 'diff.ignoreSubmodules': 'all', 'diff.noprefix': 'true', 'color.ui': 'always',
+                'color.diff': 'always', 'format.pretty': 'oneline'}
+
+    def setting(self, **env):
+        return mock.patch.dict(os.environ, env)
+
+    def config(self, settings):
+        return self.setting(GIT_CONFIG_COUNT=str(len(settings)), **{f'GIT_CONFIG_{part}_{n}': v for n, kv in enumerate(settings.items())
+                                                                     for part, v in zip(('KEY', 'VALUE'), kv)})
+
+    def test_no_git_setting_brings_a_used_yes_back_or_refuses_a_real_one(self):
+        first = self.used()
+        self.edit(first)
+        for name, value in self.SETTINGS.items():
+            with self.subTest(name), self.config({name: value}):
+                self.refused()
+        for name, value in {'LC_ALL': 'C', 'GIT_ICASE_PATHSPECS': '1', 'GIT_GLOB_PATHSPECS': '1', 'GIT_NOGLOB_PATHSPECS': '1'}.items():
+            with self.subTest(name), self.setting(**{name: value}):
+                self.refused()
+        self.back()
+        self.edit(self.approve('workspace.yaml'))
+        with self.config(self.SETTINGS), self.setting(LC_ALL='C', GIT_ICASE_PATHSPECS='1'):
+            self.passes()
+
+    def test_a_graft_or_a_replace_ref_does_not_cut_the_history(self):
+        first = self.used()
+        head = testenv.sh(self.ws, 'git', 'rev-parse', 'HEAD')
+        self.commit('notes', 'notes.md', 'x\n')
+        self.passes()
+        self.edit(first)
+        grafts = self.ws / '.git/info/grafts'
+        grafts.parent.mkdir(exist_ok=True)
+        grafts.write_text(testenv.sh(self.ws, 'git', 'rev-parse', 'origin/main') + '\n')
+        self.refused()
+        grafts.unlink()
+        bare = testenv.sh(self.ws, 'git', 'commit-tree', f'{head}^{{tree}}', '-p', f'{head}~1', '-m', 'no trailer')
+        testenv.sh(self.ws, 'git', 'replace', head, bare)
+        self.refused()
+
+    def test_a_graft_does_not_hide_a_change_as_a_merge(self):
+        self.edit(self.approve('workspace.yaml'))
+        self.edit('no yes')
+        head, tree = (testenv.sh(self.ws, 'git', 'rev-parse', name) for name in ('HEAD', 'HEAD^{tree}'))
+        twin = testenv.sh(self.ws, 'git', 'commit-tree', tree, '-m', 'twin')
+        grafts = self.ws / '.git/info/grafts'
+        grafts.parent.mkdir(exist_ok=True)
+        grafts.write_text(f"{head} {testenv.sh(self.ws, 'git', 'rev-parse', 'HEAD~1')} {twin}\n")
+        self.refused('carries no "Approved-by')
+
+    def test_a_shallow_clone_is_told_how_to_fetch_the_history(self):
+        first = self.used()
+        self.commit('notes', 'notes.md', 'x\n')
+        self.passes()
+        self.fresh_clone('--depth', '1')
+        self.edit(first)
+        self.refused('git fetch --unshallow origin')
+        testenv.sh(self.ws, 'git', 'fetch', '-q', '--unshallow', 'origin')
+        self.refused()
+
+    def test_a_ledger_file_is_read_whatever_its_name(self):
+        first = self.approve('workspace.yaml')
+        for name in ('s\u00e9.jsonl', 's 1.jsonl'):
+            with self.subTest(name):
+                testenv.sh(self.ws, 'git', 'mv', 'telemetry/events/s1.jsonl', f'telemetry/events/{name}')
+                testenv.sh(self.ws, 'git', 'commit', '-q', '-m', 'ledger')
+                self.edit(first)
+                self.passes()
+                self.edit(self.copy(first, 's2'))
+                self.refused()
+                self.back()
+                first = self.approve('workspace.yaml')
+
+    def test_a_submodule_in_a_control_folder_is_seen_whatever_its_settings_say(self):
+        head = testenv.sh(self.ws, 'git', 'rev-parse', 'HEAD')
+        (self.ws / '.gitmodules').write_text('[submodule "x"]\n\tpath = slots/x\n\turl = ./x\n\tignore = all\n')
+        testenv.sh(self.ws, 'git', 'add', '.gitmodules')
+        testenv.sh(self.ws, 'git', 'update-index', '--add', '--cacheinfo', f'160000,{head},slots/x')
+        testenv.sh(self.ws, 'git', 'commit', '-q', '-m', 'a submodule')
+        self.refused('slots/x')
+
+
+class WhatARefusalSaysToDo(CopiedYesWorld):
+    def test_a_second_commit_on_one_message_passes_by_either_way_the_refusal_names(self):
+        first = self.approve('workspace.yaml')
+        self.edit(first)
+        self.edit(self.copy(first))
+        self.refused('prepush.py adopt <workspace> <commit>')
+        self.refused('amended to cite')
+        head = testenv.sh(self.ws, 'git', 'rev-parse', 'HEAD')
+        self.approve(head[:8], text=f'Yes, I approve commit {head[:8]}.', gate='control commit', commit=head)
+        self.passes()
+        self.edit(self.copy(first))
+        second = self.approve('workspace.yaml')
+        testenv.sh(self.ws, 'git', 'reset', '-q', '--soft', 'HEAD~2')
+        testenv.sh(self.ws, 'git', 'commit', '-q', '-m', f'both\n\n{second}')
+        self.passes()
+
+    def test_a_record_whose_time_no_message_has_says_to_type_the_yes_again(self):
+        self.approve('workspace.yaml', msg_at='2026-01-05T09:44:00.000Z')
+        self.refused('takes its line out of the ledger, and the approver types the yes again')
+        (self.ws / 'telemetry/events/s1.jsonl').unlink()
+        self.edit(self.approve('workspace.yaml'))
+        self.passes()
+
+    def test_a_record_with_no_transcript_here_says_which_machine_pushes_it(self):
+        self.approve('workspace.yaml')
+        self.said.unlink()
+        self.refused('pushed from the machine where the yes was typed')
 
 
 class YesOfTheGateHook(CopiedYesWorld):

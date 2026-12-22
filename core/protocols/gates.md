@@ -96,9 +96,10 @@ name does not say its effect is made strong by listing its name under `strong_ga
 
 - **storage: git.** The edit waits for an approver's yes naming the file (`workspace.yaml`, `.claude/settings.json`). A folder is named with its slash (`slots/`, `agents/`,
   `findings/`, `.claude/hooks/`, `.claude/agents/`) or by the path of the file in it: the folder's word alone does not count. Its
-  commit carries `Approved-by: <approver> <reference>`, where the reference is the id `event.py approvals` shows. The
-  pre-push hook refuses a push to the team branch whose control-file changes lack that line, name someone the team's
-  copy did not list before the push, or cite a yes that was not recorded.
+  commit carries `Approved-by: <approver> <reference>`, where the reference is the id `event.py approvals` shows. A
+  line that holds anything else, or no space between the two, covers nothing. The pre-push hook refuses a push to the
+  team branch whose control-file changes lack that line, name someone the team's copy did not list before the push,
+  or cite a yes that was not recorded.
   A shell command counts as writing a control file, or into git's refs and config, by every part of it but two: a
   part that only reads or prints to the screen and runs nothing, and the body of a heredoc with a quoted delimiter,
   fed to `cat` or `tee` on a line with no substitution whose other parts are only `cd`, `cat`, `tee`, `mkdir`,
@@ -135,8 +136,9 @@ name does not say its effect is made strong by listing its name under `strong_ga
   for each edit it lets through, so two records can hold one yes. A message that names two files is one yes for each,
   and the same words typed again later are a new yes. A record already on the team's copy that carries no time of its
   message counts by its id. A record a commit cites stays in the ledger as it was: a push that removes or changes it
-  is refused. The text of the change is not bound to the yes; the branch rule on the code host is what stands behind
-  that.
+  is refused. Which yes was used is read from every commit of the team branch, and an id in any older shape of the
+  line counts as used. So a push from a shallow clone is refused until `git fetch --unshallow origin` has run. The
+  text of the change is not bound to the yes; the branch rule on the code host is what stands behind that.
 - **storage: files.** The file changes only through `event.py journal --approval proposals/<file>.md`, after an
   approver said yes to that proposal by name; the proposal lists the file under `target:`. The health check fails a
   control file written any other way.
