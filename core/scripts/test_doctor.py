@@ -396,6 +396,16 @@ class Unshared(Case):
         self.assertIn_any('not shared yet, and the push will not catch it', self.check()[1])
         self.assertIn_any('workspace.yaml', self.check()[1])
 
+    def test_a_merged_branch_with_a_first_commit_of_its_own_is_read_too(self):
+        self.commit('Founding setup')
+        run = lambda *a: testenv.sh(self.ws, 'git', *a)
+        run('checkout', '-q', '--orphan', 'side')
+        self.put('slots/tracker', '#!/bin/sh\n')
+        self.commit('A tracker')
+        run('checkout', '-q', 'main')
+        run('merge', '-q', '--no-ff', '--allow-unrelated-histories', '-m', 'merge side', 'side')
+        self.assertIn_any('slots/tracker', [w for w in self.check()[1] if 'not shared yet' in w])
+
 
 class StalePaths(Case):
     """Records name files by full path: a moved workspace leaves them pointing at a folder that is gone."""

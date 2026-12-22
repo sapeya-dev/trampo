@@ -13,6 +13,7 @@ and the approver is one the team's copy named before this push. A memory entry t
 date and re-check line. A person who must push past it uses git's own switch; the assistant's sessions are stopped
 from that by the gate hook, and docs/decisions.md says what stands behind both.
 """
+import itertools
 import os
 import re
 import json
@@ -60,10 +61,10 @@ def call(ws, *args, **how):
 
 
 def git(ws, *args):
-    r = call(ws, *args, encoding='utf-8', errors='surrogateescape')
+    r = call(ws, *args)
     if r.returncode != 0:
-        raise CannotTell(f'git {" ".join(args[:2])} failed: {r.stderr.strip()[:200]}')
-    return r.stdout
+        raise CannotTell(f'git {" ".join(args[:2])} failed: {os.fsdecode(r.stderr).strip()[:200]}')
+    return r.stdout.decode('utf-8', 'surrogateescape')
 
 
 def message_text(raw):
@@ -152,7 +153,10 @@ def not_covered(ws, message, path, approvers, ledger, standing, spent, landed=Fa
     "Approved-by: <approver> <reference>" line names an approver of the team's copy and the id of the approve line the
     gate hook wrote when that approver typed their yes: a name and a reference a session typed itself are not enough.
     A yes stands for one commit: one another commit already cites is spent, and so is a copy of its record."""
-    label = approval.control_label(path)
+    label = control_label(path)
+    if not label:
+        return ('no yes names what stands in place of a folder: an approver types "Yes, I approve commit <commit>" and '
+                'prepush.py adopt <workspace> <commit> is run')
     lines = TRAILER.findall(message)
     if not lines:
         return 'carries no "Approved-by: <approver> <reference>" line'
@@ -203,13 +207,64 @@ def same_name(a, b):
     return common.same(a or '', b or '')
 
 
-def control_changes(ws, commit):
-    """Control paths this commit changes. A merge is judged on the paths it changes from every parent: what it takes from
-    one parent is that parent's own change, judged on the parent's commits."""
-    parents = git(ws, 'rev-list', '--parents', '-n', '1', commit).split()[1:]
-    flags = ['-c'] if len(parents) > 1 else []
-    names = git(ws, 'diff-tree', '--ignore-submodules=none', '--no-commit-id', '--name-only', '-r', *flags, commit).splitlines()
-    return [p for p in names if approval.is_control(p)]
+def control_label(path):
+    """The name a yes carries for a changed path: '' in place of a folder no yes names, None when ordinary."""
+    here = path.casefold() + '/'
+    if here[:-1] in approval.CONTROL_DIRS:
+        return here
+    held = (*approval.CONTROL_FILES, *(f'{folder}/' for folder in (*approval.CONTROL_DIRS, *approval.SKILL_DIRS)))
+    return '' if any(name.casefold().startswith(here) for name in held) else approval.control_label(path)
+
+
+def control_paths(paths):
+    return {path for path in paths if control_label(path) is not None}
+
+
+def changed(ws, old, new):
+    """Every path whose text, mode or kind differs between two commits or trees, a rename under both names."""
+    names = git(ws, 'diff-tree', '-r', '-z', '--name-only', '--no-renames', '--no-relative', '--ignore-submodules=none', old, new)
+    return set(names.split('\0')) - {''}
+
+
+def empty_tree(ws):
+    return git(ws, 'hash-object', '-t', 'tree', os.devnull).strip()
+
+
+def parents_of(ws, commit):
+    """The parents git itself reads: the lines right after the tree, never one an author's name spells."""
+    lines = git(ws, 'cat-file', 'commit', commit).split('\n')[1:]
+    return [line[len('parent '):] for line in itertools.takewhile(lambda line: line.startswith('parent '), lines)]
+
+
+def ahead(ws, new, old):
+    """A test of a path: whether only `new` changed it since the commits both grew from."""
+    r = call(ws, 'merge-base', '--all', new, old)
+    if r.returncode > 1:
+        raise CannotTell(f'git merge-base failed: {os.fsdecode(r.stderr).strip()[:200]}')
+    since = [(changed(ws, base, new), changed(ws, base, old)) for base in r.stdout.decode().split() or [empty_tree(ws)]]
+    return lambda path: any(path not in theirs for _, theirs in since) and all(path in ours for ours, _ in since)
+
+
+def control_changes(ws, commit, team=None, landed=False):
+    """Control paths the commit answers for. A merge may keep the version `team` holds; a `landed` one names no team."""
+    parents = parents_of(ws, commit)
+    if len(parents) < 2:
+        return sorted(control_paths(changed(ws, *(parents or [empty_tree(ws)]), commit)))
+    differs = {p: control_paths(changed(ws, p, commit)) for p in parents}
+    own = set.intersection(*differs.values())
+    one_sided = set.union(*differs.values()) - own
+    if one_sided:
+        follows = {(a, b): ahead(ws, a, b) for a in differs for b in differs if a != b}
+        if team:
+            one_sided &= changed(ws, team, commit)
+    for path in one_sided:
+        left = [p for p in differs if path in differs[p]]
+        kept = [p for p in differs if p not in left]
+        undone = any(all(follows[l, k](path) for k in kept) for l in left)
+        taken = any(all(follows[k, l](path) for l in left) for k in kept)
+        if undone if landed else not taken:
+            own.add(path)
+    return sorted(own)
 
 
 def problems(ws, old, new):
@@ -219,7 +274,7 @@ def problems(ws, old, new):
     if mode == 'off':
         return []
     approvers, out = common.listed(cfg, 'approvers'), []
-    ledger, before, covered = records(ws, new), records(ws, old), set()
+    ledger, before, covered, refused = records(ws, new), records(ws, old), set(), set()
     # A record the team's copy already holds, unchanged, passed this check on the machine that had its transcript.
     # Every other typed one is read against its transcript here, cited or not: a record pushed first and cited later
     # would otherwise reach the team's copy unread. A bridge record needs no transcript and is read when cited.
@@ -238,21 +293,26 @@ def problems(ws, old, new):
     out += [f'this push removes or changes approve record {ref[:10]}, which a commit on the team branch cites: a used yes stays '
             'in the ledger as it was, so put its line back' for ref, e in before.items() if ref in spent and ledger.get(ref) != e]
     for commit, message in messages(ws, f'{old}..{new}').items():
-        merge = len(git(ws, 'rev-list', '--parents', '-n', '1', commit).split()) > 2
-        for path in control_changes(ws, commit):
+        merge = len(parents_of(ws, commit)) > 1
+        for path in control_changes(ws, commit, team=old):
             why = not_covered(ws, message, path, approvers, ledger, standing, spent)
             if why and adopted(ws, commit, approvers, ledger, standing):
                 why = None
             if why:
+                refused.add(path)
                 out.append(f'{"merge commit" if merge else "commit"} {commit[:10]} changes {shown(path, 80)}, a control file, and {why}')
             else:
                 covered.add(path)
         spent |= used([message], ledger)
-    for path in git(ws, 'diff-tree', '--ignore-submodules=none', '-r', '--name-only', old, new).splitlines():
-        if approval.is_control(path) and path not in covered and not any(path in o for o in out):
+    differs, follows = changed(ws, old, new), ahead(ws, new, old)
+    for path in sorted(control_paths(differs - refused)):
+        if not follows(path):
+            out.append(f'this push leaves {shown(path, 80)}, a control file, without the team\'s own change to it: merge the team branch '
+                       'into this one, then push again')
+        elif path not in covered:
             out.append(f'this push changes {shown(path, 80)}, a control file, and no commit in it carries a recorded yes for it')
-    for rel in git(ws, 'diff-tree', '-r', '--name-only', old, new, '--', 'memory').splitlines():
-        if not rel.endswith('.md'):
+    for rel in sorted(differs):
+        if not rel.startswith('memory/') or not rel.endswith('.md'):
             continue
         before = set(doctor.unstamped_claims(at(ws, old, rel)))
         for head in doctor.unstamped_claims(at(ws, new, rel)):

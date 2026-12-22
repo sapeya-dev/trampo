@@ -22,7 +22,8 @@ import prepush  # noqa: E402
 
 REAL_PUSH = {'test_installing_keeps_a_hook_that_was_there_and_runs_it_after',
              'test_ordinary_work_and_working_instructions_push_without_ceremony',
-             'test_a_control_file_change_needs_an_approvers_name_and_the_record_of_their_yes'}
+             'test_a_control_file_change_needs_an_approvers_name_and_the_record_of_their_yes',
+             'test_an_approver_added_by_a_merged_root_commit_beside_a_commit_with_a_yes_is_refused'}
 STAMPED = '## The export job is enabled\n\nAs of 2026-01-05 (session c1); re-check: crontab -l\n**How to apply:** check before relying on it.\n'
 
 
@@ -615,6 +616,15 @@ class WhereThePushIsRun(CopiedYesWorld):
         self.commit('ids', 'memory/ids.md', 'no reservation\n')
         self.refused_every_way('is not a reservation line')
 
+    def test_a_control_file_git_quotes_and_one_in_a_merged_root_commit_are_refused(self):
+        self.commit('a slot', 'slots/\u00e9', 'x\n')
+        self.refused_every_way('changes slots/\u00e9, a control file')
+        self.back()
+        tree = testenv.sh(self.ws, 'git', 'rev-parse', 'HEAD^{tree}')
+        root = testenv.sh(self.ws, 'git', 'commit-tree', tree, '-m', 'root')
+        testenv.sh(self.ws, 'git', 'reset', '-q', '--hard', testenv.sh(self.ws, 'git', 'commit-tree', tree, '-p', 'HEAD', '-p', root, '-m', 'merge root'))
+        self.refused_every_way(f'commit {root[:10]} changes workspace.yaml')
+
     def test_the_records_check_loads_nothing_from_the_folder_the_push_is_run_in(self):
         self.commit('ids', 'memory/ids.md', 'no reservation\n')
         (self.ws / 'subprocess.py').write_text('raise SystemExit(0)\n', encoding='utf-8')
@@ -681,6 +691,261 @@ class WhatARefusalSaysToDo(CopiedYesWorld):
         self.approve('workspace.yaml')
         self.said.unlink()
         self.refused('pushed from the machine where the yes was typed')
+
+
+class HistoryWorld(CopiedYesWorld):
+    """Commits built as objects: any graph, any path. `team` is the team's copy and holds every yes they cite."""
+
+    def setUp(self):
+        super().setUp()
+        for rel in ('slots/x', 'agents/a.yaml', '.claude/settings.json', 'notes/n.md'):
+            self.commit('files', rel, f'{rel}\n')
+        self.yeses = [self.approve('workspace.yaml') for _ in range(3)]
+        self.slots = self.approve('slots/')
+        self.team = testenv.sh(self.ws, 'git', 'rev-parse', 'HEAD')
+
+    def git(self, *args, data=None):
+        env = {**os.environ, 'GIT_INDEX_FILE': str(Path(self.tmp.name) / 'index')}
+        return subprocess.run(['git', '-C', str(self.ws), *args], input=data, capture_output=True, env=env, check=True).stdout.decode().strip()
+
+    def made(self, parents, change=None, message='work'):
+        """The first parent's files with these changes: {path: text, (mode, text or object), or None to delete}."""
+        (Path(self.tmp.name) / 'index').unlink(missing_ok=True)
+        self.git('read-tree', parents[0] if parents else '--empty')
+        for path, now in (change or {}).items():
+            mode, text = now if isinstance(now, tuple) else ('100644' if now is not None else '0', now)
+            blob = '0' * 40 if text is None else text if mode == '160000' else self.git('hash-object', '-w', '--stdin', data=text.encode())
+            self.git('update-index', '-z', '--replace', '--index-info', data=os.fsencode(f'{mode} {blob}\t{path}\0'))
+        return self.git('commit-tree', self.git('write-tree'), *(a for p in parents for a in ('-p', p)), '-m', message)
+
+    def version(self, parents, version, message='work', **change):
+        """A commit that leaves workspace.yaml in its first version (0) or a later one."""
+        text = self.git('show', f'{self.team}:workspace.yaml') + '\n' + (f'# version {version}\n' if version else '')
+        return self.made(parents, {'workspace.yaml': text, **change}, message)
+
+    def problems(self, old, new):
+        with mock.patch.object(prepush, 'TRANSCRIPTS', str(Path(self.tmp.name) / 'no-transcripts')):
+            return prepush.problems(self.ws, old, new)
+
+    def asked(self, old, new, commit, path):
+        said = [line for line in self.problems(old, new) if f'commit {commit[:10]} changes ' in line]
+        self.assertTrue(any(path.casefold() in line.casefold() for line in said), said)
+        self.assertFalse(any('\n' in line for line in said), said)
+
+    def fine(self, old, new):
+        self.assertEqual(self.problems(old, new), [])
+
+
+class EveryCommitOfAPush(HistoryWorld):
+    def test_an_approver_added_by_a_merged_root_commit_beside_a_commit_with_a_yes_is_refused(self):
+        self.edit(self.approve('workspace.yaml'))
+        run = lambda *a: testenv.sh(self.ws, 'git', *a)
+        run('checkout', '-q', '--orphan', 'root')
+        (self.ws / 'workspace.yaml').write_text(self.more_approvers())
+        run('add', '-A')
+        run('commit', '-q', '-m', 'root')
+        root = run('rev-parse', 'HEAD')
+        run('checkout', '-q', 'main')
+        run('merge', '-q', '--no-commit', '--no-ff', '--allow-unrelated-histories', '-X', 'theirs', 'root')
+        run('checkout', 'root', '--', 'workspace.yaml')
+        run('commit', '-q', '-m', 'merge root')
+        self.refused(f'commit {root[:10]} changes workspace.yaml')
+        self.refused(f"merge commit {run('rev-parse', 'HEAD')[:10]} changes workspace.yaml")
+        self.assertNotIn('Sam Okoro', testenv.sh(self.origin, 'git', 'show', 'main:workspace.yaml'))
+
+    def test_a_merged_root_commit_answers_for_every_control_file_it_holds(self):
+        for trailer in ('', self.slots):
+            root = self.made([], {'slots/new': 'x\n', 'other.md': 'y\n'}, f'root\n\n{trailer}')
+            merge = self.made([self.team, root], {'slots/new': 'x\n', 'other.md': 'y\n'}, 'merge root')
+            self.fine(self.team, merge) if trailer else self.asked(self.team, merge, root, 'slots/new')
+        plain = self.made([], {'other.md': 'y\n'}, 'root')
+        self.fine(self.team, self.made([self.team, plain], {'other.md': 'y\n'}, 'merge root'))
+
+    def test_a_root_commit_that_only_claims_a_parent_is_read_as_the_root_git_reads(self):
+        near = self.made([self.team], {'slots/new': 'x\n'})
+        tree, who = self.git('rev-parse', f'{near}^{{tree}}'), 'x <x@example.invalid> 1767600000 +0000'
+        for head in (f'author x\rparent {near}\r{who}\ncommitter {who}', f'author x\fparent {near}\f{who}\ncommitter {who}',
+                     f'author x\u2028parent {near}\u2028{who}\ncommitter {who}', f'author {who}\ncommitter {who}\nparent {near}'):
+            with self.subTest(head):
+                root = self.git('hash-object', '-t', 'commit', '-w', '--literally', '--stdin', data=f'tree {tree}\n{head}\n\nroot\n'.encode())
+                self.assertEqual(self.git('rev-list', '--parents', '-n', '1', root), root)
+                self.asked(self.team, self.made([self.team, root], {'slots/new': 'x\n'}, 'merge'), root, 'slots/new')
+
+    def test_a_yes_for_one_commit_covers_the_path_in_no_other_commit_of_the_push(self):
+        two = self.version([self.version([self.team], 1, self.yeses[0])], 2)
+        self.asked(self.team, two, two, 'workspace.yaml')
+        self.asked(self.team, self.version([two], 3, self.yeses[1]), two, 'workspace.yaml')
+
+    def test_a_forced_push_that_drops_the_teams_change_is_refused_though_its_own_change_has_a_yes(self):
+        theirs, mine = self.version([self.team], 1, self.yeses[0]), self.version([self.team], 2, self.yeses[1])
+        self.assertIn("without the team's own change", ' '.join(self.problems(theirs, mine)))
+        self.fine(self.made([self.team], {'notes/o.md': 'o\n'}), mine)
+
+
+class EveryKindOfChange(HistoryWorld):
+    KINDS = {'a deletion': {'slots/x': None}, 'a rename out': {'slots/x': None, 'notes/x': 'slots/x\n'},
+             'a rename in': {'slots/n': 'notes/n.md\n', 'notes/n.md': None}, 'a rename inside': {'slots/x': None, 'slots/y': 'slots/x\n'},
+             'a file mode': {'slots/x': ('100755', 'slots/x\n')}, 'a link': {'slots/x': ('120000', '../notes/n.md')},
+             'a submodule': {'slots/x': ('160000', '1' * 40)}, 'the folder as a link': {'slots': ('120000', 'notes')},
+             'the folder as a file': {'slots': 'x\n'}, 'the folder as a submodule': {'slots': ('160000', '1' * 40)}}
+    NAMES = ('slots/\u00e9', 'slots/e\u0301', 'slots/a b', 'slots/ ', 'slots/"q"', "slots/it's", 'slots/a\nb', 'slots/a\tb', 'slots/a\rb',
+             'slots/a\\b', 'slots/-x', 'slots/*', 'slots/\udcff', 'slots/\u65e5/\u672c', 'Slots/x', 'SLOTS/\u00c9', '\u017flots/x')
+
+    def seen(self, change, yes, old=None):
+        old = old or self.team
+        plain = self.made([old], change)
+        self.asked(old, plain, plain, 'lots')
+        self.fine(old, self.made([old], change, f'work\n\n{yes}'))
+
+    def test_every_kind_of_change_to_a_control_file_needs_its_yes(self):
+        for kind, change in self.KINDS.items():
+            with self.subTest(kind):
+                self.seen(change, self.slots)
+        linked = self.made([self.team], {'slots/x': ('120000', '../notes/n.md')})
+        for kind, change in {'another target': {'slots/x': ('120000', '../notes/o.md')}, 'a file again': {'slots/x': 'x\n'}}.items():
+            with self.subTest(kind):
+                self.seen(change, self.slots, linked)
+
+    def test_a_folder_that_was_not_there_is_seen_as_a_link(self):
+        for folder in ('findings', 'Findings', '\ufb01ndings', '.claude/hooks', '.claude/hoo\u212as', '.claude/agents'):
+            with self.subTest(folder):
+                commit = self.made([self.team], {folder: ('120000', 'notes')})
+                self.asked(self.team, commit, commit, folder)
+
+    def test_a_control_file_is_seen_whatever_its_name_and_whatever_git_is_set_to(self):
+        settings = {'GIT_CONFIG_COUNT': '3', 'GIT_CONFIG_KEY_0': 'core.quotePath', 'GIT_CONFIG_KEY_1': 'diff.renames', 'GIT_CONFIG_VALUE_1': 'copies',
+                    'GIT_CONFIG_KEY_2': 'diff.relative', 'GIT_CONFIG_VALUE_2': 'true'}
+        for name in self.NAMES:
+            with self.subTest(ascii(name)):
+                self.seen({name: 'new\n'}, self.slots)
+        for quoted in ('true', 'false'):
+            with self.subTest(quoted=quoted), mock.patch.dict(os.environ, {**settings, 'GIT_CONFIG_VALUE_0': quoted}):
+                self.seen({'slots/\u00e9': 'new\n'}, self.slots)
+
+    def test_a_file_added_to_the_list_of_control_files_is_seen(self):
+        with mock.patch.object(approval, 'CONTROL_FILES', (*approval.CONTROL_FILES, 'AGENTS.md', 'Rules/CLAUDE.md')):
+            for name in ('AGENTS.md', 'agents.md', 'Rules/CLAUDE.md', 'rules/claude.md', 'Rules', 'rules'):
+                with self.subTest(name):
+                    commit = self.made([self.team], {name: 'new\n'})
+                    self.asked(self.team, commit, commit, name)
+
+    def test_a_file_the_disk_keeps_apart_from_a_control_file_is_ordinary(self):
+        for name in ('slots-old/x', 'docs/slots/x', '\uff53lots/x', 'slo\u200cts/x', 'sl\u00f3ts/x',
+                     'slots ', 'workspace.yaml\n', 'memory/n.md', '.claude/notes'):
+            with self.subTest(ascii(name)):
+                self.fine(self.team, self.made([self.team], {name: 'new\n'}))
+
+    def test_a_link_in_place_of_a_folder_above_control_files_is_approved_by_the_commits_name(self):
+        for folder in ('.claude', 'memory', 'memory/shared', '.trampo', '.claude/skills', '.agents', '.CLAUDE'):
+            with self.subTest(folder):
+                commit = self.made([self.team], {folder: ('120000', 'notes')}, f'link\n\n{self.slots}')
+                self.asked(self.team, commit, commit, folder)
+                self.assertIn('prepush.py adopt', ' '.join(self.problems(self.team, commit)))
+        self.unchecked()
+        commit = self.made([self.team], {'.agents': ('120000', 'notes')})
+        testenv.sh(self.ws, 'git', 'reset', '-q', '--hard', commit)
+        self.approve(commit[:8], text=f'Yes, I approve commit {commit[:8]}.', gate='control commit', commit=commit)
+        self.passes()
+
+    def test_a_claim_in_a_memory_file_is_read_whatever_the_files_name(self):
+        for name in ('memory/\u00e9.md', 'memory/a "b".md'):
+            with self.subTest(ascii(name)):
+                commit = self.made([self.team], {name: '## The export job is enabled\n\nIt runs.\n'})
+                self.assertIn('claims live state', ' '.join(self.problems(self.team, commit)))
+
+
+class HonestMerges(HistoryWorld):
+    """A merge asks nothing again for what either side's own commits already answered for."""
+
+    def setUp(self):
+        super().setUp()
+        self.newer = self.version([self.team], 1, self.yeses[0])
+        self.work = self.made([self.team], {'notes/w.md': 'w\n'})
+
+    def test_the_teams_change_comes_into_a_work_branch_in_either_order(self):
+        self.fine(self.newer, self.version([self.work, self.newer], 1))
+        self.fine(self.newer, self.made([self.newer, self.work], {'notes/w.md': 'w\n'}))
+
+    def test_a_work_branch_with_its_own_approved_change_to_another_file(self):
+        work = self.made([self.work], {'slots/x': 'mine\n'}, self.slots)
+        self.fine(self.newer, self.version([work, self.newer], 1))
+        self.fine(self.newer, self.made([self.newer, work], {'slots/x': 'mine\n'}))
+
+    def test_a_work_branch_that_takes_the_team_branch_again_and_again(self):
+        merged = self.version([self.work, self.newer], 1)
+        newest = self.version([self.newer], 2, self.yeses[1])
+        self.fine(newest, self.version([self.made([merged], {'notes/w.md': 'v\n'}), newest], 2))
+
+    def test_two_branches_that_took_each_other(self):
+        here, there = self.version([self.work, self.newer], 1), self.made([self.newer, self.work], {'notes/w.md': 'w\n'})
+        newest = self.version([there], 2, self.yeses[1])
+        self.fine(newest, self.version([self.made([here], {'notes/w.md': 'v\n'}), newest], 2))
+        self.fine(newest, self.made([newest, self.made([here], {'notes/v.md': 'v\n'})], {'notes/v.md': 'v\n'}))
+
+    def test_three_branches_in_one_merge(self):
+        other = self.made([self.team], {'slots/x': 'mine\n'}, self.slots)
+        self.fine(self.newer, self.made([self.newer, self.work, other], {'notes/w.md': 'w\n', 'slots/x': 'mine\n'}))
+
+    def test_a_file_the_team_deleted_or_put_back(self):
+        gone = self.made([self.team], {'slots/x': None}, self.slots)
+        self.fine(gone, self.made([self.work, gone], {'slots/x': None}))
+        back = self.version([self.newer], 0, self.yeses[1])
+        self.fine(back, self.made([self.work, back]))
+        self.fine(back, self.made([back, self.work], {'notes/w.md': 'w\n'}))
+
+    def test_a_conflict_settled_as_the_team_has_it(self):
+        work = self.version([self.work], 2, self.yeses[1])
+        self.fine(self.newer, self.version([work, self.newer], 1))
+        self.fine(self.newer, self.version([self.newer, work], 1))
+
+
+class MergesThatDecide(HistoryWorld):
+    """A merge whose own version of a control file no yes stands for."""
+
+    def setUp(self):
+        super().setUp()
+        self.newer = self.version([self.team], 1, self.yeses[0])
+        self.work = self.made([self.team], {'notes/w.md': 'w\n'})
+
+    def answers(self, parents, version, yes):
+        merge = self.version(parents, version)
+        self.asked(self.newer, merge, merge, 'workspace.yaml')
+        self.fine(self.newer, self.version(parents, version, f'merge\n\n{yes}'))
+
+    def test_a_merge_that_undoes_the_teams_change(self):
+        self.answers([self.work, self.newer], 0, self.yeses[1])
+        self.answers([self.newer, self.team], 0, self.yeses[1])
+        self.answers([self.work, self.newer, self.made([self.team], {'notes/o.md': 'o\n'})], 0, self.yeses[1])
+
+    def test_an_undone_change_is_seen_under_a_later_commit_with_a_yes_for_the_file(self):
+        merge = self.version([self.work, self.newer], 0)
+        self.asked(self.newer, self.version([merge], 2, self.yeses[1]), merge, 'workspace.yaml')
+
+    def test_a_conflict_settled_against_the_team_or_by_a_text_of_its_own(self):
+        work = self.version([self.work], 2, self.yeses[1])
+        self.answers([work, self.newer], 2, self.yeses[2])
+        self.answers([work, self.newer], 3, self.yeses[2])
+
+    def test_a_merge_that_is_refused_can_be_approved_by_its_name(self):
+        self.unchecked()
+        merge = self.version([self.version([self.work], 2, self.yeses[1]), self.version([self.team], 1, self.yeses[0])], 2)
+        self.assertEqual(prepush.control_changes(self.ws, merge), ['workspace.yaml'])
+        testenv.sh(self.ws, 'git', 'reset', '-q', '--hard', merge)
+        self.refused(f'merge commit {merge[:10]}')
+        self.approve(merge[:8], text=f'Yes, I approve commit {merge[:8]}.', gate='control commit', commit=merge)
+        self.passes()
+
+    def test_a_merge_that_brings_back_a_file_the_team_deleted(self):
+        gone = self.made([self.team], {'slots/x': None}, self.slots)
+        merge = self.made([self.work, gone])
+        self.asked(gone, merge, merge, 'slots/x')
+
+    def test_a_put_back_version_dropped_between_branches_that_took_each_other(self):
+        here, there = self.version([self.work, self.newer], 1), self.made([self.newer, self.work], {'notes/w.md': 'w\n'})
+        back = self.version([there], 0, self.yeses[1])
+        merge = self.version([here, back], 1)
+        self.asked(back, merge, merge, 'workspace.yaml')
+        self.fine(back, self.version([here, back], 0))
 
 
 class YesOfTheGateHook(CopiedYesWorld):

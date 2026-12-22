@@ -139,6 +139,16 @@ name does not say its effect is made strong by listing its name under `strong_ga
   is refused. Which yes was used is read from every commit of the team branch, and an id in any older shape of the
   line counts as used. So a push from a shallow clone is refused until `git fetch --unshallow origin` has run. The
   text of the change is not bound to the yes; the branch rule on the code host is what stands behind that.
+
+  Every commit of a push answers for the control files it changes. That is an edit, a deletion, a rename (both names), a
+  file mode, and a link or a submodule in a file's place. A commit with no parent answers for every control file it
+  holds. The name counts in any letter case and with any characters in it. A file, a link or a submodule in place of
+  `slots/` or another control folder needs that folder's yes. One in place of a folder above control files (`.claude`,
+  `memory`) has no name a yes can carry, so an approver approves that commit by name.
+
+  A merge that brings in approved changes asks nothing again. It answers for a control file when its version is in
+  neither parent, or when it keeps one side's version over a change on the other, unless the team's copy reads that way
+  already. A forced push that leaves out the team's own change to a control file is refused.
 - **storage: files.** The file changes only through `event.py journal --approval proposals/<file>.md`, after an
   approver said yes to that proposal by name; the proposal lists the file under `target:`. The health check fails a
   control file written any other way.
