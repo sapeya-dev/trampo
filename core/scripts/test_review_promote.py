@@ -19,14 +19,14 @@ from test_agent import ReviewAgentWorld  # noqa: E402
 LESSONS = 'memory/review/lessons.md'
 
 
-class Promote(ReviewAgentWorld):
+class PromoteWorld(ReviewAgentWorld):
     n = 0
 
     def label(self, category, **counts):
         for verdict, count in counts.items():
             for _ in range(count):
-                Promote.n += 1
-                event.write_finding(self.bot, f'change-{Promote.n}', verdict.replace('_', '-'), subject='c', category=category)
+                PromoteWorld.n += 1
+                event.write_finding(self.bot, f'change-{PromoteWorld.n}', verdict.replace('_', '-'), subject='c', category=category)
 
     def lessons(self):
         f = self.bot / LESSONS
@@ -45,6 +45,8 @@ class Promote(ReviewAgentWorld):
         f = self.bot / LESSONS
         f.write_text(re.sub(rf'Status: [^\n]*(\nClass: {category}\nKind: {kind}\n)', lambda m: f'Status: {status}' + m[1], f.read_text()))
 
+
+class Promote(PromoteWorld):
     def test_a_class_with_fewer_than_10_labelled_findings_gets_no_proposal(self):
         self.label('correctness', fixed=9)
         self.label('naming', rejected=9)
@@ -243,6 +245,120 @@ class Promote(ReviewAgentWorld):
         with self.assertRaises(SystemExit) as r:
             event.main(['emit', '--ws', str(self.bot), '--sid', 'x-1', '--kind', 'review', '--ev', 'promoted'])
         self.assertIn('never written by hand', str(r.exception))
+
+
+class Families(PromoteWorld):
+    """A family makes labels that never repeat countable: one standard at a time, for the most common family."""
+
+    def found(self, family, *labels, verdict='fixed', changes=2):
+        for n, category in enumerate(labels):
+            PromoteWorld.n += 1
+            ref, subject = f'c:F{PromoteWorld.n}', f'change-{n % changes}'
+            said = f'app.py:{n + 1} {category}: {f"[{family}] " if family else ""}The total is doubled'
+            for word, note in (('posted', said), (verdict, None)):
+                event.write_finding(self.bot, f's-{PromoteWorld.n}', word, subject=subject, refs=[ref], category=category, note=note)
+
+    def rare(self, prefix, count=10):
+        return [f'{prefix}-{n}' for n in range(count)]
+
+    def headings(self):
+        return re.findall(r'(?m)^## candidate: (\w+ for the \S+ \w+)', self.lessons())
+
+    def test_ten_labels_seen_once_each_in_one_family_propose_one_standard_that_names_them(self):
+        self.found('bound', *self.rare('limit', 9), 'limit-0')
+        self.promote()
+        self.assertEqual(self.headings(), ['standard for the bound family'])
+        (entry,) = self.entries('standard')
+        self.assertIn('10 of 10', entry)
+        self.assertIn('on 2 changes, labels: limit-0 2, limit-1 1', entry)
+        self.assertNotIn('declined the check', entry)
+
+    def test_findings_without_a_family_or_in_other_or_in_an_unknown_word_propose_nothing(self):
+        for word in (None, 'other', 'banana'):
+            self.found(word, *self.rare(f'label-{word}'.lower()))
+        self.promote()
+        self.assertEqual(self.headings(), [])
+
+    def test_a_family_seen_on_one_change_or_under_ten_times_or_mostly_rejected_proposes_nothing(self):
+        self.found('bound', *self.rare('one-change'), changes=1)
+        self.found('absence', *self.rare('few', 9))
+        self.found('two-rules', *self.rare('refused'), verdict='rejected')
+        self.promote()
+        self.assertEqual(self.headings(), [])
+
+    def test_a_label_that_counts_on_its_own_is_left_out_of_its_family(self):
+        self.found('bound', *['timeout'] * 10, *self.rare('limit', 9))
+        self.promote()
+        self.assertEqual(self.headings(), ['check for the timeout class'])
+
+    def test_one_family_waits_at_a_time_the_most_common_first_and_none_is_proposed_twice(self):
+        self.found('absence', *self.rare('empty', 10))
+        self.found('bound', *self.rare('limit', 12))
+        self.promote()
+        self.promote()
+        self.assertEqual(self.headings(), ['standard for the bound family'])
+        self.decide('accepted', 'standard', 'bound-family')
+        for _ in range(3):
+            self.promote()
+        self.assertEqual(self.headings(), ['standard for the bound family', 'standard for the absence family'])
+
+    def test_the_agent_posts_the_family_and_the_daily_pass_reads_it_back(self):
+        self.go()
+        for ref, family, said in zip(self.changes, ('Bound', 'banana'), ('[bound] ', '[other] ')):
+            self.reviewed(ref, self.finding(family=family))
+            self.go()
+            self.assertIn(f'correctness: {said}The total', ' '.join(c['text'] for c in self.comments(ref)))
+        notes = [e['note'] for e in common.load_events(self.bot)[0] if e.get('verdict') == 'posted']
+        self.assertEqual([review_agent.FAMILY_IN_NOTE.match(n)[1] for n in notes], ['bound', 'other'])
+
+    def posted_as(self, *findings):
+        """The family the daily pass reads for each finding, once the agent posted it."""
+        self.go()
+        self.reviewed(self.changes[0], *findings)
+        notes = [e['note'] for e in common.load_events(self.bot)[0] if e.get('verdict') == 'posted']
+        self.assertEqual(len(notes), len(findings), notes)
+        return [(m := review_agent.FAMILY_IN_NOTE.match(n)) and m[1] for n in notes]
+
+    def test_a_family_is_read_back_whatever_the_path_holds(self):
+        paths = ('app/(shop)/page.tsx', 'my dir/a.py')
+        for path in paths:
+            f = self.tree / path
+            f.parent.mkdir(parents=True)
+            f.write_text((self.tree / 'app.py').read_text())
+        self.changed(''.join(f'--- a/{p}\n+++ b/{p}\n@@ -10,2 +10,3 @@\n context\n+added\n context\n' for p in paths))
+        self.assertEqual(self.posted_as(*[self.finding(path=p, family='bound') for p in paths]), ['bound', 'bound'])
+
+    def test_a_note_with_no_location_still_gives_its_family(self):
+        self.assertEqual(review_agent.FAMILY_IN_NOTE.match('correctness: [bound] The total is doubled')[1], 'bound')
+
+    def test_a_title_a_category_or_a_path_names_no_family_for_a_finding_that_has_none(self):
+        path = 'x: [bound] y/a.py'
+        (self.tree / path).parent.mkdir()
+        (self.tree / path).write_text((self.tree / 'app.py').read_text())
+        self.changed(''.join(f'--- a/{p}\n+++ b/{p}\n@@ -10,2 +10,12 @@\n context\n+added\n context\n' for p in ('app.py', path)))
+        got = self.posted_as(self.finding(title='[bound] The loop never ends'), self.finding(line=15, category='x: [bound] y'),
+                             self.finding(path=path))
+        self.assertFalse(set(got) - {None, 'other'}, got)
+
+    def test_a_standard_for_a_free_label_named_like_a_family_does_not_stop_the_family(self):
+        self.found(None, *['bound'] * 10)
+        self.promote()
+        self.decide('declined (sam, no check can hold it)', category='bound')
+        self.promote()
+        self.found('bound', *self.rare('limit'))
+        self.promote()
+        self.assertEqual(self.headings(), ['check for the bound class', 'standard for the bound class', 'standard for the bound family'])
+
+    def test_a_finding_with_no_family_is_posted_as_before(self):
+        self.go()
+        self.reviewed(self.changes[0], self.finding())
+        self.assertIn('correctness: The total is doubled', ' '.join(c['text'] for c in self.comments(self.changes[0])))
+
+    def test_a_log_of_50_findings_leads_to_one_candidate_and_not_one_per_family(self):
+        for family, count in (('absence', 12), ('bound', 10), ('bad-input', 10), ('two-rules', 10), ('other', 8)):
+            self.found(family, *self.rare(family, count))
+        self.promote()
+        self.assertEqual(self.headings(), ['standard for the absence family'])
 
 
 if __name__ == '__main__':
