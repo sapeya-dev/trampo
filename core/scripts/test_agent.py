@@ -172,10 +172,11 @@ class CardAgent(CardAgentWorld):
         self.assertEqual(self.tick(), 'capped')
         self.assertEqual(self.sent(), self.items[:2])
 
-    def test_wrong_typed_ledger_lines_neither_stop_a_tick_nor_reach_a_person(self):
+    def test_wrong_typed_ledger_lines_and_ones_with_no_session_id_neither_stop_a_tick_nor_reach_a_person(self):
         day = agent.day_file(self.bot, 'card-agent', time.time())
         day.parent.mkdir(parents=True, exist_ok=True)
-        day.write_text('{"sid": "a", "ts": 7, "ev": "note"}\n{"sid": "a", "ns": "x", "ev": "note"}\n{"sid": "a", "event_id": [], "ev": "note"}\n')
+        day.write_text('{"sid": "a", "ts": 7, "ev": "note"}\n{"sid": "a", "ns": "x", "ev": "note"}\n{"sid": "a", "event_id": [], "ev": "note"}\n'
+                       '{"ev": "note"}\n{"sid": 7, "ev": "note"}\n')
         self.assertEqual([self.tick(), self.tick()], ['launched', 'capped'])
         self.assertEqual(self.sent(), self.items[:2])
         self.assertEqual(agent.load(self.bot, 'card-agent', 'notices'), {})
@@ -897,12 +898,15 @@ class PromotedRunbooks(CardAgentWorld):
 
     def test_a_malformed_ledger_line_never_stops_the_tick_and_its_runbook_is_held_and_named(self):
         whole = {'sid': 'w1', 'ts': '2026-01-05T09:00:00Z', 'ev': 'write', 'prev_sha': '', 'text': 'x\n', 'note': 'runbook promotion: x'}
-        lines, rels = [{'ev': 'start', 'subject': self.item, 'ts': '2099-01-05T09:00:00Z'}], []
-        for field in ('sid', 'ts', 'prev_sha', 'text'):
-            for bad in ('gone',) if field == 'ts' else ('gone', 7, ['x']):
+        late = {'ev': 'start', 'subject': self.item, 'ts': '2099-01-05T09:00:00Z'}
+        lines, rels, named = [late, {**late, 'sid': ''}], [], []
+        wrong = ('gone', 7, ['x'])
+        for field, values in {'sid': (*wrong, '', 'a b'), 'ts': ('gone',), 'prev_sha': wrong, 'text': wrong}.items():
+            for bad in values:
                 rel = f'runbooks/flows/f{len(rels)}.md'
                 self.put(rel, 'x\n')
                 rels.append(rel)
+                named += [] if field == 'sid' and bad in wrong else [rel]
                 line = {**whole, 'path': rel, field: bad}
                 lines.append({k: v for k, v in line.items() if v != 'gone'})
         self.put('telemetry/events/odd.jsonl', ''.join(json.dumps(l) + '\n' for l in lines))
@@ -912,7 +916,8 @@ class PromotedRunbooks(CardAgentWorld):
         self.assertTrue(self.in_git(self.REL), notes)
         for rel in rels:
             self.assertFalse(self.in_git(rel), rel)
-            self.assertTrue(any(n.startswith(f'{rel}: promoted and not shared') for n in notes), (rel, notes))
+            self.assertEqual(any(n.startswith(f'{rel}: promoted and not shared') for n in notes), rel in named, (rel, notes))
+        self.assertEqual(common.load_events(self.bot)[1], [f'odd.jsonl:{n}' for n in (1, 3, 4, 5)])
 
     def test_a_new_hold_on_a_runbook_is_told_after_the_first_was_resolved_and_an_edit_to_a_held_one_is_not(self):
         rel = 'runbooks/systems/billing.md'
@@ -1790,6 +1795,16 @@ class ReviewAgent5(ReviewAgentWorld):
         self.reviewed(second, self.finding())
         self.assertIn('Not reviewed', self.comments(first)[0]['text'])
         self.assertIn('Posted 1 of 1', self.comments(second)[0]['text'])
+
+    def test_an_end_line_with_no_session_id_costs_no_finished_review_and_counts_as_none(self):
+        self.go()
+        ref = self.changes[0]
+        lines = [{'ts': '2099-01-05T09:00:00Z', 'kind': 'review', 'subject': 'x', 'ev': 'start'},
+                 {'ts': '2099-01-05T09:00:00Z', 'kind': 'review', 'ev': 'end', 'outcome': 'done'}]
+        (self.bot / 'telemetry/events/odd.jsonl').write_text(''.join(json.dumps(l) + '\n' for l in lines))
+        self.reviewed(ref, self.finding())
+        self.assertIn('Posted 1 of 1', self.comments(ref)[0]['text'])
+        self.assertEqual(review_agent.reviews_reported(self.bot, {}, ref), self.reviews_before)
 
     def test_a_tick_that_crashes_while_it_posts_keeps_the_report_for_the_next_tick(self):
         self.go()
@@ -6320,13 +6335,15 @@ class LensSettings(ReviewAgentWorld):
                 self.ledger().unlink()
                 self.cost.clear()
 
-    def test_a_wrong_typed_line_holds_the_cap_for_its_own_day_only(self):
-        self.priced_day()
-        with self.ledger().open('a') as f:
-            f.write('{"sid": "a", "ts": 7, "ev": "note"}\n')
-        self.assertEqual(self.reviewer()[0], 'single')
-        self.now += 86400
-        self.assertEqual(self.reviewer(), ('lens', None))
+    def test_a_wrong_typed_line_or_a_spawn_with_no_session_id_holds_the_cap_for_its_own_day_only(self):
+        for line in ('{"sid": "a", "ts": 7, "ev": "note"}', '{"ev": "spawn", "worker": "b"}'):
+            with self.subTest(line=line):
+                self.priced_day()
+                with self.ledger().open('a') as f:
+                    f.write(line + '\n')
+                self.assertEqual(self.reviewer()[0], 'single')
+                self.now += 86400
+                self.assertEqual(self.reviewer(), ('lens', None))
 
     def test_a_ledger_that_is_a_folder_a_link_or_unreadable_counts_as_the_cap_spent(self):
         import shutil

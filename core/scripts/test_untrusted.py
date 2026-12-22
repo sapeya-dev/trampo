@@ -45,12 +45,12 @@ class WrongTypes(unittest.TestCase):
     AT = '"ts": "2026-01-05T09:00:00Z"'
     GOOD = [{'ts': '2026-01-05T09:00:00Z', 'ns': n, 'event_id': f'g{n}', 'sid': 's1', 'ev': 'note'} for n in (3, 1, 2)]
 
-    def load(self, fields):
+    def load(self, fields, sid='"sid": "s1"'):
         """(the ids loaded, the lines reported) of a ledger with this line second, between good lines out of order."""
         with tempfile.TemporaryDirectory() as tmp:
             f = Path(tmp) / 's1.jsonl'
             first, *rest = map(json.dumps, self.GOOD)
-            f.write_text('\n'.join([first, f'{{"sid": "s1", "ev": "note", {fields}}}', *rest]) + '\n')
+            f.write_text('\n'.join([first, f'{{{sid}, "ev": "note", {fields}}}', *rest]) + '\n')
             events, bad = common.load_events(tmp, [f])
             return [e.get('event_id') for e in events], bad
 
@@ -63,6 +63,20 @@ class WrongTypes(unittest.TestCase):
                 with self.subTest(field=field, value=value[:20]):
                     at = '' if field == 'ts' else f'{self.AT}, '
                     self.assertEqual(self.load(f'{at}"{field}": {value}'), (['g1', 'g2', 'g3'], ['s1.jsonl:2']))
+
+    def test_a_line_with_no_session_id_or_one_that_is_not_text_is_reported_and_shadows_no_other_line(self):
+        for sid in ('"note": "no sid"', *(f'"sid": {v}' for v in ('null', 'true', '7', '7.5', '[]', '["s1"]', '{}', '{"a": 1}'))):
+            for fields in (self.AT, '"event_id": "g1"'):
+                with self.subTest(sid=sid, fields=fields):
+                    self.assertEqual(self.load(fields, sid), (['g1', 'g2', 'g3'], ['s1.jsonl:2']))
+
+    def test_the_writer_refuses_a_session_id_the_loader_would_leave_out(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = testenv.workspace(Path(tmp) / 'ws')
+            for sid in (None, 7, True):
+                with self.subTest(sid=sid), self.assertRaises(SystemExit):
+                    common.append(ws, sid, {'ev': 'note'})
+            self.assertEqual(common.load_events(ws), ([], []))
 
     def test_a_line_with_a_field_missing_or_an_odd_value_of_the_right_type_loads_where_it_did(self):
         first, last = ([None, 'g1', 'g2', 'g3'], []), (['g1', 'g2', 'g3', None], [])

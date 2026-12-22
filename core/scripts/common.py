@@ -521,18 +521,18 @@ def ledger_files(ws):
             if not path_problem(ws, f'telemetry/events/{f.name}')]
 
 
-EVENT_TYPES = {'ts': str, 'ns': (int, float), 'event_id': str}
+EVENT_TYPES = {'ts': str, 'ns': (int, float), 'event_id': str, 'sid': str}
 
 
 def well_typed(event):
-    """Whether each of the fields readers sort and count by has its type, where the line has the field."""
+    """Whether the line has a sid, and each field of EVENT_TYPES it holds has its type."""
     given = ((event[k], t) for k, t in EVENT_TYPES.items() if k in event)
     # NaN is the one value not equal to itself, and as a sort key it leaves the lines around it out of order
-    return all(isinstance(v, t) and not isinstance(v, bool) and v == v for v, t in given)
+    return 'sid' in event and all(isinstance(v, t) and not isinstance(v, bool) and v == v for v, t in given)
 
 
 def ledger_event(line):
-    """The event on one ledger line, or None when it is not a JSON object or a field of EVENT_TYPES has another type."""
+    """The event on one ledger line, or None when it is not a JSON object that is well_typed."""
     try:
         e = json.loads(line)
         return clean(e) if isinstance(e, dict) and well_typed(e) else None
@@ -577,7 +577,7 @@ def session_events(ws, sid):
 
 
 def append(ws, sid, event, ts=None):
-    if not SID_RE.fullmatch(str(sid)) or str(sid).startswith('.'):
+    if not isinstance(sid, str) or not SID_RE.fullmatch(sid) or sid.startswith('.'):
         raise SystemExit(f'a sid is a file name: letters, digits, _ . - only, got {sid!r}')
     meta = {'ts': ts or datetime.now(timezone.utc).strftime(TS), 'ns': time.time_ns(), 'event_id': uuid.uuid4().hex, 'sid': sid}
     # meta is spread twice: first for key order, last so no caller sets when or which session

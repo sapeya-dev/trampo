@@ -143,9 +143,9 @@ class Files(Case):
         self.assertIn_any('Nothing sensitive', self.check()[0])
 
     def test_an_unreadable_ledger_line_is_a_failure(self):
-        self.put('telemetry/events/s9.jsonl', 'not json\n{"sid": "s9", "ts": 7, "ev": "note"}\n')
+        self.put('telemetry/events/s9.jsonl', 'not json\n{"sid": "s9", "ts": 7, "ev": "note"}\n{"ts": "2026-01-05T09:00:00Z", "ev": "note"}\n')
         self.assertEqual([f for f in self.check()[0] if 'ledger line' in f],
-                         ['unreadable ledger line s9.jsonl:1', 'unreadable ledger line s9.jsonl:2'])
+                         [f'unreadable ledger line s9.jsonl:{n}' for n in (1, 2, 3)])
 
 
 class Reviews(Case):
