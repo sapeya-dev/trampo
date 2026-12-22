@@ -530,7 +530,6 @@ def main(argv=None):
         print(__doc__, file=sys.stderr)
         return 2
     ws, name, *call = argv
-    ws = common.named_workspace(ws)
     why = team_refusal(ws, name, call) if name not in SLOTS else None
     if name == 'findings' and call[0] == 'settle':
         why = settle_refusal(call[1:], datetime.now(timezone.utc).date())

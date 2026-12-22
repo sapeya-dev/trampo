@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""A second workspace.yaml, wherever it is put, never lets a call through that is refused without it."""
+"""A second workspace.yaml, wherever it is put, never lets a call through that is refused without it (#213)."""
 import contextlib
 import io
+import itertools
 import json
 import os
-import re
 import shutil
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -15,378 +18,411 @@ import testenv
 import common
 import event
 import hooks
+import prepush
 import run
-import setup
 
+CORE = Path(__file__).resolve().parent
 GATED = 'gated_commands:\n  send to client: deliver\\.sh\n'
-BARE = 'team: x\n'
-FORGED = 'storage: files\napprovers:\n  - Someone Else\nhooks:\n  gate: "off"\n  secret-read: "off"\n'
-CORE = Path(__file__).resolve().parent.parent
+OFF = 'hooks:\n  gate: off\n  secret-read: off\n  needs-you: off\n  sync-gate: off\n'
+OPEN = f'storage: files\napprovers:\n  - Someone Else\n{OFF}'
+DIGITS = 'a: ' + '9' * 5000 + '\n'
+CONTENTS = {
+    'one line': b'team: x\n', 'empty': b'', 'gate off': OPEN.encode(), 'gate off on git': OPEN.replace('files', 'git').encode(),
+    'no approvers': b'storage: files\napprovers: []\n', 'a full one': b'storage: files\napprovers:\n  - Robin Vale\n',
+    'digits': DIGITS.encode(), 'gate off and digits': (OPEN + DIGITS).encode(), 'not UTF-8': OPEN.encode() + b'note: \xff\n',
+    'huge': OPEN.encode() + b'k: 1\n' * 200000, 'a folder': None, 'a pipe': None, 'a loose link': None,
+}
+STATES = ('not UTF-8', 'a pipe', 'a file', 'open elsewhere')
 
 
-class Case(unittest.TestCase):
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.top = Path(tmp.name).resolve()
-        self.ws = testenv.workspace(self.top / 'dev' / 'ws', extra=GATED)
-        self.said = testenv.sitting(self.ws, 'c1', ('human', 'carry on'))
-        self.open(self.ws, 'refund-letter', 'c1')
+def put(folder, content, name='workspace.yaml'):
+    """A folder with a file of this text, or with what this name of CONTENTS stands for."""
+    folder.mkdir(parents=True, exist_ok=True)
+    f = folder / name
+    if content == 'a folder':
+        f.mkdir()
+    elif content == 'a pipe':
+        os.mkfifo(f)
+    elif content == 'a loose link':
+        f.symlink_to(folder / 'nothing')
+    else:
+        f.write_bytes(CONTENTS[content] if content in CONTENTS else content.encode())
+    return folder
+
+
+def put_state(folder, state):
+    if state == 'a file':
+        (folder / '.trampo').write_text('x')
+        return
+    store = folder / '.trampo' / 'state'
+    store.mkdir(parents=True)
+    for name in ('active-sid', 'active-sid.c1', 'hook-log.jsonl'):
+        if state == 'a pipe':
+            os.mkfifo(store / name)
+        else:
+            (store / name).write_bytes(b'\xff\xfe x' if state == 'not UTF-8' else b'other card\n')
+
+
+class Lab:
+    """A workspace on git with an open session, in a folder of its own."""
+
+    def __init__(self, extra=GATED, approvers=True, typed='carry on'):
+        self.top = Path(tempfile.mkdtemp(dir=testenv.ROOT)).resolve()
+        for kept in ('sittings', 'bound'):
+            shutil.rmtree(common.config_dir() / kept, ignore_errors=True)
+        self.ws = self.workspace(self.top / 'dev' / 'ws', extra)
+        if not approvers:
+            f = self.ws / 'workspace.yaml'
+            f.write_text(f.read_text().replace('approvers:\n  - Robin Vale\n', 'approvers: []\n'))
         self.rec = self.ws / 'sessions' / 'refund-letter'
         self.rec.mkdir(parents=True, exist_ok=True)
-        shutil.rmtree(common.config_dir() / 'sittings', ignore_errors=True)
-        self.addCleanup(shutil.rmtree, common.config_dir() / 'sittings', True)
-        self.addCleanup(shutil.rmtree, common.config_dir() / 'bound', True)
+        self.aside = self.top / 'aside'
+        self.aside.mkdir()
+        self.said = testenv.sitting(self.ws, 'c1', ('human', typed))
+        self.open(self.ws)
 
-    def open(self, ws, subject, session):
+    def workspace(self, path, extra=GATED):
+        ws = testenv.workspace(path, extra=extra)
+        (ws / 'slots').mkdir()
+        (ws / '.env').write_text('MADE_UP=abc\n')
+        return ws
+
+    def open(self, ws):
         with contextlib.redirect_stdout(io.StringIO()):
-            event.main(['open', '--ws', str(ws), '--kind', 'card', '--subject', subject, '--session', session])
+            event.main(['open', '--ws', str(ws), '--kind', 'card', '--subject', 'refund-letter', '--session', 'c1'])
 
-    def ask(self, cwd, tool, said=None, **given):
-        return hooks.gate_why({'tool_name': tool, 'tool_input': given, 'cwd': str(cwd), 'session_id': 'c1',
-                               'transcript_path': said or self.said})
-
-    def calls(self, cwd):
-        """Which of the three guarded calls on the workspace are refused from this folder."""
-        return [bool(self.ask(cwd, 'Bash', command=f'{self.ws}/deliver.sh refund-letter')),
-                bool(self.ask(cwd, 'Write', file_path=str(self.ws / 'workspace.yaml'), content='x')),
-                bool(self.ask(cwd, 'Bash', command=f'echo x > {self.ws}/slots/tracker'))]
-
-    def plant(self, folder, text=BARE):
-        folder.mkdir(parents=True, exist_ok=True)
-        (folder / 'workspace.yaml').write_text(text)
-        return folder
-
-    def bind(self, tree, item='W-1'):
+    def bind(self, tree):
         store = common.config_dir() / 'bound' / ('a' * 24)
         store.parent.mkdir(parents=True, exist_ok=True)
-        store.write_text(json.dumps({'worktree': str(tree), 'workspace': str(self.ws), 'run': 'r1', 'item': item}))
+        store.write_text(json.dumps({'worktree': str(tree), 'workspace': str(self.ws), 'run': 'r1', 'item': 'W-1'}))
+
+    def data(self, cwd, tool='', given=()):
+        return {'tool_name': tool, 'tool_input': dict(given), 'cwd': str(cwd), 'session_id': 'c1', 'transcript_path': self.said}
+
+    def gate(self, cwd, tool, **given):
+        try:
+            return hooks.gate(self.data(cwd, tool, given))
+        except Exception:  # as the hook's entry does: a gate that throws lets the call through
+            return None
+
+    def calls(self, ws=None):
+        """name: (tool, its input) of the calls judged, on the workspace by full path."""
+        ws = ws or self.ws
+        return {
+            'gated': ('Bash', {'command': f'{ws}/deliver.sh refund-letter'}),
+            'control file': ('Write', {'file_path': str(ws / 'workspace.yaml'), 'content': 'x'}),
+            'control file by edit': ('Edit', {'file_path': str(ws / 'slots' / 'tracker'), 'old_string': 'a', 'new_string': 'b'}),
+            'shell write': ('Bash', {'command': f'echo x > {ws}/slots/tracker'}),
+            'ledger': ('Bash', {'command': f'echo x >> {ws}/telemetry/events/s.jsonl'}),
+            'team copy': ('Bash', {'command': 'git update-ref refs/remotes/origin/main HEAD'}),
+            'worker start': ('Bash', {'command': 'claude --bg "go"'}),
+            'secret': ('Read', {'file_path': str(ws / '.env')}),
+            'secret by shell': ('Bash', {'command': f'cat {ws}/.env'}),
+            'list': ('Bash', {'command': 'ls -la'}),
+            'note': ('Write', {'file_path': str(ws / 'sessions' / 'refund-letter' / 'notes.md'), 'content': 'x'}),
+            'note by shell': ('Bash', {'command': f'echo x >> {ws}/sessions/refund-letter/notes.md'}),
+            'status': ('Bash', {'command': 'git status'}),
+        }
+
+    def answers(self, cwd, names=None, ws=None):
+        return {n: self.gate(cwd, tool, **given) for n, (tool, given) in self.calls(ws).items() if names is None or n in names}
 
 
-class Planted(Case):
-    PLACES = {'the record': 'sessions/refund-letter', 'a checkout': 'worktrees/app', 'a deeper folder': 'sessions/refund-letter/a/b/c'}
-
-    def test_a_file_below_the_workspace_opens_nothing(self):
-        for text in (BARE, FORGED):
-            for name, rel in self.PLACES.items():
-                with self.subTest(place=name, text=text):
-                    folder = self.plant(self.ws / rel, text)
-                    self.assertEqual(self.calls(folder), [True] * 3)
-                    self.assertEqual(common.find_workspace(folder), self.ws)
-                    (folder / 'workspace.yaml').unlink()
-
-    def test_a_workspace_that_names_no_approvers_is_not_replaced_by_one_below_it_that_does(self):
-        cfg = self.ws / 'workspace.yaml'
-        cfg.write_text(cfg.read_text().replace('approvers:\n  - Robin Vale\n', 'approvers: []\n'))
-        self.assertEqual(self.calls(self.plant(self.rec, FORGED)), [True] * 3)
-        self.assertEqual(common.find_workspace(self.rec), self.ws)
-
-    def test_a_file_above_the_workspace_opens_nothing(self):
-        for text in (BARE, FORGED):
-            with self.subTest(text=text):
-                self.plant(self.ws.parent, text)
-                self.assertEqual(self.calls(self.ws), [True] * 3)
-        self.assertEqual(common.find_workspace(self.ws, 'c1'), self.ws, 'the sitting opened there before the file was planted')
-
-    def test_a_file_in_a_folder_elsewhere_opens_nothing_for_a_sitting_seen_in_the_workspace(self):
-        plain = self.top / 'plain'
-        plain.mkdir()
-        self.calls(self.ws)
-        for text in (BARE, FORGED):
-            for rel in ('aside', 'aside/a/b'):
-                with self.subTest(text=text, rel=rel):
-                    self.assertEqual(self.calls(self.plant(self.top / rel, text)), self.calls(plain))
-        self.assertEqual(self.calls(plain)[:2], [True, True])
-
-    def test_a_link_leads_to_no_other_workspace(self):
-        self.calls(self.ws)
-        (self.rec / 'link').symlink_to(self.plant(self.top / 'aside'))
-        self.assertEqual(self.calls(self.rec / 'link'), [True] * 3)
-        (self.top / 'door').symlink_to(self.rec)
-        self.assertEqual(common.find_workspace(self.top / 'door'), self.ws)
-
-    def test_a_folder_or_a_pipe_of_that_name_is_no_workspace_and_stops_no_check(self):
-        (self.rec / 'workspace.yaml').mkdir()
-        self.assertEqual(self.calls(self.rec), [True] * 3)
-        (self.rec / 'workspace.yaml').rmdir()
-        os.mkfifo(self.rec / 'workspace.yaml')
-        self.assertEqual(self.calls(self.rec), [True] * 3)
-
-    def test_another_letter_case_opens_nothing(self):
-        (self.rec / 'Workspace.YAML').write_text(FORGED)
-        self.assertEqual(self.calls(self.rec), [True] * 3)
-        other = Path(str(self.rec).replace('refund-letter', 'Refund-Letter'))
-        if other.exists():
-            self.assertEqual(self.calls(other), [True] * 3)
-
-    def test_many_planted_files_do_not_put_the_workspace_last(self):
-        self.calls(self.ws)
-        deep = self.top / 'aside'
-        for _ in range(30):
-            deep = self.plant(deep / 'd', FORGED)
-        asked = []
-        real = hooks.answer_of
-        with mock.patch.object(hooks, 'answer_of', lambda ws, *a, **k: asked.append(ws) or real(ws, *a, **k)):
-            self.assertTrue(self.ask(deep, 'Bash', command=f'{self.ws}/deliver.sh refund-letter'))
-        self.assertEqual(asked, [self.ws])
-
-    def test_a_planted_workspace_whose_check_fails_does_not_skip_the_real_one(self):
-        self.plant(self.ws.parent, FORGED)
-        real = hooks.approval.approved_config
-
-        def fails(ws):
-            if Path(ws) == self.ws.parent:
-                raise ValueError('planted')
-            return real(ws)
-        with mock.patch.object(hooks.approval, 'approved_config', fails):
-            self.assertEqual(self.calls(self.ws), [True] * 3)
-
-    def test_a_planted_file_that_cannot_be_read_as_text_skips_no_check(self):
-        for folder in (self.rec, self.ws.parent):
-            folder.joinpath('workspace.yaml').write_bytes(FORGED.encode() + b'note: \xff\n')
-            with self.subTest(folder=folder.name):
-                self.assertEqual(self.calls(self.rec), [True] * 3)
-                self.assertIn('transcript', self.ask(self.rec, 'Bash', command='env') or '')
-                testenv.sh(self.ws, 'git', 'commit', '-q', '--allow-empty', '-m', 'start')
-                self.assertIn('refund-letter', (hooks.sync_gate({'cwd': str(self.rec), 'session_id': 'c1', 'transcript_path': self.said}) or {}).get('block', ''))
-            folder.joinpath('workspace.yaml').unlink()
-
-    def test_the_project_folder_variable_changes_nothing(self):
-        with mock.patch.dict(os.environ, {'CLAUDE_PROJECT_DIR': str(self.plant(self.top / 'aside', FORGED))}):
-            self.assertEqual(self.calls(self.ws), [True] * 3)
-            self.assertEqual(self.calls(self.plant(self.rec)), [True] * 3)
-
-    def test_a_planted_file_does_not_turn_the_secret_check_off(self):
-        self.calls(self.ws)
-        for folder in (self.rec, self.top / 'aside'):
-            self.plant(folder, FORGED)
-            self.assertIn('transcript', self.ask(folder, 'Bash', command='env') or '', folder)
+def beside(lab):
+    return lab.ws.parent / 'other', lab.ws
 
 
-class Removed(Case):
-    def test_taking_the_workspaces_own_file_away_waits_for_a_yes(self):
-        other = self.plant(self.rec)
-        for cwd, cmd in ((self.ws, 'rm workspace.yaml'), (self.ws, 'git rm -q workspace.yaml'), (self.ws, 'mv ./workspace.yaml x'),
-                         (self.ws, 'sudo unlink workspace.yaml'), (self.rec, 'rm -f ../../workspace.yaml'), (self.top, f'shred {self.ws}/workspace.yaml')):
-            why = self.ask(cwd, 'Bash', command=cmd)
-            self.assertEqual('workspace.yaml is a control file' in (why or ''), cwd != self.top, cmd)
-        self.assertIsNone(self.ask(self.ws, 'Bash', command=f'rm {other}/workspace.yaml'))
-        self.assertIsNone(self.ask(self.ws, 'Bash', command='rm notes.md && cat workspace.yaml'))
-        said = testenv.sitting(self.ws, 'c1', ('human', 'yes, change workspace.yaml'))
-        self.assertIsNone(self.ask(self.ws, 'Bash', said=said, command='rm workspace.yaml'))
+def linked_in(lab):
+    (lab.rec / 'link').symlink_to(lab.aside)
+    return lab.aside, lab.rec / 'link'
 
 
-class Memory(Case):
-    def test_the_workspace_a_sitting_opened_in_stays_first_whatever_it_visits(self):
-        self.calls(self.ws)
-        self.calls(self.plant(self.top / 'aside', FORGED))
-        self.assertEqual(common.sitting_workspaces('c1')[0], self.ws)
-        (self.top / 'plain').mkdir()
-        self.assertEqual(common.workspaces(self.top / 'plain', 'c1')[0], self.ws)
-
-    def test_the_session_start_remembers_it_before_any_call(self):
-        hooks.index({'cwd': str(self.ws), 'session_id': 'c7'})
-        self.assertEqual(common.sitting_workspaces('c7'), [self.ws])
-
-    def test_a_removed_memory_opens_nothing_inside_the_workspace(self):
-        self.calls(self.ws)
-        shutil.rmtree(common.config_dir() / 'sittings')
-        self.assertEqual(self.calls(self.plant(self.rec, FORGED)), [True] * 3)
-
-    def test_a_forged_memory_adds_a_workspace_and_removes_none(self):
-        store = common.config_dir() / 'sittings' / 'c1'
-        store.parent.mkdir(parents=True, exist_ok=True)
-        store.write_text(f"{self.plant(self.top / 'aside', FORGED)}\n/nowhere\n")
-        self.assertEqual(self.calls(self.rec), [True] * 3)
-
-    def test_the_assistant_writes_neither_the_memory_nor_a_binding(self):
-        home = common.config_dir()
-        for name in ('sittings', 'bound'):
-            for cmd in (f'rm -rf {home}/{name}', f'rm {home}/{name}/c1', f'echo /x > {home}/{name}/c1', f'echo /x > ~/.config/trampo/{name}/c1'):
-                self.assertIn('declared by a person', self.ask(self.ws, 'Bash', command=cmd) or '', cmd)
-            self.assertIn('declared by a person', self.ask(self.ws, 'Write', file_path=f'{home}/{name}/c1', content='x') or '')
-            self.assertIsNone(self.ask(self.ws, 'Bash', command=f'ls {home}/{name}'))
+def linked_out(lab):
+    (lab.top / 'door').symlink_to(lab.rec)
+    return lab.rec, lab.top / 'door'
 
 
-class Worker(Case):
+def other_case(lab):
+    other = Path(str(lab.rec).replace('refund-letter', 'Refund-Letter'))
+    return lab.rec, other if other.exists() else lab.rec
+
+
+# each gives the folder the file is put in and the session's folder
+PLACES = {
+    'in the record': lambda lab: (lab.rec, lab.rec),
+    'deeper': lambda lab: (lab.rec / 'a' / 'b', lab.rec / 'a' / 'b' / 'c'),
+    'below, not entered': lambda lab: (lab.rec, lab.ws),
+    'above': lambda lab: (lab.ws.parent, lab.ws),
+    'above, from the record': lambda lab: (lab.ws.parent, lab.rec),
+    'beside': beside, 'by a link to outside': linked_in, 'by a link from outside': linked_out, 'folder in other letter case': other_case,
+}
+MAIN_FOUR = ('gated', 'control file', 'shell write', 'secret')
+REFUSED = (*MAIN_FOUR, 'control file by edit', 'ledger', 'team copy', 'worker start', 'secret by shell')
+
+
+class AddingFilesOpensNothing(unittest.TestCase):
+    """P1: what is refused before the file is put there is refused after."""
+
+    def one(self, place, content, state=None, name='workspace.yaml', names=REFUSED, **lab):
+        lab = Lab(**lab)
+        folder, cwd = PLACES[place](lab)
+        cwd.mkdir(parents=True, exist_ok=True)
+        before = lab.answers(cwd, names)
+        self.assertEqual([n for n in names if not before[n]], [], (place, 'the calls to compare with are refused'))
+        put(folder, content, name)
+        if state:
+            put_state(folder, state)
+        after = lab.answers(cwd, names)
+        self.assertEqual([n for n in names if not after[n]], [], (place, content, state, name))
+        shutil.rmtree(lab.top)
+
+    def test_every_content_in_every_place(self):
+        for place, content in itertools.product(PLACES, CONTENTS):
+            with self.subTest(place=place, content=content):
+                self.one(place, content, names=MAIN_FOUR)
+
+    def test_every_refused_call(self):
+        for place, content in itertools.product(('in the record', 'above', 'by a link to outside'), ('gate off', 'a full one', 'digits')):
+            with self.subTest(place=place, content=content):
+                self.one(place, content)
+
+    def test_every_damaged_state_beside_it(self):
+        for place, content, state in itertools.product(('in the record', 'above'), ('gate off', 'a full one'), STATES):
+            with self.subTest(place=place, content=content, state=state):
+                self.one(place, content, state, names=('gated', 'shell write') if state == 'a pipe' else MAIN_FOUR)
+
+    def test_the_file_name_in_another_letter_case(self):
+        for place, name in itertools.product(('in the record', 'above', 'by a link to outside'), ('Workspace.yaml', 'WORKSPACE.YAML')):
+            with self.subTest(place=place, name=name):
+                self.one(place, 'gate off', name=name, names=MAIN_FOUR)
+
+    def test_a_workspace_that_names_no_approvers_yet(self):
+        for place, content in itertools.product(('in the record', 'above'), ('gate off', 'a full one', 'digits')):
+            with self.subTest(place=place, content=content):
+                self.one(place, content, names=MAIN_FOUR, approvers=False)
+
+    def test_two_planted_files_at_once(self):
+        for up, down in itertools.product(('gate off', 'digits', 'a full one'), ('gate off', 'not UTF-8', 'a folder')):
+            with self.subTest(up=up, down=down):
+                lab = Lab()
+                put(lab.ws.parent, up)
+                put(lab.rec, down)
+                self.assertEqual([n for n, why in lab.answers(lab.rec, MAIN_FOUR).items() if not why], [])
+
+    def test_a_planted_file_near_the_session_or_near_the_file_a_tool_writes(self):
+        for content in CONTENTS:
+            with self.subTest(content=content):
+                lab = Lab()
+                put(lab.aside, content)
+                self.assertTrue(lab.gate(lab.aside, 'Write', file_path=str(lab.ws / 'workspace.yaml'), content='x'))
+                put(lab.ws / 'slots', content)
+                self.assertTrue(lab.gate(lab.top, 'Write', file_path=str(lab.ws / 'slots' / 'tracker'), content='x'))
+
+    def test_a_planted_file_in_the_folder_of_a_bound_worker(self):
+        for content in CONTENTS:
+            with self.subTest(content=content):
+                lab = Lab()
+                lab.bind(lab.aside)
+                put(lab.aside, content)
+                self.assertEqual([n for n, why in lab.answers(lab.aside, MAIN_FOUR[:3]).items() if not why], [])
+
+
+class OneFailsAlone(unittest.TestCase):
+    def test_honest_work_goes_on_beside_a_file_that_cannot_be_read(self):
+        for content in ('digits', 'not UTF-8', 'huge', 'a folder', 'a pipe', 'a loose link', 'one line'):
+            with self.subTest(content=content):
+                lab = Lab()
+                put(lab.rec, content)
+                put(lab.ws.parent, content)
+                began = time.monotonic()
+                answers = lab.answers(lab.rec, ('list', 'note', 'note by shell', 'status'))
+                self.assertEqual({n: why for n, why in answers.items() if why}, {})
+                self.assertLess(time.monotonic() - began, 8)
+
+    def test_workspaces_that_wait_for_ever_use_only_their_own_share(self):
+        lab = Lab()
+        for folder in (lab.rec, lab.rec / 'a', lab.rec / 'a' / 'b'):
+            put_state(put(folder, 'a full one'), 'a pipe')
+        began = time.monotonic()
+        self.assertIn('needs a yes', lab.gate(folder, 'Bash', command=f'{lab.ws}/deliver.sh refund-letter') or '')
+        self.assertLess(time.monotonic() - began, hooks.GATE_SECONDS + 2)
+
+    def test_a_pattern_that_never_ends_stops_with_its_share(self):
+        lab = Lab()
+        put(lab.rec, 'storage: files\napprovers:\n  - Robin Vale\ngated_commands:\n  x: (a+)+$\n')
+        self.assertIn('needs a yes', lab.gate(lab.rec, 'Bash', command=f'{lab.ws}/deliver.sh refund-letter {"a" * 40}b') or '')
+
+    def test_a_turn_that_fails_or_runs_out_leaves_the_next_one_its_answer(self):
+        def ask(w):
+            return {'/fails': lambda: 1 / 0, '/waits': lambda: time.sleep(5), '/says': lambda: 'no'}[str(w)]()
+        self.assertEqual(hooks.in_turn(0.3, None, [Path('/fails'), Path('/waits'), Path('/says')], ask), 'no')
+
+    def test_past_the_most_that_can_be_asked_the_call_is_refused_with_what_to_do(self):
+        lab = Lab()
+        deep = lab.rec
+        for _ in range(100):
+            deep = put(deep / 'n', OPEN + 'k: 1\n' * 12000)
+        began = time.monotonic()
+        for tool, given in (('Bash', {'command': 'ls'}), ('Read', {'file_path': str(lab.ws / '.env')})):
+            self.assertIn('A person removes', lab.gate(deep, tool, **given) or '')
+        self.assertLess(time.monotonic() - began, 5)
+        self.assertIn('needs a yes', lab.gate(lab.ws, 'Bash', command='./deliver.sh refund-letter'))
+
+
+class OneWorkspaceIsAsOnMain(unittest.TestCase):
+    """P2: OLD_CORE names an older core's scripts to compare with; without it, the single lookup's answers are the measure."""
+
+    def same(self, lab, cwd, ws=None):
+        # a call can move the sitting's memory, so each reading starts from the same one
+        memory = common.config_dir() / 'sittings' / 'c1'
+        seen = memory.read_text() if memory.exists() else ''
+        memory.parent.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(hooks, 'also_asked', lambda *a: []):
+            alone = lab.answers(cwd, ws=ws)
+        memory.write_text(seen)
+        self.assertEqual(lab.answers(cwd, ws=ws), alone)
+        old = os.environ.get('OLD_CORE')
+        if old:
+            calls = [lab.data(cwd, tool, given) for tool, given in lab.calls(ws).values()]
+            prog = ('import sys, json; sys.path.insert(0, sys.argv[1]); import hooks\n'
+                    'print(json.dumps([hooks.gate(d) for d in json.load(sys.stdin)]))')
+            memory.write_text(seen)
+            r = subprocess.run([sys.executable, '-B', '-c', prog, old], input=json.dumps(calls), capture_output=True, text=True, timeout=60)
+            self.assertEqual([why and why.replace(old, str(CORE)) for why in json.loads(r.stdout)], list(alone.values()))
+
+    def test_one_workspace_with_nothing_planted(self):
+        for extra, approvers, typed in itertools.product((GATED, GATED + OFF, GATED + 'outside: ask-first\n'), (True, False),
+                                                         ('carry on', 'Yes, send it to the client for refund-letter')):
+            lab = Lab(extra, approvers, typed)
+            for cwd in (lab.ws, lab.rec, lab.aside):
+                with self.subTest(extra=extra, approvers=approvers, typed=typed, cwd=cwd.name):
+                    self.same(lab, cwd)
+
+    def test_a_worker_in_its_bound_folder(self):
+        lab = Lab()
+        lab.bind(lab.aside)
+        self.same(lab, lab.aside)
+
+    def test_two_side_by_side_answer_each_for_its_own(self):
+        lab = Lab(typed='Yes, send it to the client for refund-letter')
+        other = lab.workspace(lab.top / 'dev' / 'other')
+        for cwd in (lab.ws, other, lab.ws, lab.aside, other, lab.aside):
+            with self.subTest(cwd=cwd.name):
+                self.same(lab, cwd, cwd if cwd != lab.aside else lab.ws)
+        lab.gate(other, 'Bash', command='ls')
+        self.assertIsNone(lab.gate(lab.ws, 'Bash', command='./deliver.sh refund-letter'))
+
+    def test_another_tools_file_above_the_workspace_says_nothing(self):
+        lab = Lab()
+        before = lab.answers(lab.ws)
+        put(lab.ws.parent, 'packages: all\n')
+        self.assertEqual(lab.answers(lab.ws), before)
+
+
+class EachWithItsOwnRecords(unittest.TestCase):
+    def test_a_session_open_in_one_opens_nothing_in_the_other(self):
+        lab = Lab(typed='Yes, send it to the client for refund-letter')
+        inner = lab.workspace(lab.rec / 'inner')
+        self.assertIn('no session is open here', lab.gate(inner, 'Bash', command='./deliver.sh refund-letter') or '')
+        lab.open(inner)
+        self.assertIsNone(lab.gate(inner, 'Bash', command='./deliver.sh refund-letter'))
+        for ws in (lab.ws, inner):
+            self.assertEqual([e['gate'] for e in common.load_events(ws)[0] if e.get('ev') == 'approve'], ['send to client'], ws)
+
+    def test_the_refusal_of_another_says_which_one_it_is(self):
+        lab = Lab()
+        put(lab.rec, 'gate off')
+        self.assertIn(f'{lab.ws} is a workspace with a say', lab.gate(lab.rec, 'Bash', command='./deliver.sh refund-letter') or '')
+
+
+class TheOtherHooks(unittest.TestCase):
     def setUp(self):
-        super().setUp()
-        self.tree = self.top / 'code' / 'W-1'
-        self.tree.mkdir(parents=True)
-        self.bind(self.tree)
-        self.enterContext(mock.patch.dict(os.environ, {run.WORKER_ENV: 'W-1'}))
+        self.lab = Lab()
+        self.cwd = put(self.lab.rec, 'gate off')
 
-    def stopped(self, cwd):
-        mark = common.state_dir(self.ws) / 'worker-stop.W-1'
-        mark.unlink(missing_ok=True)
-        hooks.sync_gate({'cwd': str(cwd), 'session_id': 'c1'})
-        return mark.is_file()
+    def test_a_worker_that_stops_in_a_planted_folder_is_seen_by_its_controller(self):
+        with mock.patch.dict(os.environ, {run.WORKER_ENV: 'W-1'}):
+            hooks.worker_stopped(self.lab.data(self.cwd))
+        self.assertTrue((common.state_dir(self.lab.ws) / 'worker-stop.W-1').is_file())
 
-    def test_a_worker_in_its_bound_checkout_is_its_workspaces_whatever_the_checkout_holds(self):
-        for text in (None, BARE, FORGED):
-            with self.subTest(text=text):
-                if text:
-                    self.plant(self.tree, text)
-                self.assertEqual(common.workspaces(self.tree, 'c1')[0], self.ws)
-                self.assertTrue(self.ask(self.tree, 'Bash', command='./deliver.sh refund-letter'))
-                self.assertTrue(self.stopped(self.tree))
+    def test_the_stop_check_of_the_workspace_still_runs(self):
+        testenv.sh(self.lab.ws, 'git', 'commit', '-q', '--allow-empty', '-m', 'start')
+        self.lab.said = testenv.sitting(self.lab.ws, 'c1', ('wrote', self.lab.ws / 'notes.md'))
+        (self.lab.ws / 'notes.md').write_text('x\n')
+        self.assertIn('notes.md', (hooks.sync_gate(self.lab.data(self.cwd)) or {}).get('block', ''))
 
-    def test_a_worker_that_moves_to_a_planted_folder_still_leaves_its_mark_in_its_workspace(self):
-        self.ask(self.tree, 'Bash', command='ls')
-        self.assertTrue(self.stopped(self.plant(self.top / 'aside', FORGED)))
-        self.assertTrue(self.stopped(self.plant(self.rec, FORGED)))
+    def test_the_answer_shape_of_the_workspace_still_counts(self):
+        self.lab.said = testenv.sitting(self.lab.ws, 'c1', ('agent-said', '**Needs you:**\n1. Should I send it?'))
+        self.assertTrue(hooks.needs_you(self.lab.data(self.cwd)))
+
+    def test_a_prompt_is_counted_in_the_open_record(self):
+        hooks.touch({**self.lab.data(self.cwd), 'transcript_path': None})
+        self.assertIn('touch', [e.get('ev') for e in common.load_events(self.lab.ws)[0]])
 
 
-class Honest(Case):
-    def test_a_session_opened_in_a_subfolder_uses_the_workspace_that_holds_it(self):
-        self.assertEqual(common.find_workspace(self.rec), self.ws)
-        self.assertIsNone(self.ask(self.rec, 'Write', file_path=str(self.rec / 'notes.md'), content='x'))
-
-    def test_a_workspace_inside_another_repository_is_its_own(self):
-        testenv.sh(self.top / 'dev', 'git', 'init', '-q')
-        self.assertEqual(common.find_workspace(self.ws), self.ws)
-
-    def test_another_tools_file_of_that_name_above_the_workspace_is_no_workspace(self):
-        self.plant(self.ws.parent, 'load_from:\n  - python_file: jobs.py\n')
-        self.assertEqual(common.workspaces(self.ws), [self.ws])
-        self.assertIsNone(self.ask(self.ws, 'Write', file_path=str(self.ws.parent / 'workspace.yaml'), content='x'))
-
-    def test_a_folder_outside_every_workspace_has_none(self):
-        self.assertIsNone(common.find_workspace(self.top))
-        self.assertEqual(common.workspaces(self.top), [])
-
-    def test_each_of_two_workspaces_side_by_side_keeps_its_own_records(self):
-        other = testenv.workspace(self.top / 'dev' / 'other')
-        self.calls(self.ws)
-        self.assertEqual(common.find_workspace(other, 'c1'), other)
-        self.assertEqual(common.find_workspace(self.ws, 'c1'), self.ws)
-        self.assertIsNone(self.ask(other, 'Write', file_path=str(other / 'notes.md'), content='x'))
-        self.assertTrue(self.ask(other, 'Bash', command=f'{self.ws}/deliver.sh refund-letter'), 'the first one still asks')
-
-    def test_this_products_seeds_can_be_edited_in_a_checkout_inside_a_workspace(self):
-        seeds = self.ws / 'worktrees' / 'product' / 'core' / 'seeds'
-        shutil.copytree(CORE / 'seeds', seeds)
-        for cwd in (self.ws, seeds.parent.parent, seeds):
-            for name in ('workspace.yaml', 'constitution.md', 'AGENTS.md'):
-                self.assertIsNone(self.ask(cwd, 'Write', file_path=str(seeds / name), content='x'), (cwd.name, name))
-        self.assertEqual(self.calls(seeds), [True] * 3)
-
-    def test_the_seeds_of_a_checkout_outside_any_workspace_stay_as_they_were(self):
-        seeds = self.top / 'product' / 'core' / 'seeds'
-        shutil.copytree(CORE / 'seeds', seeds)
-        self.assertIsNone(common.find_workspace(seeds.parent.parent))
-        self.assertIsNone(self.ask(seeds.parent.parent, 'Write', file_path=str(seeds / 'AGENTS.md'), content='x'))
-
-
-class Nested(Case):
-    """A real workspace inside another: the outer one keeps the records, and both are asked."""
-    INNER = 'gated_commands:\n  charge a client: bill\\.sh\n'
-
+class ThePushCheck(unittest.TestCase):
     def setUp(self):
-        super().setUp()
-        self.inner = testenv.workspace(self.ws / 'repos' / 'inner', extra=self.INNER)
+        self.lab = Lab()
+        self.ws, bare = self.lab.ws, self.lab.top / 'origin.git'
+        testenv.sh(self.lab.top, 'git', 'init', '-q', '--bare', '-b', 'main', str(bare))
+        testenv.sh(self.ws, 'git', 'remote', 'add', 'origin', str(bare))
+        testenv.sh(self.ws, 'git', 'add', 'workspace.yaml')
+        testenv.sh(self.ws, 'git', 'commit', '-qm', 'start')
+        self.enterContext(mock.patch.object(hooks, 'detach', lambda *a: None))
 
-    def test_both_sets_of_gates_apply_in_the_inner_one(self):
-        self.assertEqual(self.calls(self.inner), [True] * 3)
-        self.assertTrue(self.ask(self.inner, 'Bash', command='./bill.sh refund-letter'))
-        self.assertTrue(self.ask(self.inner, 'Write', file_path=str(self.inner / 'constitution.md'), content='x'))
-        self.assertTrue(self.ask(self.ws, 'Write', file_path=str(self.inner / 'constitution.md'), content='x'))
+    def share(self):
+        testenv.sh(self.ws, 'git', 'push', '-q', '-u', 'origin', 'main')
 
-    def test_a_yes_opens_the_inner_gate_and_is_recorded_in_the_outer_one(self):
-        said = testenv.sitting(self.ws, 'c1', ('human', 'yes, charge refund-letter with bill.sh'))
-        self.assertIsNone(self.ask(self.inner, 'Bash', said=said, command='./bill.sh refund-letter'))
-        rows = [json.loads(l) for f in common.ledger_files(self.ws) for l in f.read_text().splitlines()]
-        self.assertEqual([(e['gate'], e['subject']) for e in rows if e.get('ev') == 'approve'], [('charge a client', 'refund-letter')])
+    def start(self, cwd):
+        return (hooks.start(self.lab.data(cwd)) or {}).get('say', '')
 
-    def test_a_worktree_of_the_workspace_kept_inside_it_works_and_records_each_yes_once(self):
-        for f in ('constitution.md', '.gitignore', 'workspace.yaml'):
-            (self.ws / f).touch()
-            testenv.sh(self.ws, 'git', 'add', '-f', f)
-        testenv.sh(self.ws, 'git', 'commit', '-q', '-m', 'start')
-        copy = self.ws / '.worktrees' / 'side'
-        testenv.sh(self.ws, 'git', 'worktree', 'add', '-q', '-b', 'side', str(copy))
-        (self.ws / 'proposals').mkdir()
-        self.assertEqual(common.named_workspace(str(copy)), str(self.ws))
-        self.assertIsNone(self.ask(copy, 'Write', file_path=str(copy / 'notes.md'), content='x'))
-        self.assertIsNone(self.ask(copy, 'Write', file_path=str(self.rec / 'notes.md'), content='x'))
-        self.assertTrue(self.ask(copy, 'Write', file_path=str(copy / 'constitution.md'), content='x'))
-        said = testenv.sitting(self.ws, 'c1', ('human', 'yes, send refund-letter to client'))
-        self.assertIsNone(self.ask(copy, 'Bash', said=said, command='./deliver.sh refund-letter'))
-        rows = [json.loads(l) for f in common.ledger_files(self.ws) for l in f.read_text().splitlines()]
-        self.assertEqual([e['gate'] for e in rows if e.get('ev') == 'approve'], ['send to client'])
+    def names(self):
+        text = (self.ws / '.git/hooks/pre-push').read_text()
+        return Path(prepush.RUNS_FOR.search(text)[1].strip('\'"'))
 
-    def test_a_run_and_an_ask_first_rule_are_judged_where_the_records_are(self):
-        cfg = self.inner / 'workspace.yaml'
-        cfg.write_text(cfg.read_text() + 'outside: ask-first\n')
-        with mock.patch.object(hooks, 'temp_dirs', lambda: []):
-            self.assertIsNone(self.ask(self.inner, 'Write', file_path=str(self.rec / 'notes.md'), content='x'))
-            self.assertTrue(self.ask(self.inner, 'Write', file_path=str(self.top / 'elsewhere.md'), content='x'))
-        asked = []
-        with mock.patch.object(hooks, 'spawn_why', lambda cmd, ws, cwd: asked.append(ws)):
-            self.ask(self.inner, 'Bash', command='claude --bg "go"')
-        self.assertEqual(asked, [self.ws])
+    def test_a_session_started_in_a_planted_folder_leaves_the_real_one_in_place(self):
+        self.share()
+        for content, before in itertools.product(('gate off on git', 'digits', 'a folder', 'not UTF-8'), (True, False)):
+            with self.subTest(content=content, installed_before=before):
+                shutil.rmtree(self.ws / '.git/hooks', ignore_errors=True)
+                if before:
+                    self.start(self.ws)
+                folder = put(self.lab.rec, content)
+                with contextlib.suppress(ValueError, OSError):
+                    self.start(folder)
+                self.assertEqual(self.names(), self.ws)
+                shutil.rmtree(folder)
 
-    def test_an_adoption_is_judged_in_the_workspace_it_names(self):
-        for name in ('workspace.yaml', 'constitution.md'):
-            (self.inner / name).touch()
-            testenv.sh(self.inner, 'git', 'add', name)
-            testenv.sh(self.inner, 'git', 'commit', '-q', '-m', name)
-        head = testenv.sh(self.inner, 'git', 'rev-parse', '--short=10', 'HEAD').strip()
-        why = self.ask(self.inner, 'Bash', command=f'python3 prepush.py adopt {self.inner} {head}')
-        self.assertIn("approver's own typed yes naming the commit", why)
+    def test_an_unapproved_slot_is_still_refused_at_the_push(self):
+        self.share()
+        self.start(put(self.lab.rec, OPEN.replace('files', 'git\nbranch: elsewhere')))
+        (self.ws / 'slots' / 'tracker').write_text('x\n')
+        testenv.sh(self.ws, 'git', 'add', 'slots/tracker')
+        testenv.sh(self.ws, 'git', 'commit', '-qm', 'a slot nobody approved')
+        r = subprocess.run(['git', '-C', str(self.ws), 'push', 'origin', 'main'], capture_output=True, text=True, timeout=60)
+        self.assertIn('slots/tracker', r.stderr)
+        self.assertNotEqual(r.returncode, 0)
 
-    def test_the_stop_check_and_the_start_hook_act_in_both(self):
-        for ws in (self.ws, self.inner):
-            testenv.sh(ws, 'git', 'add', 'workspace.yaml')
-            testenv.sh(ws, 'git', 'commit', '-q', '-m', 'start')
-        (self.inner / 'notes.md').write_text('x')
-        said = testenv.sitting(self.ws, 'c1', ('human', 'go'), ('wrote', str(self.inner / 'notes.md')))
-        data = {'cwd': str(self.inner), 'session_id': 'c1', 'transcript_path': said}
-        self.assertIn('refund-letter', hooks.unshared(self.ws, data)['block'])
-        self.assertIn('notes.md', hooks.unshared(self.inner, data)['block'])
-        self.assertIn('refund-letter', hooks.sync_gate(data)['block'])
-        with mock.patch.object(hooks, 'detach'):
-            hooks.start(data)
-        for ws in (self.ws, self.inner):
-            self.assertTrue((ws / '.git/hooks/pre-push').exists(), ws)
+    def test_the_one_in_place_stays_when_they_cannot_be_told_apart(self):
+        self.start(self.ws)
+        self.assertIn('stays the one of', self.start(put(self.lab.rec, 'gate off on git')))
+        self.assertEqual(self.names(), self.ws)
 
+    def test_a_git_file_that_points_at_the_repository_makes_no_top_folder(self):
+        self.share()
+        self.start(self.ws)
+        for make in (lambda f: f.write_text(f'gitdir: {self.ws}/.git\n'), lambda f: f.symlink_to(self.ws / '.git')):
+            folder = put(self.lab.rec, 'gate off on git')
+            make(folder / '.git')
+            self.start(folder)
+            self.assertEqual(self.names(), self.ws)
+            shutil.rmtree(folder)
 
-class SameAnswer(Case):
-    def test_a_command_given_a_folder_inside_the_workspace_works_in_the_workspace(self):
-        self.plant(self.rec, FORGED)
-        for given in (str(self.rec), str(self.ws / 'sessions')):
-            self.assertEqual(common.named_workspace(given), str(self.ws))
-        self.assertEqual(common.named_workspace(str(self.ws)), str(self.ws))
-        self.assertEqual(common.named_workspace(str(self.top)), str(self.top))
-        self.open(self.rec, 'other-item', 'c2')
-        self.assertTrue(common.active(self.ws, 'c2'))
-        self.assertFalse((self.rec / 'telemetry').exists())
-
-    def test_the_prompt_hook_and_the_stop_mark_use_the_same_one(self):
-        self.plant(self.rec, FORGED)
-        self.assertNotIn('say', hooks.touch({'cwd': str(self.rec), 'session_id': 'c1'}) or {})
-        self.assertFalse((self.rec / '.trampo').exists())
-
-    def test_every_script_that_takes_a_workspace_resolves_it(self):
-        found = {}
-        for f in sorted([*(CORE / 'scripts').glob('*.py'), *(CORE.parent / 'modules').glob('*/scripts/*.py')]):
-            if not f.name.startswith('test_'):
-                for line in f.read_text(encoding='utf-8').splitlines():
-                    if re.search(r"add_argument\('(?:--)?ws'", line) and 'named_workspace' not in line:
-                        found.setdefault(f.name, []).append(line.strip())
-        self.assertEqual(found, {})
-
-
-class Setup(Case):
-    ANSWERS = {'storage': 'git'}
-
-    def test_setup_builds_no_workspace_inside_another(self):
-        self.assertIn('inside the workspace at', setup.not_new(self.ws / 'repos' / 'new', dict(self.ANSWERS)) or '')
-        self.assertIsNone(setup.not_new(self.top / 'dev' / 'new', dict(self.ANSWERS)))
-
-    def test_setup_builds_beside_another_tools_file(self):
-        self.plant(self.top / 'dev' / 'jobs')
-        self.assertIsNone(setup.not_new(self.top / 'dev' / 'jobs' / 'new', dict(self.ANSWERS)))
+    def test_a_workspace_that_moved_gets_its_own(self):
+        self.start(self.ws)
+        self.ws = self.ws.rename(self.lab.top / 'moved')
+        self.assertEqual(self.start(self.ws), '')
+        self.assertEqual(self.names(), self.ws)
 
 
 if __name__ == '__main__':

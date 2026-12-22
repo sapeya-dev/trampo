@@ -169,7 +169,7 @@ def main(argv):
     ws = None
     if '--ws' in argv:
         i = argv.index('--ws')
-        ws, argv = Path(common.named_workspace(argv[i + 1])), argv[:i] + argv[i + 2:]
+        ws, argv = Path(argv[i + 1]), argv[:i] + argv[i + 2:]
     if len(argv) != 3 or argv[0] != 'reserve':
         print(__doc__)
         return 2

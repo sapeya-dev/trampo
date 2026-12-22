@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -31,9 +32,6 @@ FILE_TOOLS = {'Write': 'file_path', 'Edit': 'file_path', 'MultiEdit': 'file_path
 SHELL_TOOL = re.compile(r'^(?i:bash|powershell)$|^(?:mcp__.*__)?ctx_(?:execute|execute_file|batch|batch_execute)$')
 DECLARES = re.compile(r'(?<!\w)TRAMPO_USER\s*=')
 DECLARED_FILES = ['trampo/user', 'trampo/areas', 'trampo/bound']
-KEPT_BY_HOOKS = r'trampo/(?:pinned|sittings|bound)(?:/[^\s;&|<>"\']*)?'
-TAKES_AWAY = ('rm', 'unlink', 'shred', 'mv')
-REMOVES_KEPT = re.compile(rf'(?<![\w-])(?:{"|".join(TAKES_AWAY)}|rmdir)\b[^;&|\n]*(?:{KEPT_BY_HOOKS}(?![\w.-])|\.config/trampo/?(?=[\s"\']|$))')
 GIT_CONFIG_FILES = [r'\.git/config', r'\.gitconfig', r'\.config/git/config']
 ASK_FILE = re.compile(r'state/ask/([\w.-]+)')
 HOOK_RECORD = r'state/(?:proof(?![\w-])\S*|p\S*[*?]\S*)'
@@ -119,28 +117,70 @@ def transcript_of(data):
         return ''
 
 
-def workspace_of(data):
-    return common.find_workspace(data.get('cwd') or os.getcwd(), data.get('session_id'))
+# with the longest wait of each hook these stay under its limit in hooks.json
+SECRET_SECONDS, GATE_SECONDS, PUSH_SECONDS, STOP_SECONDS = 2.5, 6.0, 4.0, 6.0
+MOST_WORKSPACES = 5
+CROWDED = (f'more than {MOST_WORKSPACES} folders above this call hold a workspace.yaml, too many to ask each in time, and leaving '
+           'one out could leave out the real workspace. A person removes the ones that do not belong: ')
 
 
-def ledger_home(ws, data):
-    """The workspace whose ledger this sitting files under: a nested one keeps none of its own."""
-    return common.find_workspace(ws, data.get('session_id')) or ws
+class OutOfTime(BaseException):
+    """No Exception, so that no check inside a workspace's turn takes it for a failure of its own and goes on."""
+
+
+def limited(seconds, call):
+    """`call()`, stopped by OutOfTime after `seconds`, also while it waits on a pipe or a program."""
+    def stop(*_):
+        raise OutOfTime()
+    before = signal.signal(signal.SIGALRM, stop)
+    try:
+        try:
+            # it fires again each second, or a check that waits once more while it cleans up would never end
+            signal.setitimer(signal.ITIMER_REAL, max(seconds, 0.05), 1)
+            return call()
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, before)
+
+
+def also_asked(ws, cwd, path=None):
+    """The workspaces besides `ws` with a say on work in `cwd` and on the file at `path`."""
+    bound = guarded(None, 'bound', lambda: common.bound_workspace(cwd))
+    found = [*common.workspaces_above(cwd, *([path] if path else [])), *([bound] if bound else [])]
+    others = {common.folder_id(w): w for w in found if not ws or common.folder_id(w) != common.folder_id(ws)}
+    # with neither key it is another tool's file of that name
+    return [w for w in list(others.values())[:MOST_WORKSPACES] if {'storage', 'approvers'} & set(common.readable_settings(w) or ())]
+
+
+def in_turn(seconds, ws, others, ask):
+    """The first answer `ask` gives for `ws`, then the others. One that fails or uses up its share of the time is passed over."""
+    if not others:
+        return ask(ws) if ws else None
+    turns = [*([ws] if ws and common.readable_settings(ws) is not None else []), *others]
+    ends = time.monotonic() + seconds
+    for n, w in enumerate(turns):
+        try:
+            said = limited((ends - time.monotonic()) / (len(turns) - n), lambda: ask(w))
+        except (Exception, OutOfTime) as e:
+            said, row = None, {'hook': 'workspace', 'skipped': str(w), 'error': type(e).__name__}
+            try:
+                limited(0.2, lambda: common.hook_log(w, row))
+            except (Exception, OutOfTime):
+                pass
+        if said:
+            return said
+    return None
 
 
 def subject_of(ws, sid):
     return next((e['subject'] for e in common.session_events(ws, sid) if e.get('subject')), '')
 
 
-RECORDED = set()
-
-
 def record(ws, session, **fields):
-    ws = common.find_workspace(ws, session) or ws
     here = common.active(ws, session)
-    said = (str(ws), *(fields.get(k) for k in ('gate', 'key', 'msg_sha', 'ref')))
-    if here and said not in RECORDED:
-        RECORDED.add(said)
+    if here:
         common.append(ws, here[0], {'ev': 'approve', **fields})
 
 
@@ -160,14 +200,13 @@ def ask(ws, data, gate, key, text, **fields):
 
 
 def declared_why(cmd, path):
-    said = ('who is at the keyboard, which folders are working areas, where each sitting\'s transcript is and which workspace a '
-            f'sitting or a worker belongs to are declared by a person or the runtime, in {common.config_dir()}: the assistant '
-            'never writes them. Ask the person to do it')
+    said = ('who is at the keyboard, which folders are working areas and where each sitting\'s transcript is are declared by a '
+            f'person or the runtime, in {common.config_dir()}: the assistant never writes them. Ask the person to do it')
     if path and inside(path, common.config_dir()):
         return said
     if cmd and (DECLARES.search(shellread.live(cmd)) or shellread.shell_write(cmd, DECLARED_FILES)
                 or shellread.shell_write(cmd, [str(common.config_dir() / n) for n in ('user', 'areas')])
-                or shellread.shell_write(cmd, [KEPT_BY_HOOKS], raw=True) or REMOVES_KEPT.search(shellread.live(cmd))):
+                or shellread.shell_write(cmd, [r'trampo/pinned(?:/[^\s;&|<>"\']*)?'], raw=True)):
         return said
     if cmd and (shellread.sets_git_name(cmd) or shellread.shell_write(cmd, GIT_CONFIG_FILES, raw=True)):
         return ('who is at the keyboard is the git user name, declared by a person: the assistant never changes it, in the '
@@ -357,16 +396,6 @@ def written_controls(ws, cmd):
     return labels, None
 
 
-def takes_away(ws, cmd, cwd):
-    """Whether the command removes or moves away the workspace's own workspace.yaml, without which no hook finds it."""
-    own = common.folder_id(ws / 'workspace.yaml')
-    for _, toks in shellread.run(cmd):
-        at = next((i for i, t in enumerate(toks) if t.rsplit('/', 1)[-1] in TAKES_AWAY), len(toks))
-        if any(common.folder_id(os.path.join(cwd, os.path.expanduser(t))) == own for t in toks[at + 1:]):
-            return True
-    return False
-
-
 FOLDER_HINT = ' (with its slash, or the path of the file: the folder\'s word alone does not count)'
 
 
@@ -380,8 +409,6 @@ def control_why(ws, data, cmd, path):
         if why:
             return why
         label = next(iter(labels), None)
-        if not label and takes_away(ws, cmd, data.get('cwd') or str(ws)):
-            label = 'workspace.yaml'
     if not label:
         return None
     if approval.skill_problem(label):
@@ -440,7 +467,6 @@ def team_copy_why(ws, data, cmd, path, cwd):
 
 
 def subject_of_active(ws, data):
-    ws = ledger_home(ws, data)
     here = common.active(ws, data.get('session_id'))
     return subject_of(ws, here[0]) if here else None
 
@@ -590,8 +616,6 @@ def adopt_why(ws, data, cmd):
         if at is None:
             continue
         said = 'recording an approval for a commit already made'
-        named = common.folder_id(os.path.join(data.get('cwd') or str(ws), os.path.expanduser(toks[at + 2]))) if len(toks) > at + 2 else None
-        ws = next((w for w in common.workspaces(data.get('cwd') or str(ws), data.get('session_id')) if common.folder_id(w) == named), ws)
         key = (toks[at + 3] if len(toks) > at + 3 else '').lower()
         ok, full = common.git(ws, 'rev-parse', '--verify', '--quiet', f'{key}^{{commit}}') if re.fullmatch(r'[0-9a-f]{7,64}', key) else (False, '')
         if not ok:
@@ -600,18 +624,17 @@ def adopt_why(ws, data, cmd):
         full = full.strip()
         if not prepush.control_changes(ws, full):
             return f'{said}: commit {key} changes no control file, so it needs no approval'
-        home = ledger_home(ws, data)
-        here = common.active(home, data.get('session_id'))
+        here = common.active(ws, data.get('session_id'))
         if not here:
             return f'{said}: no session is open here, so there is nothing to tie the yes to. Open a session first'
-        if any(e.get('gate') == prepush.ADOPTED and e.get('commit') == full for e in common.session_events(home, here[0])):
+        if any(e.get('gate') == prepush.ADOPTED and e.get('commit') == full for e in common.session_events(ws, here[0])):
             continue
         why, by, via, _, proof = approval.decide(ws, key, transcript_of(data))
         if why or via != 'typed':
             return (f'{said} is an approval, so it needs the approver\'s own typed yes naming the commit, for example '
                     f'"Yes, I approve commit {key}". Show them what the commit changes first (git show {key}).\n'
                     + (why or 'A reply through the bridge does not count for this'))
-        common.append(home, here[0], {'ev': 'approve', 'gate': prepush.ADOPTED, 'by': by, 'via': via, 'key': key, 'commit': full,
+        common.append(ws, here[0], {'ev': 'approve', 'gate': prepush.ADOPTED, 'by': by, 'via': via, 'key': key, 'commit': full,
                                     'sitting': data.get('session_id'), **proof})
     return None
 
@@ -667,16 +690,15 @@ def gated_why(ws, cfg, data, cmd):
         args = next((toks for text, toks in parts if pattern.search(text) or pattern.search(slot_call(toks) or '')), None)
         if not args:
             continue
-        home = ledger_home(ws, data)
-        here = common.active(home, data.get('session_id'))
+        here = common.active(ws, data.get('session_id'))
         if not here:
             return (f'"{gate}" is a gated action and no session is open here, so there is nothing to tie a yes to: open a '
                     'session first (event.py open --kind <kind> --subject <subject>)')
         sid, kind = here
-        subject = subject_of(home, sid)
+        subject = subject_of(ws, sid)
         g = approval.granted(ws, gate, kind, sid, data.get('cwd') or str(ws), args, cfg)
         if g:
-            common.append(home, sid, {'ev': 'approve', 'gate': gate, 'by': 'grant', 'via': 'grant', 'subject': subject,
+            common.append(ws, sid, {'ev': 'approve', 'gate': gate, 'by': 'grant', 'via': 'grant', 'subject': subject,
                                     'ref': shown(g['title'], 100)})
             continue
         if not approval.names(' '.join(args), subject):
@@ -767,7 +789,7 @@ def outside_why(ws, cfg, data, path):
     if cfg.get('outside') != 'ask-first' or not path:
         return None
     trees = [b['worktree'] for b in common.bindings() if os.path.realpath(b['workspace']) == os.path.realpath(ws)]
-    if any(inside(path, top) for top in (ws, *temp_dirs(), *areas(), *trees, ledger_home(ws, data) / 'sessions')):
+    if any(inside(path, top) for top in (ws, *temp_dirs(), *areas(), *trees)):
         return None
     name, said = Path(path).name, len(approval.typed(transcript_of(data)))
     gate = next((g for g, pattern in gate_patterns(cfg) if pattern.search(str(path))), 'outside the workspace')
@@ -1439,16 +1461,17 @@ def secret_why(data, cwd):
     what = secret_what(tool, given, cwd)
     if not what:
         return None
-    ws = common.find_workspace(cwd, data.get('session_id'))
-    asked = common.workspaces(cwd, data.get('session_id')) if ws else []
-    modes = [guarded(w, 'secret-read', lambda w=w: hook_mode(w, 'secret-read')) or 'block' for w in asked] or ['block']
-    mode = next(m for m in ('block', 'log', 'off') if m in modes)
-    if ws and mode != 'off':
-        common.hook_log(ws, {'hook': 'secret-read', 'tool': tool, 'session': data.get('session_id'), 'what': what,
-                             'blocked': mode == 'block'})
+
+    def blocks(w):
+        mode = hook_mode(w, 'secret-read')
+        if mode != 'off':
+            common.hook_log(w, {'hook': 'secret-read', 'tool': tool, 'session': data.get('session_id'), 'what': what,
+                                'blocked': mode == 'block'})
+        return mode == 'block'
+    ws = common.find_workspace(cwd)
     return (f'this call would print {what} into the transcript: read one named non-secret key instead (jq \'.<key>\' <file>, '
             f'grep \'^<NAME>=\' <file>), or pipe that one command into python3 -B {MASK} as the last stage, with no '
-            '{ } group in front and nothing after') if mode == 'block' else None
+            '{ } group in front and nothing after') if not ws or in_turn(SECRET_SECONDS, ws, also_asked(ws, cwd), blocks) else None
 
 
 PENDING = []
@@ -1458,8 +1481,9 @@ def gate(data):
     """gate_why, then the push check for a command it let through, so the check never delays a refusal or a later check."""
     PENDING.clear()
     why = gate_why(data)
-    if not why:
-        why = next(filter(None, (push_check(*p) for p in PENDING)), None)
+    if not why and PENDING:
+        (ws, *call), others = PENDING[0], [p[0] for p in PENDING[1:]]
+        why = in_turn(PUSH_SECONDS, ws, others, lambda w: push_check(w, *call))
     PENDING.clear()
     return why
 
@@ -1469,15 +1493,14 @@ def push_check(ws, data, cmd, cwd):
     block` or `card-check: block`. An error while checking a push refuses it under block and is logged under log."""
     pushing = False
     try:
-        home = ledger_home(ws, data)
-        here = common.active(home, data.get('session_id'))
-        subject = here and here[1] in (None, 'card') and subject_of(home, here[0])
+        here = common.active(ws, data.get('session_id'))
+        subject = here and here[1] in (None, 'card') and subject_of(ws, here[0])
         if subject and re.search(r'(?<![\w-])push(?![\w-])', cmd or ''):
             pushing = True
             mode = common.hook_mode(ws, 'push-proof', 'log')
-            refused = pushcheck.run(home, subject, cmd, cwd, mode=mode)
+            refused = pushcheck.run(ws, subject, cmd, cwd, mode=mode)
             return ' '.join(refused) if refused else None
-    except Exception as e:
+    except (Exception, OutOfTime) as e:
         common.hook_log(ws, {'hook': 'push-check', 'error': type(e).__name__})
         if pushing and 'block' in (_mode_or_block(ws, 'push-proof'), _mode_or_block(ws, 'card-check')):
             return f'the push check failed with {type(e).__name__}, so this push is refused until it runs: tell the person'
@@ -1526,28 +1549,48 @@ def gate_why(data):
     """Why this tool call must not run yet, or None."""
     tool, given = str(data.get('tool_name') or ''), data.get('tool_input') or {}
     cwd = data.get('cwd') or os.getcwd()
+    PENDING.clear()
     here = lambda: common.find_workspace(cwd)
+    cmd, raw = shell_text(tool, given), file_tool_path(tool, given)
+    path = normal_path(raw, cwd) if raw else None
+    above = guarded(None, 'above', lambda: common.workspaces_above(cwd, *([path] if path else []))) or []
+    if len(above) > MOST_WORKSPACES:
+        return CROWDED + ', '.join(shown(str(w), 200) for w in above[:MOST_WORKSPACES]) + ', ...'
     why = guarded(here, 'secret_why', lambda: secret_why(data, cwd))
     if why:
         return why
-    cmd, raw = shell_text(tool, given), file_tool_path(tool, given)
     if not cmd and not raw:
         return None
-    path = normal_path(raw, cwd) if raw else None
     unreadable = ('this file tool names a path that does not read as one file on this machine (another host, an encoded slash, '
                   'a list or a number): write to a path spelled out in full') if raw and not path else None
     why = first(here, [('read_only_why', lambda: read_only_why(cmd, raw, path)), ('declared_why', lambda: declared_why(cmd, path))])
     if why:
         return why
-    PENDING.clear()
-    RECORDED.clear()
-    session, near = data.get('session_id'), Path(path).parent if path else None
-    common.remember_workspaces(session, common.workspaces(cwd) or common.workspaces(cwd, near=near))
-    every, known = common.workspaces(cwd, session, near), common.sitting_workspaces(session)
+    ws = (guarded(None, 'lookup', here) or (path and guarded(None, 'lookup', lambda: common.find_workspace(Path(path).parent)))
+          or guarded(None, 'lookup', lambda: common.bound_workspace(cwd)))
+    away = None
+    try:
+        away = None if ws else common.sitting_workspace(data.get('session_id'))
+        ws = common.sitting_workspace(data.get('session_id'), ws) if ws else away
+    except (OSError, ValueError):
+        pass
     runtime = ('transcripts_why', lambda: transcripts_why(cmd, path, cwd, data))
-    if not every:
-        return first(None, [('worker_reach_why', lambda: worker_reach_why(None, data, path)), ('unreadable', lambda: unreadable), runtime])
-    ws = every[0]
+    # reached through a link: the call is in its folder after all
+    away = away and common.folder_id(away) not in map(common.folder_id, above)
+    others = also_asked(ws, cwd, path)
+
+    def ask(w):
+        why = answer_of(w, data, cmd, path, cwd, unreadable, away and w == ws)
+        return why and (why if w == ws else f'{w} is a workspace with a say on this call too, and it answers: {why}')
+    if ws or others:
+        return in_turn(GATE_SECONDS, ws, others, ask)
+    return first(None, [('worker_reach_why', lambda: worker_reach_why(None, data, path)), ('unreadable', lambda: unreadable), runtime])
+
+
+def answer_of(ws, data, cmd, path, cwd, unreadable, away):
+    """Why one workspace holds this call back, or None. `away`: neither the call's folder nor its file is in it."""
+    tool = str(data.get('tool_name') or '')
+    runtime = ('transcripts_why', lambda: transcripts_why(cmd, path, cwd, data))
     guarded(ws, 'filed', lambda: filed(ws, data.get('session_id')))
     guarded(ws, 'gated', lambda: gated(ws, data.get('session_id')))
     try:
@@ -1559,19 +1602,6 @@ def gate_why(data):
     reach = guarded(ws, 'worker_reach_why', lambda: worker_reach_why(ws, data, path))
     if reach:
         return reach
-    here = set(map(common.folder_id, common.workspaces(cwd, near=near)))
-    # the sitting's own first: a hook that runs out of time on planted ones has then asked the real one
-    order = sorted(every, key=lambda w: known.index(w) if w in known else len(known))
-    return first(ws, [(f'gate of {w.name}', lambda w=w: answer_of(w, data, cmd, path, cwd, unreadable, common.folder_id(w) not in here))
-                      for w in order])
-
-
-def answer_of(ws, data, cmd, path, cwd, unreadable, away):
-    """Why one workspace holds this call back, or None. `away`: neither the call's folder nor its file is in it."""
-    tool = str(data.get('tool_name') or '')
-    # runs, proposals and reviews live where the records are, so only that workspace can judge a command about one
-    keeps = common.folder_id(ledger_home(ws, data)) == common.folder_id(ws)
-    runtime = ('transcripts_why', lambda: transcripts_why(cmd, path, cwd, data))
     cfg = approval.approved_config(ws)
     PENDING.append((ws, data, cmd, cwd))
     try:
@@ -1611,15 +1641,15 @@ def answer_of(ws, data, cmd, path, cwd, unreadable, away):
         ('ledger_why', lambda: ledger_why(ws, cmd, path)),
         runtime,
         ('stub_why', lambda: stub_why(ws, cmd, path, cwd)),
-        ('spawn_why', lambda: keeps and cmd and spawn_why(cmd, ws, cwd)),
+        ('spawn_why', lambda: cmd and spawn_why(cmd, ws, cwd)),
         ('push_bypass', lambda: cmd and shellread.push_bypass(cmd) and PUSH_BYPASS),
         ('piped_push', lambda: cmd and shellread.piped_push(cmd) and PIPED_PUSH),
         ('control_why', lambda: control_why(ws, data, cmd, path)),
         team_copy,
-        ('journal_why', lambda: keeps and cmd and journal_why(ws, data, cmd)),
+        ('journal_why', lambda: cmd and journal_why(ws, data, cmd)),
         ('adopt_why', lambda: cmd and adopt_why(ws, data, cmd)),
-        ('skip_close_why', lambda: keeps and cmd and skip_close_why(ws, data, cmd)),
-        ('review_yes_why', lambda: keeps and cmd and review_yes_why(ws, data, cmd)),
+        ('skip_close_why', lambda: cmd and skip_close_why(ws, data, cmd)),
+        ('review_yes_why', lambda: cmd and review_yes_why(ws, data, cmd)),
         gated_action,
         ('outside_why', lambda: outside_why(ws, cfg, data, path)),
     ])
@@ -1763,11 +1793,21 @@ def worker_stopped(data):
     if not run.ITEM_ID.fullmatch(item):
         return
     cwd = data.get('cwd') or os.getcwd()
-    ws = next(iter(common.workspaces(cwd, data.get('session_id'))), None)
-    if ws:
+    ws = (guarded(None, 'lookup', lambda: common.find_workspace(cwd)) or common.bound_workspace(cwd)
+          or common.sitting_workspace(data.get('session_id')))
+
+    def marked(ws):
         mark = common.state_dir(ws) / f'worker-stop.{item}'
         mark.parent.mkdir(parents=True, exist_ok=True)
         mark.write_text(json.dumps({'at': run.now_stamp(), 'session': str(data.get('session_id') or '')}), encoding='utf-8')
+    in_turn(STOP_SECONDS, ws, also_asked(ws, cwd), marked)
+
+
+def asked_in_folder(data, seconds, ask):
+    """`in_turn` for a hook with no call to judge, only the session's folder."""
+    cwd = data.get('cwd') or os.getcwd()
+    ws = guarded(None, 'lookup', lambda: common.find_workspace(cwd))
+    return in_turn(seconds, ws, also_asked(ws, cwd), ask)
 
 
 def sync_gate(data):
@@ -1779,8 +1819,7 @@ def sync_gate(data):
         pass
     if data.get('stop_hook_active'):
         return None
-    asked = (guarded(ws, 'sync-gate', lambda ws=ws: unshared(ws, data)) for ws in common.folder_workspaces(data.get('cwd') or os.getcwd(), data.get('session_id')))
-    return next(filter(None, asked), None)
+    return asked_in_folder(data, 2 * STOP_SECONDS, lambda ws: unshared(ws, data))
 
 
 def unshared(ws, data):
@@ -1837,33 +1876,39 @@ def _git_main_dir(ws):
     return common_dir
 
 
+def install_hooks(ws, data):
+    """Puts git's own hooks in place for this workspace, and returns what to say of it."""
+    import prepush
+    held = prepush.held_by(ws)
+    if held:
+        return [f'Trampo: the push check of this repository stays the one of {held}, and none was installed for {ws}. Tell the person.']
+    # the runtime's own word for where its transcripts are, not a variable a later command could set
+    given = data.get('transcript_path')
+    named = isinstance(given, str) and os.path.isabs(given) and given.endswith('.jsonl')
+    kept = []
+    prepush.install(ws, Path(given).parent.parent if named else None, kept=kept)
+    return [f'Trampo: {prepush.kept_note(prepush.hooks_dir(ws), kept)}. Tell the person.'] if kept else []
+
+
 def start(data):
     """SessionStart, storage: git: say what the last sync set aside, keep git's own hooks installed, and bring the
     checkout level with origin in the background so the session never waits on a fetch."""
-    told = (guarded(ws, 'start', lambda ws=ws: start_in(ws, data)) for ws in common.folder_workspaces(data.get('cwd') or os.getcwd(), data.get('session_id')))
-    said = '\n'.join(filter(None, told))
-    return {'say': said} if said else None
+    cwd = data.get('cwd') or os.getcwd()
+    ws = common.find_workspace(cwd)
+    said = []
 
-
-def start_in(ws, data):
-    """What the session start does and says for one workspace."""
-    if common.storage_of(ws) != 'git':
-        return None
+    def put(w):
+        if common.storage_of(w) == 'git' and _git_main_dir(w):
+            try:
+                said.extend(install_hooks(w, data))
+            except Exception as e:
+                said.append(f'Trampo: the git hooks could not be installed ({e}); pushes from here are not checked. Tell the person.')
+    in_turn(STOP_SECONDS, ws, also_asked(ws, cwd), put)
+    if not ws or common.storage_of(ws) != 'git':
+        return {'say': '\n'.join(said)} if said else None
     common_dir = _git_main_dir(ws)
     if not common_dir:
-        return None
-    said = []
-    try:
-        import prepush
-        # the runtime's own word for where its transcripts are, not a variable a later command could set
-        given = data.get('transcript_path')
-        named = isinstance(given, str) and os.path.isabs(given) and given.endswith('.jsonl')
-        kept = []
-        prepush.install(ws, Path(given).parent.parent if named else None, kept=kept)
-        if kept:
-            said.append(f'Trampo: {prepush.kept_note(prepush.hooks_dir(ws), kept)}. Tell the person.')
-    except Exception as e:
-        said.append(f'Trampo: the git hooks could not be installed ({e}); pushes from here are not checked. Tell the person.')
+        return {'say': '\n'.join(said)} if said else None
     stranded = Path(common_dir) / 'trampo-sync-stranded.txt'
     rows = stranded.read_text(encoding='utf-8', errors='replace').splitlines() if stranded.is_file() else []
     if rows:
@@ -1873,7 +1918,7 @@ def start_in(ws, data):
     # a spawned worker does not sync: whoever spawned it does
     if not spawned(data) and hook_mode(ws, 'session-sync') != 'off':
         detach([sys.executable, '-B', str(SYNC_SCRIPT), str(ws), '--session'], Path(common_dir) / 'trampo-session-sync.log')
-    return '\n'.join(said)
+    return {'say': '\n'.join(said)} if said else None
 
 
 # How a transcript line says where its prompt came from. Anything else typed at the keyboard is a person's.
@@ -1958,8 +2003,13 @@ def touch(data):
     gives it a cause. Counted here because a count typed at the close is a count forgotten. It never blocks a prompt.
     What this event prints is added to what the assistant reads, so it prints one thing only: that a sitting has no
     record yet, until it has had one."""
-    ws = workspace_of(data)
+    cwd = data.get('cwd') or os.getcwd()
+    ws = common.find_workspace(cwd)
     here = ws and common.active(ws, data.get('session_id'))
+    if not here:
+        # its record may be in a workspace around this one
+        ws = next((w for w in also_asked(ws, cwd) if guarded(None, 'touch', lambda: common.active(w, data.get('session_id')))), ws)
+        here = ws and common.active(ws, data.get('session_id'))
     if not here:
         had = ws and (common.state_dir(ws) / ('filed.' + re.sub(r'[^\w-]', '', str(data.get('session_id'))))).exists()
         return {'say': NO_RECORD} if ws and not had else None
@@ -2071,8 +2121,11 @@ def needs_you(data):
     """Stop: a "Needs you" item phrased as a bare question, a long answer that asks late with no "Needs you" block
     second, or any controller (kind run) turn with no block, is sent back once. A rule read at the
     start does not reach the turn, hundreds later, where the answer is written; this does. It reads shapes, not meaning."""
-    ws = workspace_of(data)
-    mode = hook_mode(ws, 'needs-you') if ws else 'off'
+    return asked_in_folder(data, STOP_SECONDS, lambda ws: needs_you_in(ws, data))
+
+
+def needs_you_in(ws, data):
+    mode = hook_mode(ws, 'needs-you')
     text = last_text(data) if mode != 'off' else ''
     block, late = needs_you_block(text), late_ask(text)
     missing = not block and not late and bool(text.strip()) and (common.active(ws, data.get('session_id')) or (0, None))[1] == 'run'
@@ -2124,10 +2177,9 @@ def gate_rules(text):
 def index(data):
     """SessionStart, also after a clear and a compaction: say where memory routes and what the gates are. Sessions
     skip the files that hold them, so they are said; both are cut from the live files, so no second copy can drift."""
-    ws = workspace_of(data)
+    ws = common.find_workspace(data.get('cwd') or os.getcwd())
     if not ws:
         return None
-    common.remember_workspaces(data.get('session_id'), common.workspaces(data.get('cwd') or os.getcwd()))
 
     def read(rel):
         f = common.real(ws, rel)
@@ -2159,12 +2211,16 @@ def post_tool(data):
     """After a tool call: record a change to the card's QA report that the call made, as the helper's when the call ran inside
     one. The report's content is what is compared, so how the call spelled its write does not matter."""
     cwd = data.get('cwd') or os.getcwd()
-    ws = next(iter(common.workspaces(cwd, data.get('session_id'))), None)
-    if ws and data.get('tool_use_id'):
+    if not data.get('tool_use_id'):
+        return None
+    ws = guarded(None, 'lookup', lambda: common.find_workspace(cwd)) or common.bound_workspace(cwd)
+
+    def noted(ws):
         try:
             event.qa_after(ws, data['tool_use_id'], data.get('agent_id'), data.get('session_id'))
         except Exception as e:
             common.hook_log(ws, {'hook': 'qa-after', 'error': type(e).__name__})
+    in_turn(STOP_SECONDS, ws, also_asked(ws, cwd), noted)
     return None
 
 

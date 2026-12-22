@@ -2385,7 +2385,7 @@ def new(ws, name, kind):
 
 def main(argv=None):
     p = argparse.ArgumentParser(prog='agent.py')
-    p.add_argument('--ws', type=common.named_workspace, default='.')
+    p.add_argument('--ws', default='.')
     p.add_argument('verb', choices=('run', 'new', 'tick', 'monitor', 'release', 'review', 'reviewed', 'not-reviewed', 'wait', 'close-watch',
                                     'handover', 'pause', 'resume', 'last', 'questions', 'recover', 'estimate', 'let-go', *JUDGING))
     p.add_argument('name')

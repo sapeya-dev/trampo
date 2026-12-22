@@ -91,7 +91,7 @@ class TheTestListsEveryCheck(unittest.TestCase):
         names += re.findall(r"guarded\([^,]+,\s*'(\w+)'", order)
         before = {n for n in names if order.index(f"'{n}'") < order.index("'gated_why'")}
         # these give no verdict that a raise could hide, or are the gate's own inputs
-        before -= {'unreadable'}
+        before -= {'unreadable', 'above', 'lookup'}
         self.assertEqual(before - set(BEFORE_GATED) - set(SHELLREAD), set())
 
 

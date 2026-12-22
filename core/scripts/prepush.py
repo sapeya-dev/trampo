@@ -13,6 +13,7 @@ and the approver is one the team's copy named before this push. A memory entry t
 date and re-check line. A person who must push past it uses git's own switch; the assistant's sessions are stopped
 from that by the gate hook, and docs/decisions.md says what stands behind both.
 """
+import ast
 import os
 import re
 import json
@@ -473,6 +474,24 @@ def install(ws, transcripts=None, kept=None):
             hook.write_text(body, encoding='utf-8')
         hook.chmod(hook.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     return hooks_dir(ws) / 'pre-push'
+
+
+RUNS_FOR = re.compile(r"""^sys\.exit\(prepush\.main\(\['run', ('[^\n]*'|"[^\n]*"), \*sys\.argv""", re.M)
+
+
+def held_by(ws):
+    """Another workspace whose push check is in place in this repository and stays there, or None."""
+    try:
+        named = RUNS_FOR.search((hooks_dir(ws) / 'pre-push').read_text(encoding='utf-8', errors='replace'))
+    except OSError:
+        return None
+    held = Path(ast.literal_eval(named[1])) if named else None
+    if not held or not (held / 'workspace.yaml').is_file() or os.path.samefile(held, ws):
+        return None
+    dot = Path(ws) / '.git'
+    # the push check reads the workspace.yaml at the top of the team's copy, and a planted folder is never that one
+    top = dot.is_dir() and not dot.is_symlink()
+    return None if top and at(ws, common.team_ref(ws), 'workspace.yaml') else held
 
 
 def ours(ws):

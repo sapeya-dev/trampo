@@ -365,7 +365,7 @@ def unreadable(ws, name, item, error, now):
 def main(argv=None):
     import argparse
     p = argparse.ArgumentParser(prog='release_gate.py')
-    p.add_argument('--ws', type=common.named_workspace, default='.')
+    p.add_argument('--ws', default='.')
     sub = p.add_subparsers(dest='verb', required=True)
     a = sub.add_parser('sign', help="a person's release signature on a commit the team's remote holds")
     a.add_argument('item')
