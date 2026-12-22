@@ -388,7 +388,7 @@ def share(ws, now=None):
         return 'The share command is a person\'s: it is not run from a worker or an agent.', 1
     unless = 'you submit it yourself.' if endpoint(ws) else (
         'you open the link below, which already hands the text to that site, or submit it yourself.\n\nTelemetry stays off: no '
-        'setting was changed, and nothing waits to be sent. The file holds no team id.')
+        'setting was changed, and this export is not queued. The file holds no team id.')
     text = json.dumps(share_doc(ws, now), indent=2)
     path = sent_dir(ws) / f"share-{datetime.fromtimestamp(now, timezone.utc):%Y-%m-%d}.json"
     path.parent.mkdir(parents=True, exist_ok=True)

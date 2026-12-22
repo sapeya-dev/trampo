@@ -652,7 +652,7 @@ class Share(Case):
                 _, said = self.share()
                 self.assertTrue(said.startswith(self.exported()[0][0].read_text()))
                 for words in ('Written to reports/telemetry-sent/share-2026-12-09.json', 'Nothing has been sent', 'Telemetry stays off',
-                              'no team id', 'unless you open the link below', f'{telemetry.ISSUES}?', 'paste this text'):
+                              'not queued', 'no team id', 'unless you open the link below', f'{telemetry.ISSUES}?', 'paste this text'):
                     self.assertIn(words, said)
 
     def test_with_telemetry_on_the_words_are_as_before(self):

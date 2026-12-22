@@ -91,14 +91,15 @@ Each deletes what waits to be sent and the team id.
 
 ## The measures export, shared by a person
 
-`python3 -B core/scripts/telemetry.py . share` works the same with telemetry on or off. It writes the export to `reports/telemetry-sent/share-<date>.json`, prints it in full, and prints a
-prefilled issue link for the public repository and the same text to paste. It makes no network call and nothing is sent
-unless the person opens the link or pastes the text and submits it. A worker or an agent cannot run it. It reads the last 28 days.
+`python3 -B core/scripts/telemetry.py . share` works the same with telemetry on or off. It writes the export to
+`reports/telemetry-sent/share-<date>.json`, prints it in full, and prints a prefilled issue link for the public
+repository and the same text to paste. It makes no network call and nothing is sent unless the person opens the link or
+pastes the text and submits it. A worker or an agent cannot run it. It reads the last 28 days.
 
 With telemetry off, however it was turned off, that one file is all it writes: no setting changes, no team id is made,
-nothing waits to be sent, and it runs again only when a person runs it. The export is the one a team with telemetry on
-gets. It never holds a team id, on or off, and nothing stands in its place. Opening the prefilled link already hands the
-text to the site, before the issue is submitted, and a submitted issue shows the account that posted it.
+the export is not queued to be sent, and it runs again only when a person runs it. The export is the one a team with
+telemetry on gets. It never holds a team id, on or off, and nothing stands in its place. Opening the prefilled link
+already hands the text to the site, before the issue is submitted, and a submitted issue shows the account that posted it.
 
 | Field | What it is | Why |
 | --- | --- | --- |
