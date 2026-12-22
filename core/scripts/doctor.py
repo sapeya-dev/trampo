@@ -473,12 +473,11 @@ def check_unshared(ws):
         out.append(f"origin has no {branch} branch as this checkout last fetched it: nothing this workspace holds is shared, control "
                    'files are read from this copy, and the first push of the branch is not checked. Run sync.py to share it, or '
                    'fetch if it was shared from another machine')
-    ok, roots = common.git(ws, 'rev-list', '--max-parents=0', 'HEAD')
-    if not ok or len(roots.split()) != 1:
+    ok, root = common.git(ws, 'rev-list', '--first-parent', '--max-parents=0', 'HEAD')
+    if not ok or not root:
         return out
     import approval
     import prepush  # here, not at the top: prepush imports this file
-    root = roots.split()[0]
     try:
         said = prepush.problems(ws, root, 'HEAD')
     except Exception:

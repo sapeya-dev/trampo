@@ -23,6 +23,17 @@ RUNS_INSIDE = re.compile(r'\$\(|`|--pre\b|--open-files-in-pager|\s-O')
 SEARCH = re.compile(r'^\s*(?:\w+=\S*\s+)*(?:\S*/)?(?:grep|egrep|fgrep|rg|git\s+(?:grep|log))\b')
 
 
+CONTINUED = re.compile(r'(?<!\\)((?:\\\\)*)\\\n')
+# what can make bash keep two lines apart that joined() joins
+CONFUSES = re.compile(r'[\'"#`$]|<<|[^\S \t\n]')
+
+
+def joined(text):
+    """The text with each line that ends in an odd number of backslashes joined to the next. It knows no quotes, comments
+    or heredocs, so it is exact only when CONFUSES finds nothing in it."""
+    return CONTINUED.sub(r'\1', text)
+
+
 def quoted(text, backticks=True):
     """([whether each character is quoted or escaped], whether the text ends inside a quote), by bash's rules: a backslash
     outside single quotes takes the next character, '...' takes everything to the next ', $'...' and "..." let a

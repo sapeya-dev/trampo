@@ -175,6 +175,31 @@ name does not say its effect is made strong by listing its name under `strong_ga
   line counts as used. So a push from a shallow clone is refused until `git fetch --unshallow origin` has run. The
   text of the change is not bound to the yes; the branch rule on the code host is what stands behind that.
 
+  Every commit of a push answers for the control files it changes. That is an edit, a deletion, a rename (both names), a
+  file mode, and a link or a submodule in a file's place. A commit with no parent answers for every control file it
+  holds. The name counts in any letter case and with any characters in it. A file, a link or a submodule in place of
+  `slots/` or another control folder needs that folder's yes. One in place of a folder above control files (`.claude`,
+  `memory`) has no name a yes can carry, so an approver approves that commit by name.
+
+  What the team reads now in a control file gives way only to a version whose own commit had the team's last change to
+  that file in its history. A yes given on a branch that had not taken that change in does not stand against it, whatever
+  its date. Any other version gives way in a merge to a later one, to the team's, or to the one git takes by itself
+  because the other side reads as it did where the two split. So a merge that brings in approved changes asks nothing, and
+  neither does a conflict settled with the team's version, also when the team changes the file again before the push. Any
+  other merge answers for the file. It gets an `Approved-by:` line, or an approver approves it by name. When the team
+  changed the file after the yes, the refusal names the file and spells out that yes, which covers the one commit. A
+  forced push that leaves out the team's own change to a control file is refused.
+
+  Every refusal for a control file says what opens the push. When the team's last commit is not in the push, that is
+  merging the team branch. When it is, and the version was still written without the team's change, the refusal names the
+  merge that brought the version in, or each one when it takes several, with the yes for it. The gate hook records a yes
+  for any commit the push check names, judged by the same code against the team branch as last fetched. When it says that
+  such a commit needs no approval, fetch the team branch and type the yes again.
+
+  Two merges are asked about although git makes them without a conflict: one that combines both sides' lines into a text
+  neither had, and one that would drop a change of the team's that git does not see. Git compares the files at the split
+  and now, so it misses a change the team made and took back, made on both sides, or chose in a merge with a yes.
+
   A merge yes is used once for each review it names, by the message's hash or the reply's id, whatever time its record
   carries: a merge does not read the transcript, so the time proves nothing there. The same words typed again are no new
   yes for that review. A record with an invented hash, or with its hash removed, still opens a merge.
@@ -249,6 +274,16 @@ after it still run. The one check that refuses when unsure is git's pre-push hoo
 A hook reads typed text and the session's own records. It stops an assistant that lost track of a rule; it does not
 stop one that is trying. Known ways past, all confirmed on the system these hooks were ported from:
 
+- A shell command with a line that ends in a backslash is read both ways: as written, then, when that lets it through, with
+  each such line joined to the next. The second reading knows no quotes, comments or heredocs, and it can only add a
+  refusal. It may refuse text bash keeps on two lines, such as a quoted note that names a control file. One case passes
+  that the text as written refuses: a gated command with its item on the next line (`./send.sh \` and then the item), when
+  the item has its yes and the command holds no quote, `#`, backtick, `$`, `<<` or unusual space. PowerShell text and
+  code in another language are read only as written.
+  What the one-line form of a command gets past a check, its split form may too: some checks miss a command in a group, a
+  loop or a function, such as `{ claude --bg x; }`. A command after a comment that ends in a backslash is missed by the
+  `secret-read` check. A second reading that is not done 10 seconds into the hook is dropped, so a very long command
+  that only this reading would refuse goes through.
 - A hook that reads a command is passed by rewording it: quoting, a variable, a wrapper script, a function, command
   substitution, a tool the wiring does not list.
 - The stop hook sees files written with a file tool, the session's own ledger, and changed files that one of the
