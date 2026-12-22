@@ -146,7 +146,9 @@ What a person still does with unattended agents:
 - **What a worker hands over.** A worker writes no outward state. It leaves a `Commit:` line in its report, its proof
   in `sessions/<item>/proof.md` and a question in `sessions/<item>/ask.md`; the controller (`run.py publish`) or the
   agent's tick shares, deploys to the test environment while holding its one lock, posts and asks, and writes what it
-  did to `sessions/<item>/outward.md`. Its work area, in `sessions/<item>/area.md`, is claimed before it edits.
+  did to `sessions/<item>/outward.md`. Only a proof whose last line is `Status: final` is posted, and
+  it moves the item to ready only when it was handed over with the newest shared commit, or after it. Its work area, in
+  `sessions/<item>/area.md`, is claimed before it edits, and the call that claims it sends nothing out.
 - **Claims.** A worker's work area, its port block and the test environment's lock are files in
   `sessions/agents/claims/`, shared like the other records: the one shared first holds, so two machines never hold one.
   The lock also has a file per environment on the machine, taken first, so two workspaces on one machine never deploy

@@ -8,8 +8,9 @@
                                                 check the item may start, bind its worktree, write its sandbox
                                                 settings, print the command that starts its worker
   run.py --ws W --run R publish ITEM            every outward act from the files the item's worker left: share its commit,
-                                                deploy it to the test environment under its lock, post its proof and ask its
-                                                question (outward.py)
+                                                deploy it to the test environment under its lock, post its proof once it is
+                                                marked `Status: final` and ask its question, each said before it is done; a
+                                                call that claims its work area sends nothing out (outward.py)
   run.py --ws W --run R confirm ITEM            the close-out checklist, read from the item's own records
   run.py --ws W --run R follow                  move each tracker item to the state its last phase earns
   run.py --ws W --run R rails                   the rules a controller keeps, as the start hook says them
@@ -85,7 +86,8 @@ RAILS = """If you are driving a run (workers started in the background), these r
 - Wide reads go to a sub-agent that returns a digest: the sweep of open review requests, any screenshot, any long
   log. Their bytes do not enter this thread.
 - Workers commit and report a commit id. They write no outward state: `run.py publish <item>` shares the commit, deploys it
-  under the test environment's lock, posts the proof and asks the question, from the files the worker left. You share.
+  under the test environment's lock, posts the proof its worker marked `Status: final` and asks the question, from the
+  files the worker left. You share.
 - Your workers outlived the compaction. List the running sessions before you conclude anything about who is working.
 - Records: `run.py state` to read, `run.py write` to write, then `run.py follow`, the only writer of tracker states.
   A tracker comment is final or parked on a person, nothing in between.
@@ -325,6 +327,9 @@ def apply(run, batch):
             line = f'{stamp()} {item} {was} -> {to}  {why}'
             if len(line) > LOG_CAP:
                 raise Refused(f'{where}: a phase line is at most {LOG_CAP} characters; the detail belongs in the item\'s record')
+            old = to in LADDER[LADDER.index('Ready'):LADDER.index('Merged')] and outward.old_proof(run.ws, item)
+            if old:
+                raise Refused(f'{where}: {item} does not move to {to}: {old}')
             if to == 'Ready for release' and gated:
                 review = ledger.get(item, {}).get('review')
                 import event
@@ -1338,15 +1343,17 @@ def publish(run, item):
             return None, f'"{gate}" is a gated action and this session holds no recorded yes for it'
         rows = slot_rows(run.ws, 'tracker', *call)
         return rows, None if rows is not None else 'the tracker refused it'
-    word, value, notes = outward.deliver(run.ws, item, f'run {run.name}', tracker)
+    word, value, notes = outward.deliver(run.ws, item, f'run {run.name}', tracker, say=lambda line: print(line, flush=True))
+    if word == 'ready':
+        outward.round_over(run.ws, item)
     if word in ('continue', 'ready') and value and ledger[item].get('review') != value:
         ledger[item]['review'] = cell(value)
         run.save(ledger, [l for l in run.text('phase-log').splitlines() if MOVE.match(l)], run.blockers(),
                  f'run {run.name}: {item} shared as {cell(value)}')
-    then = {'asked': 'park it with run.py write, naming the question in its blocker',
-            'waiting': 'run publish again once the item it waits on releases its claim',
+    then = {'asked': 'park it with run.py write, naming the question in its blocker: nothing else it left went out',
+            'waiting': 'run publish again once the item it waits on releases its claim: nothing else it left goes out until then',
             'ready': 'move it on to Ready with run.py write',
-            'continue': 'send the worker on to its test checks, from its record',
+            'continue': f'send the worker on, from its record: sessions/{item}/outward.md says what was done',
             'nothing': 'read its report: it handed over nothing new',
             'failed': 'fix what the line above says, or ask its owner'}[word]
     return word, notes + [f'{item}: {then}']
@@ -1378,6 +1385,8 @@ def confirm(run, item):
         lacks.append('the report names no commit id')
     if re.search(r'\bNOT PROVEN\b', said):
         lacks.append('the report holds an acceptance point marked NOT PROVEN')
+    old = outward.old_proof(run.ws, item)
+    lacks += [old] if old else []
     wrote = {e.get('sid') for e in events if e.get('ev') == 'start' and e.get('subject') == item}
     shown = {e.get('sid') for e in events} | {e.get('worker') for e in events if e.get('ev') == 'spawn'}
     for point, rest in SEEN_POINT.findall(said):
@@ -1427,6 +1436,10 @@ def follow(run):
         if rows is None:
             said.append(f'{item}: the tracker slot did not answer; ask a person to set it to "{want}"')
         elif rows and want and rows[0].get('state') != want and rows[0].get('state') != 'done':
+            old = LADDER.index(phase) >= LADDER.index('Ready') and outward.old_proof(run.ws, item)
+            if old:
+                said.append(f'{item}: stays at {rows[0].get("state")}: {old}')
+                continue
             moved = slot_rows(run.ws, 'tracker', 'move', item, *want.split())
             said.append(f'{item}: {rows[0].get("state")} -> {want}' if moved else f'{item}: the tracker refused "{want}"')
     return said

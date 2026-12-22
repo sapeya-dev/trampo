@@ -331,14 +331,15 @@ class Evidence(unittest.TestCase):
     def row(self):
         return next(r for r in run.slot_rows(self.ws, 'code-host', 'list') if r['review'] == self.ref)
 
-    def prove(self, text=None, commit=None):
+    def prove(self, text=None, commit=None, covers=None):
         proof = text if text is not None else f'Proved on the test environment at {self.head[:7]}\n'
         d = self.ws / 'sessions' / 'W-1'
         d.mkdir(parents=True, exist_ok=True)
         (d / 'proof.md').write_text(proof)
         store = agent.kept(self.ws) / 'outward.json'
         store.parent.mkdir(parents=True, exist_ok=True)
-        store.write_text(json.dumps({'W-1': {'commit': commit or self.head, 'proof': outward.digest(proof)}}))
+        text = outward.proof_digest(proof)
+        store.write_text(json.dumps({'W-1': {'commit': commit or self.head, 'proof': text, 'proofs': {text: covers or commit or self.head}}}))
 
     def write(self, head=None):
         return release_gate.evidence(self.ws, 'W-1', head or self.head, self.ref)
@@ -445,6 +446,18 @@ class Evidence(unittest.TestCase):
     def test_a_proof_for_another_commit_fails(self):
         self.passes()
         self.prove(commit='c' * 40)
+        self.assertFalse(self.write()['proof']['pass'])
+
+    def test_a_proof_handed_over_before_the_newest_shared_commit_fails(self):
+        self.passes()
+        self.prove(covers='c' * 40)
+        self.assertFalse(self.write()['proof']['pass'])
+
+    def test_a_proof_whose_commit_no_record_names_fails(self):
+        self.passes()
+        store, done = outward.progress(self.ws)
+        del done['W-1']['proofs']
+        store.write_text(json.dumps(done))
         self.assertFalse(self.write()['proof']['pass'])
 
     def test_a_proof_nobody_posted_fails(self):

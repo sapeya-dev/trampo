@@ -103,6 +103,7 @@ AGENT_STATES = (*OUR_LIMIT_STATES, 'in review')
 NOTICE_CHARS = 300
 # an option line of a question, as the ask slot reads one: "a) csv"
 OPTION = re.compile(r'^\s*[a-z][).]\s')
+UPPER_LETTER = re.compile(r'(?m)^[ \t]*[A-Z](?=[).]\s)|^Recommended:[ \t]*[A-Z]\b')
 ASK_CHARS = 200
 URL = re.compile(r'\b[a-z][a-z0-9+.-]*://\S+', re.I)
 STATE_KEY = re.compile(r'\bagent-[\w-]+\.\w+|(?<!\w)\.trampo\b|\b[a-z][\w-]*-r\d+-[0-9a-f]{8}\b')
@@ -1043,6 +1044,12 @@ def unshaped(lines):
     return None
 
 
+def lettered(text):
+    """A question with its answer letters, and the recommended one, in lower case, as every ask slot reads them."""
+    question, end, rest = str(text).lstrip().partition('\n')
+    return question + end + UPPER_LETTER.sub(lambda m: m[0][:-1] + m[0][-1].lower(), rest)
+
+
 def unfit(text, asking=False):
     """Why a notice, or a question, written under an agent's name is out of its form, or None. A notice is one line. A
     question is the question, `Risk:`, `Flagged:`, two or three lettered answers and `Recommended:`, each line at most
@@ -1674,13 +1681,15 @@ def handed_over(ws, name, cfg, item, pool, waits, notes, now, wrote):
             notes.append(f'{item}: its proof is posted and it was not moved to {READY}: {why}')
         else:
             try:
+                outward.round_over(ws, item)
                 more, files = release_gate.ready(ws, name, item, sent.get('commit'), value, now)
             except (outward.Unread, colours.Refused, OSError, ValueError) as e:
                 more, files = release_gate.unreadable(ws, name, item, e, now)
             notes += more
             wrote += files
     if word in ('failed', 'nothing'):
-        tell(ws, name, [f'handover:{item}:{said[-1]}'], f'{item}: the worker\'s handover went nowhere, and nothing it left went out.', now,
+        held = f":{sent['held']}" if word == 'nothing' and sent.get('held') else ''
+        tell(ws, name, [f'handover:{item}:{said[-1]}{held}'], f'{item}: the worker\'s handover went nowhere, and nothing it left went out.', now,
              every=float('inf'), research=said[-1])
     else:
         del pool[item]

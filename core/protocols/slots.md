@@ -102,7 +102,7 @@ workspace. Sessions read them and the gate hook refuses a session's write to the
     {"ev": "answer", "key": "<ask key>", "id": "<reply id>", "by": "<who answered, as the tool reports them>", "text": "<their words>", "at": "<ISO time>"}
     {"ev": "withdrawn", "key": "<ask key>", "at": "<ISO time>"}
 
-`options` are `[letter, text]` pairs, and `recommended` is the letter after the question's `Recommended:` (null when it has none). The contract check sends one question in the shape and reads both back.
+`options` are `[letter, text]` pairs, and `recommended` is the letter after the question's `Recommended:` (null when it has none). A slot reads small letters only: a worker's `ask.md` may use upper case, and its letters are put in lower case before the slot is called. A reply is matched in either case. The contract check sends one question in the shape and reads both back.
 
 A reply opens a gate only when all of these hold: the command cites it (`# ask-yes <reply id>` at its end), its `by`
 is on the approver list, it is that person's latest reply on that ask, the ask was for the same subject and was not
