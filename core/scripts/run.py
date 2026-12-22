@@ -1728,7 +1728,7 @@ def write_spawns(run, items, closing, out):
     common.state_dir(run.ws).mkdir(parents=True, exist_ok=True)
     with (common.state_dir(run.ws) / 'spawns.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        events = common.load_events(run.ws)[0]
+        events = common.whole_ledger(run.ws)
         opened = [e for e in events if (e.get('ev'), e.get('kind'), e.get('subject')) == ('start', 'run', run.name)]
         since = event.epoch(opened[0].get('ts')) or 0 if opened else 0
         known = {(e.get('worker'), e.get('subject')) for e in events if e.get('dispatched')}
@@ -1816,7 +1816,7 @@ def confirm(run, item):
         unplanted(run.ws, item)
     except Refused as e:
         lacks.append(str(e))
-    events = common.load_events(run.ws)[0]
+    events = common.whole_ledger(run.ws)
     started_sids = {s.get('sid') for s in events if s.get('ev') == 'start' and s.get('subject') == item}
     ends = [e for e in events if e.get('ev') == 'end' and e.get('outcome') == 'done' and e.get('sid') in started_sids]
     if not ends:

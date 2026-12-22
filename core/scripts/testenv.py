@@ -113,6 +113,34 @@ def transcript(path, *lines):
     return str(path)
 
 
+BAD_LEDGERS = ('folder', 'link inside', 'link outside', 'link to nothing', *(['no read permission'] if os.geteuid() else []))
+
+
+def spoil(f, how):
+    """Turn a ledger file into one the loader cannot read; returns what puts it back as it was, or takes it away."""
+    f, aside = Path(f), Path(f).with_suffix('.aside')
+    f.parent.mkdir(parents=True, exist_ok=True)
+    held = f.read_bytes() if f.is_file() else None
+    f.unlink(missing_ok=True)
+    if how == 'folder':
+        f.mkdir()
+    elif how.startswith('link'):
+        aside = f.parent.parent.parent.parent / f'{f.name}.outside' if how == 'link outside' else aside
+        if how != 'link to nothing':
+            aside.write_bytes(held or b'')
+        f.symlink_to(aside)
+    else:
+        f.write_bytes(held or b'')
+        f.chmod(0)
+
+    def mend():
+        f.rmdir() if how == 'folder' else f.unlink()
+        aside.unlink(missing_ok=True)
+        if held is not None:
+            f.write_bytes(held)
+    return mend
+
+
 def project(ws):
     """The folder the runtime keeps a workspace's transcripts in: under its config folder, named after the path."""
     return Path(os.environ['CLAUDE_CONFIG_DIR']) / 'projects' / re.sub(r'[^A-Za-z0-9]', '-', os.path.realpath(ws))

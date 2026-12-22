@@ -20,6 +20,8 @@ sending, run `telemetry.py . off` and read out what it prints. `TELEMETRY.md` at
 - Gates with no approvers.
 - A symbolic link inside the workspace, or an unreadable ledger line: not a JSON object, no valid session name in
   `sid`, or a `ts`, `ns` or `event_id` of the wrong type. The line is left out when the ledger is loaded; a person removes it.
+- `ledger file skipped`: a file in `telemetry/events/` that can't be read, a folder or a link with a ledger's name. The
+  message says what a person does. Never delete the file to clear it: what it records is then forgotten, a used yes included.
 - `memory.md` missing, or a memory heading that claims live state with no `As of ...; re-check:` line.
 - A grant that cannot stand (no gate, scope, holder or approver; something on the never list; a strong action with no
   exact target or holder). It opens nothing until fixed, and only an approver changes the grants file.
