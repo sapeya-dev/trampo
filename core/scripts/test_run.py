@@ -1326,7 +1326,7 @@ class Confirm(Case):
                     event.main(['open', '--ws', str(self.ws), '--kind', 'run', '--subject', 'export', '--session', 'c1'])
                 lead = common.active(self.ws, 'c1')[0]
                 self.assertIn('no review by another session', self.cmd('confirm', 'W-1'))
-                given = {"the review's id, with - for # and /": ref, 'review': ref, 'full head commit': head, 'how it was checked': 'read whole',
+                given = {"the review's id, with - for # and /": ref, 'review': ref, 'full head commit': head, 'the full head commit the helper reported': head, 'how it was checked': 'read whole',
                          "the run's sid": lead, "the helper's id": '9a8b7c6d'}
                 if who == 'person':
                     self.typed('mode-review/skills/review', 'open', given, 'p1')

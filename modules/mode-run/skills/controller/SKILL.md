@@ -13,7 +13,9 @@ You never implement, and your workers write no outward state: `run.py publish <i
 
 When `run.py confirm <item>` prints that no review by another session is on record at the head, say so to the person, also when it passes: no open findings then means nobody looked. `run: review_required: true` in `workspace.yaml` makes it refuse instead. A fresh helper of yours that reviewed the change opens and closes no ledger. Once it has reported, record its review in the run's own, with the sid `open` printed and the review as the run's ledger names it:
 
-`python3 ${CLAUDE_PLUGIN_ROOT}/core/scripts/event.py emit --ws . --sid <the run's sid> --kind review --ev spawn --worker <the helper's id> --outcome done --refs <review>,<full head commit>`
+`python3 ${CLAUDE_PLUGIN_ROOT}/core/scripts/event.py emit --ws . --sid <the run's sid> --kind review --ev spawn --worker <the helper's id> --outcome done --refs <review>,<the full head commit the helper reported>`
+
+Type the head the helper read, never the newest one. Recording a review does not say that it was clean: open findings are a separate check of `confirm`.
 
 Never close the run's ledger to record a review. A review by the worker or a helper of it does not count, and neither does one recorded in the item's own ledger. A person can review in a session of their own through the `review` skill.
 

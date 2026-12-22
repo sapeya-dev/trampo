@@ -1528,6 +1528,25 @@ class Report(Case):
         self.assertIn('  run exports asks to the owner by kind: merge 1', out)
         self.assertEqual(out.count('asks to the owner by kind'), 2)
 
+    def test_a_ledger_has_the_kind_it_was_opened_with_in_each_state_it_can_be_in(self):
+        start, spawn, touch = ({'ev': ev, 'kind': kind} for ev, kind in (('start', 'run'), ('spawn', 'review'), ('touch', 'run')))
+        for state, events, want in (
+                ('the start first', [start, spawn, touch], 'run'), ('no start', [touch, spawn], 'run'), ('no start, a spawn first', [spawn, touch], 'run'),
+                ('a spawn before the start', [spawn, start], 'run'), ('only spawns', [spawn, spawn], None), ('nothing', [], None),
+                ('parked and resumed', [start, {'ev': 'block', 'kind': 'run'}, spawn, touch], 'run'),
+                ('two starts', [start, {'ev': 'start', 'kind': 'card'}], 'run'), ('a start with no kind', [{'ev': 'start'}, spawn, touch], 'run')):
+            with self.subTest(state):
+                self.assertEqual(common.ledger_kind(events), want)
+
+    def test_a_run_that_started_before_the_window_and_spawned_a_reviewer_in_it_keeps_its_asks(self):
+        common.append(self.ws, 'r1', {'ev': 'start', 'kind': 'run', 'subject': 'billing'}, ts='2026-01-05T09:00:00Z')
+        common.append(self.ws, 'r1', {'ev': 'spawn', 'kind': 'review', 'worker': 'h1'}, ts='2026-02-05T09:00:00Z')
+        common.append(self.ws, 'r1', {'ev': 'block', 'kind': 'run', 'cause': 'criteria', 'ask_kind': 'concept'}, ts='2026-02-05T10:00:00Z')
+        out = self.run_cmd('report', '--since', '2026-02-01')
+        self.assertIn('run: sessions 1', out)
+        self.assertIn('asks to the owner by kind: concept 1', out)
+        self.assertNotIn('review: sessions', out)
+
     def test_a_run_with_no_ask_prints_no_asks_line(self):
         self.emit('--ev', 'start', '--subject', 'billing', sid='r1', kind='run')
         self.assertNotIn('asks to the owner', self.run_cmd('report'))

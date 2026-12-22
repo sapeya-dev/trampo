@@ -36,7 +36,7 @@
             "review",
             "monitor"
           ],
-          "description": "the mode the session runs in"
+          "description": "the mode the session runs in, which a ledger keeps from its start line; on a spawn, the helper's own"
         },
         {
           "type": "string",

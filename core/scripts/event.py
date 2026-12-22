@@ -170,7 +170,7 @@ def emit_problem(ws, a):
             return f'sid {a.sid} was already ended. More work on the subject opens a new ledger: event.py open'
         if a.outcome not in OUTCOMES:
             return f"an end needs --outcome, one of: {', '.join(OUTCOMES)}"
-        opened = next(e.get('kind') for e in events if e.get('ev') == 'start')
+        opened = common.ledger_kind(events)
         if opened and a.kind != opened:
             return f'sid {a.sid} was opened as a {opened} ledger and a ledger keeps its kind: end it with --kind {opened}, not {a.kind}'
         if opened == 'triage' and a.outcome in INCIDENT_CLOSES:
@@ -1369,7 +1369,8 @@ def report(ws, since=None, until=None):
     for e in events:
         if e.get('sid') not in label_checks:
             by_sid.setdefault(e.get('sid'), []).append(e)
-    kind_of = {sid: next((e['kind'] for e in es if e.get('kind')), None) for sid, es in by_sid.items()}
+    kinds = common.ledger_kinds(everything)
+    kind_of = {sid: kinds[sid] for sid in by_sid}
     fmt = lambda c: ', '.join(f'{k} {v}' for k, v in sorted(c.items())) or 'none'
     out = []
     for kind in [*KINDS, *sorted({k for k in kind_of.values() if k and k not in KINDS})]:
