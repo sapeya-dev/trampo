@@ -3,6 +3,7 @@ machine's git config. The machine's own config and state go to a temp folder for
 every process it starts."""
 import ast
 import atexit
+import collections
 import contextlib
 import io
 import json
@@ -14,6 +15,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+DISK = collections.namedtuple('usage', 'total used free')
 ROOT = tempfile.mkdtemp(prefix='trampo-test-')
 atexit.register(shutil.rmtree, ROOT, True)
 os.environ['XDG_CONFIG_HOME'] = os.path.join(ROOT, 'config')
@@ -30,6 +32,8 @@ import common  # noqa: E402
 # dispatch warns of these by name, so what a developer's own shell holds would change what a test reads
 for name in filter(common.credential_like, list(os.environ)):
     os.environ.pop(name)
+# dispatch warns when space is low, so a developer's full disk would change what a test reads
+shutil.disk_usage = lambda folder: DISK(10**12, 0, 10**12)
 STAND_IN = os.path.join(ROOT, 'bin')
 os.makedirs(STAND_IN)
 with open(os.path.join(STAND_IN, 'claude'), 'w') as f:

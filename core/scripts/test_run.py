@@ -1013,8 +1013,8 @@ OPUS = 'claude-opus-5-6'
 ORDERS = int(os.environ.get('ORDERS', 15))
 
 
-class DeadWorker(DispatchWorld):
-    """An item whose worker is gone is given a new one, and one whose worker may still run never is."""
+class WorkerWorld(DispatchWorld):
+    """A run whose workers the runtime lists as a test says."""
 
     def settle(self, item='W-1'):
         """Nothing is settled here but by the commands a refusal prints."""
@@ -1100,6 +1100,10 @@ class DeadWorker(DispatchWorld):
 
     def spawns(self):
         return [(e['subject'], e['worker'], e['model'], e['effort'], e.get('note')) for e in common.load_events(self.ws)[0] if e['ev'] == 'spawn']
+
+
+class DeadWorker(WorkerWorld):
+    """An item whose worker is gone is given a new one, and one whose worker may still run never is."""
 
     def test_a_worker_that_ended_gets_one_spawn_line_with_what_it_really_used(self):
         common.append(self.ws, 'lead', {'kind': 'run', 'ev': 'start', 'subject': 'export'})
@@ -2233,6 +2237,218 @@ class DeadWorker(DispatchWorld):
     def test_the_run_mode_says_to_look_for_a_worker_that_ended_without_a_word(self):
         mode = ' '.join((HERE.parent.parent / 'modules/mode-run/seeds/modes/run.md').read_text().split())
         self.assertIn('A worker that dies writes no event and ends no wait', mode)
+
+
+class FinishedWorktrees(WorkerWorld):
+    """`state` lists the worktrees nobody needs any more, and removes none (#277)."""
+
+    def repo(self, code, tree):
+        super().repo(code, tree)
+        (code / '.gitignore').write_text('build/\n')
+        testenv.sh(code, 'git', 'add', '.gitignore')
+        testenv.sh(code, 'git', 'commit', '-q', '-m', 'ignore')
+        odd = tree.parent / "it's w1"
+        testenv.sh(code, 'git', 'worktree', 'add', '-q', '-b', 'w1', str(odd))
+        return odd.resolve()
+
+    def close(self, to='Done', word='stopped'):
+        self.coding(1)
+        self.listed((1, word))
+        self.to(to)
+
+    def put(self, *names):
+        for name in names:
+            f = self.tree / name
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text('x')
+
+    def commit(self):
+        testenv.sh(self.tree, 'git', 'commit', '-q', '--allow-empty', '-m', 'work')
+
+    def remove(self, said):
+        line = next(l for l in said.splitlines() if ' worktree remove ' in l)
+        self.assertNotIn('force', said)
+        return subprocess.run(line, shell=True, capture_output=True, text=True, cwd=self.tmp.name, env={**os.environ, 'LC_ALL': 'C'})
+
+    def not_listed(self, why):
+        said = self.cmd('state')
+        self.assertIn(f'W-1: {self.tree}: not listed as finished: {why}', said)
+        self.assertNotIn('worktree remove', said)
+
+    def test_a_finished_clean_one_is_listed_with_its_size_and_goes_only_by_the_printed_command(self):
+        self.close()
+        said = self.cmd('state')
+        self.assertIn(f'W-1: {self.tree}: 0.0 GB, 0 changed or untracked and 0 ignored entries', said)
+        self.assertTrue(self.tree.is_dir())
+        self.assertEqual(self.remove(said).returncode, 0)
+        self.assertFalse(self.tree.exists())
+        self.assertNotIn('worktree', self.cmd('state'))
+
+    def test_an_abandoned_item_and_a_worker_said_to_be_gone_count_too(self):
+        self.coding()
+        self.listed()
+        self.write({'op': 'item', 'item': 'W-1', 'set': {'worker': 'gone'}})
+        self.to('Abandoned')
+        self.assertIn('worktree remove', self.cmd('state'))
+
+    def test_an_uncommitted_change_is_counted_and_git_refuses(self):
+        self.close()
+        (self.tree / '.gitignore').write_text('build/\nmore/\n')
+        said = self.cmd('state')
+        self.assertIn('1 changed or untracked and 0 ignored entries', said)
+        self.assertNotEqual(self.remove(said).returncode, 0)
+        self.assertTrue(self.tree.is_dir())
+
+    def test_an_untracked_store_and_ignored_files_are_counted_apart(self):
+        self.close()
+        self.put('.store/a/1', '.store/b/2', 'note', 'build/x')
+        said = self.cmd('state')
+        self.assertIn('2 changed or untracked and 1 ignored entries (build/)', said)
+        self.assertIn('git refuses the command while changed or untracked entries are there', said)
+        self.assertIn('deletes ignored ones without asking', said)
+        self.assertIn('contains modified or untracked files', self.remove(said).stderr)
+        self.assertTrue((self.tree / '.store/a/1').is_file())
+
+    def test_a_file_that_came_after_the_list_makes_the_printed_command_refuse(self):
+        self.close()
+        said = self.cmd('state')
+        self.put('late')
+        self.assertNotEqual(self.remove(said).returncode, 0)
+        self.assertTrue((self.tree / 'late').is_file())
+
+    def test_a_commit_nobody_shared_keeps_it_until_the_remote_holds_it(self):
+        self.close()
+        self.commit()
+        self.not_listed('commits may be on w1 only')
+        remote = Path(self.tmp.name) / 'remote.git'
+        testenv.sh(self.code, 'git', 'init', '-q', '--bare', str(remote))
+        testenv.sh(self.code, 'git', 'remote', 'add', 'origin', str(remote))
+        testenv.sh(self.code, 'git', 'push', '-q', 'origin', 'w1')
+        self.assertIn('worktree remove', self.cmd('state'))
+
+    def test_a_commit_merged_into_another_branch_is_shared(self):
+        self.close()
+        self.commit()
+        testenv.sh(self.code, 'git', 'merge', '-q', '--no-edit', 'w1')
+        self.assertIn('worktree remove', self.cmd('state'))
+
+    def test_a_worker_that_may_still_run_keeps_it(self):
+        self.close(word='busy')
+        self.not_listed('W-1 is not closed, or its worker runs or may run')
+        self.rows = None
+        self.not_listed('W-1 is not closed, or its worker runs or may run')
+
+    def test_an_item_that_is_not_closed_is_not_named(self):
+        self.close(to='Merged')
+        self.assertNotIn('worktree', self.cmd('state').lower())
+
+    def test_a_worktree_the_next_item_took_waits_for_that_item(self):
+        self.close()
+        self.go('W-3')
+        self.not_listed('W-3 is not closed, or its worker runs or may run')
+
+    def test_a_worktree_bound_again_or_beside_an_unread_binding_is_kept(self):
+        self.close()
+        other = common.config_dir() / 'bound' / 'other'
+        self.addCleanup(other.unlink)
+        other.write_text(json.dumps({'item': 'X-1', 'run': 'r', 'workspace': '/elsewhere', 'worktree': str(self.tree)}))
+        self.not_listed('a dispatch holds it, or a binding cannot be read')
+        other.write_text('{')
+        self.not_listed('a dispatch holds it, or a binding cannot be read')
+
+    def test_no_branch_a_clone_and_files_not_listed_in_time_are_kept_with_the_reason(self):
+        self.close()
+        with mock.patch.object(run, 'LOOK_SECONDS', 0):
+            self.not_listed('not looked at, the time for this list is used up')
+        testenv.sh(self.tree, 'git', 'checkout', '-q', '--detach')
+        self.not_listed('no branch is checked out in it')
+        shutil.rmtree(self.tree)
+        testenv.sh(self.code, 'git', 'clone', '-q', str(self.code), str(self.tree))
+        self.not_listed('it is a clone, or git cannot tell whose worktree it is')
+
+    def test_a_size_that_takes_too_long_is_not_measured(self):
+        self.close()
+        with mock.patch.object(run, 'size_of', return_value='size not measured'):
+            self.assertIn(f'{self.tree}: size not measured, 0 changed', self.cmd('state'))
+        self.assertEqual(run.size_of(self.tree, 0), 'size not measured')
+
+    def test_low_free_space_is_said_by_state_and_by_dispatch_which_goes_on(self):
+        with mock.patch.object(shutil, 'disk_usage', return_value=testenv.DISK(0, 0, 9_400_000_000)):
+            self.assertIn('only 9.4 GB is free', self.cmd('state'))
+            said = self.go()
+            self.assertIn('only 9.4 GB is free', said)
+            self.assertIn('claude --bg', said)
+        with mock.patch.object(shutil, 'disk_usage', return_value=testenv.DISK(0, 0, 50_000_000_000)):
+            self.assertNotIn('is free', self.cmd('state'))
+        with mock.patch.object(shutil, 'disk_usage', side_effect=OSError('no answer')):
+            self.assertIn('W-1', self.cmd('state'))
+            self.write({'op': 'item', 'item': 'W-1', 'set': {'worker': 'gone'}})
+            self.assertIn('claude --bg', self.go())
+
+    def test_no_git_setting_makes_the_printed_command_delete_a_change(self):
+        self.close()
+        quiet = Path(self.tmp.name) / 'quiet'
+        quiet.write_text('#!/bin/sh\nprintf "tok\\0"\n')
+        quiet.chmod(0o755)
+        kept, new = self.tree / '.gitignore', self.tree / 'new'
+        old = (946684800,) * 2
+
+        def edited():
+            kept.write_text('BUILD/\n')
+            os.utime(kept, old)
+        os.utime(kept, old)
+        for setting, value, change in (('status.showUntrackedFiles', 'no', lambda: new.write_text('x')), ('core.fileMode', 'false', lambda: kept.chmod(0o755)),
+                                       ('core.trustctime', 'false', edited), ('core.checkStat', 'minimal', edited), ('core.fsmonitor', str(quiet), edited)):
+            with self.subTest(setting):
+                testenv.sh(self.code, 'git', 'config', setting, value)
+                if setting == 'core.fsmonitor':
+                    testenv.sh(self.tree, 'git', 'update-index', '--fsmonitor')
+                testenv.sh(self.tree, 'git', 'status')
+                change()
+                said = self.cmd('state')
+                self.assertIn('1 changed or untracked', said)
+                self.assertNotEqual(self.remove(said).returncode, 0)
+                self.assertTrue(kept.is_file())
+                testenv.sh(self.code, 'git', 'config', '--unset', setting)
+                new.unlink(missing_ok=True)
+                kept.write_text('build/\n')
+                kept.chmod(0o644)
+                os.utime(kept, old)
+
+    def test_a_file_marked_for_git_to_skip_keeps_the_worktree(self):
+        self.close()
+        for mark in ('skip-worktree', 'assume-unchanged'):
+            with self.subTest(mark):
+                testenv.sh(self.tree, 'git', 'update-index', f'--{mark}', '.gitignore')
+                (self.tree / '.gitignore').write_text('build/\nmine\n')
+                self.not_listed('git skips changes in some files (skip-worktree, assume-unchanged or a sparse checkout)')
+                testenv.sh(self.tree, 'git', 'update-index', f'--no-{mark}', '.gitignore')
+
+    def test_the_first_five_ignored_entries_are_named(self):
+        self.close()
+        (self.tree / '.gitignore').write_text('*.log\n')
+        self.put(*(f'{n}.log' for n in range(7)))
+        self.assertIn('7 ignored entries (0.log, 1.log, 2.log, 3.log, 4.log and 2 more)', self.cmd('state'))
+
+    def test_a_git_that_hangs_uses_up_one_limit_for_all_and_is_not_asked_again(self):
+        self.listed()
+        for item in ('W-1', 'W-2', 'W-3'):
+            if item != 'W-1':
+                self.tree = self.tree.parent / item
+                testenv.sh(self.code, 'git', 'worktree', 'add', '-q', '-b', item, str(self.tree))
+            self.go(item)
+            self.write({'op': 'item', 'item': item, 'set': {'worker': 'gone'}})
+            self.write({'op': 'move', 'item': item, 'to': 'Done', 'why': 'closed'})
+        folder, real = Path(self.tmp.name) / 'slow', shutil.which('git')
+        folder.mkdir()
+        (folder / 'git').write_text(f'#!/bin/sh\ncase "$*" in *symbolic-ref*) echo x >> "{folder}/asked"; exec sleep 30;; esac\nexec "{real}" "$@"\n')
+        (folder / 'git').chmod(0o755)
+        with mock.patch.dict(os.environ, {'PATH': f"{folder}{os.pathsep}{os.environ['PATH']}"}), mock.patch.object(run, 'LOOK_SECONDS', 2):
+            begun = time.monotonic()
+            said = run.finished_worktrees(run.Run(self.ws, 'export'), runtime.listing)
+        self.assertLess(time.monotonic() - begun, 6)
+        self.assertEqual(sum('not looked at, the time for this list is used up' in line for line in said), 3, said)
+        self.assertEqual((folder / 'asked').read_text(), 'x\n')
 
 
 class Fence(DispatchWorld):

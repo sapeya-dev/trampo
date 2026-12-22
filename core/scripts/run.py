@@ -3,7 +3,7 @@
 
   run.py --ws W --run R plan ITEM...            read each item from the tracker slot, write the run ledger, print the lanes
   run.py --ws W --run R state [ITEM]            open blockers, where every item is, what can be dispatched now, and whose
-                                                worker has ended, with what to do about it
+                                                worker has ended, with what to do about it, and the finished worktrees
   run.py --ws W --run R write FILE|-            apply a batch to the three files, as one commit of those files
   run.py --ws W --run R dispatch ITEM --brief F --worktree DIR
                                                 check the item may start, bind its worktree, write its sandbox
@@ -541,7 +541,83 @@ def state(run, item=None):
         lines += [f'  {i}: {deaf}'] if deaf else []
         old = phase in PROVEN and outdated(run, i)
         lines += [f'  {i}: {old}'] if old else []
-    return lines
+    return lines + finished_worktrees(run, listing)
+
+
+LOOK_SECONDS = 10  # for all worktrees of one `state` together
+# each of these, set otherwise, had `git worktree remove` delete a change without refusing
+SURE = [a for s in ('status.showUntrackedFiles=normal', 'core.fsmonitor=false', 'core.fileMode=true', 'core.trustctime=true',
+                    'core.checkStat=default') for a in ('-c', s)]
+
+
+def low_space(folder):
+    with contextlib.suppress(OSError):
+        free = shutil.disk_usage(folder).free / 1e9
+        if free < 10:
+            return [f'warning: only {free:.1f} GB is free on the disk of {folder}: before another worktree, see the finished ones `run.py state` lists']
+    return []
+
+
+def size_of(tree, seconds):
+    try:
+        r = subprocess.run(['du', '-sk', tree], capture_output=True, text=True, errors='replace', timeout=max(seconds, 0))
+        return f'{int(r.stdout.split()[0]) * 1024 / 1e9:.1f} GB'
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return 'size not measured'
+
+
+def finished(run, tree, users, listing, until):
+    """What to say of a worktree nobody needs, with the command that removes it; Refused says why it may still be needed."""
+    def ask(at, *args):
+        left = until - time.monotonic()
+        said = left > 0 and common.git(at, *args, timeout=left)
+        if time.monotonic() >= until:
+            raise Refused('not looked at, the time for this list is used up')
+        return said
+    git = git_folders(tree, ask)
+    for its, item in ((run if name == run.name else Run(run.ws, name), item) for name, item in users):
+        if its.phases().get(item) not in CLOSED or worker_fate(its, item, listing)[0] not in ('ended', 'gone'):
+            raise Refused(f'{item} is not closed, or its worker runs or may run')
+    if any(not b or os.path.realpath(str(b.get('worktree'))) == tree for b in map(common.read_binding, common.binding_files())):
+        raise Refused('a dispatch holds it, or a binding cannot be read')
+    if not git or git[0] == git[1]:
+        raise Refused('it is a clone, or git cannot tell whose worktree it is')
+    ok, ref = ask(tree, 'symbolic-ref', '-q', 'HEAD')
+    if not ok:
+        # a commit made there after this look would go with the worktree, and git would not refuse
+        raise Refused('no branch is checked out in it')
+    branch = ref.removeprefix('refs/heads/')
+    if ask(tree, 'rev-list', '--count', 'HEAD', '--not', f'--exclude={branch}', '--branches', '--remotes') != (True, '0'):
+        raise Refused(f'commits may be on {branch} only')
+    (ok, marks), (ok2, out) = (ask(tree, *SURE, '-c', 'core.quotePath=true', *a) for a in (('ls-files', '-v'), ('status', '--porcelain', '--ignored')))
+    if not (ok and ok2):
+        raise Refused('git cannot read its files')
+    if re.search('(?m)^[a-zS] ', marks):
+        raise Refused('git skips changes in some files (skip-worktree, assume-unchanged or a sparse checkout)')
+    ignored = [line[3:] for line in out.splitlines() if line.startswith('!!')]
+    names = ', '.join(shown(n, 60) for n in ignored[:5]) + (f' and {len(ignored) - 5} more' if ignored[5:] else '')
+    return (f'{size_of(tree, until - time.monotonic())}, {len(out.splitlines()) - len(ignored)} changed or untracked and {len(ignored)} ignored entries'
+            + (f' ({names})' if names else '') + f"\n    {shlex.join(['git', *SURE, '-C', git[1], 'worktree', 'remove', tree])}")
+
+
+def finished_worktrees(run, listing):
+    """The worktrees of this run's closed items, for a person to remove, found by the settings dispatch wrote: closing removes the binding."""
+    trees, lines, until = {}, [], time.monotonic() + LOOK_SECONDS
+    for f in sorted((Path(run.ws) / 'sessions').glob('*/workers/*.settings.json')):
+        with contextlib.suppress(OSError, ValueError, LookupError, TypeError):
+            tree = os.path.realpath(json.loads(f.read_text(encoding='utf-8'))['sandbox']['filesystem']['allowWrite'][0])
+            trees.setdefault(tree, []).append((f.parent.parent.name, f.name.removesuffix('.settings.json')))
+    for tree, users in trees.items():
+        mine = [i for name, i in users if name == run.name and run.phases().get(i) in CLOSED]
+        if mine and os.path.isdir(tree):
+            try:
+                said = finished(run, tree, users, listing, until)
+            except Refused as why:
+                said = f'not listed as finished: {why}'
+            lines.append(f"  {', '.join(mine)}: {shown(tree, 200)}: {said}")
+    head = ('worktrees of closed items, which only a person removes: git refuses the command while changed or untracked entries are there. '
+            'It deletes ignored ones without asking.')
+    return low_space(run.ws) + ([head] + lines if lines else [])
 
 
 def worker_marks(ws, item):
@@ -852,12 +928,12 @@ def unbind(ws, run_name, item):
     return left, unread
 
 
-def git_folders(tree):
+def git_folders(tree, git=common.git):
     """[the checkout's own git folder, the repository's shared one]: a linked worktree's folder under the shared one's
     worktrees/, or a lone clone's one folder twice. [] when git cannot name them, the git folder the worktree's .git
     file names does not point back at it, or other worktrees share the clone's git folder."""
-    ok, gitdir = common.git(tree, 'rev-parse', '--path-format=absolute', '--git-dir')
-    ok2, shared = common.git(tree, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+    ok, gitdir = git(tree, 'rev-parse', '--path-format=absolute', '--git-dir')
+    ok2, shared = git(tree, 'rev-parse', '--path-format=absolute', '--git-common-dir')
     if not (ok and ok2 and gitdir and shared):
         return []
     gitdir, shared = os.path.realpath(gitdir), os.path.realpath(shared)
@@ -2046,8 +2122,7 @@ def main(argv=None):
             print('\n'.join(merge(run, a.item)))
         elif a.cmd == 'dispatch':
             print(dispatch(run, a.item, a.brief, a.worktree))
-            warning = env_warning(worker_config(run.ws))
-            if warning:
+            for warning in filter(None, [*low_space(a.worktree), env_warning(worker_config(run.ws))]):
                 print(warning, file=sys.stderr)
         elif a.cmd == 'probe':
             rows = probe(run, a.item, a.worktree)
