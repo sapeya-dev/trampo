@@ -57,7 +57,7 @@ that ended, with the model and effort it really used (`unknown` when its transcr
 for an item that passes; a worker continued after that gets no second line. When it prints no such command, a worker may still run: do what it
 names, and put what only a person can do to the person. When it cannot tell, it asks for a fact and dispatch refuses until it has it,
 also for a parked item. Find the worker's session and write its id in the item's worker cell with the printed command. Only when you know
-that none runs, type the printed command that says it is gone: the ledger keeps who said so and when. When you do not know, ask the person. Read the phase log. Read each worker's report, and `run.py publish` each one that handed something
+that none runs, type the printed command that says it is gone: the ledger keeps who said so and when. When you do not know, ask the person. At its end `state` lists the worktrees of finished items with what each holds and the command that removes it: show the person the list when space is low, and remove none unasked. Read the phase log. Read each worker's report, and `run.py publish` each one that handed something
 over. Read the items from the tracker. Sweep the open review requests in a helper that returns a digest. Update the register and dispatch what is now free. When nothing is free and nothing changed, the tick is over: do not poll by hand, the background wait wakes you.
 
 ## After a restart of this session
