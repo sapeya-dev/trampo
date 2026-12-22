@@ -654,7 +654,7 @@ class Opened:
     """A bracket, a substitution or a heredoc body that opens after `count` words of `toks`; bash runs what it holds or not."""
 
     def __init__(self, opener, runs, function, toks):
-        self.opener, self.runs, self.function, self.toks, self.count = opener, runs, function, toks, len(toks)
+        self.opener, self.runs, self.function, self.toks, self.count, self.body = opener, runs, function, toks, len(toks), toks.body
 
 
 class Closed:
@@ -914,14 +914,14 @@ def moved_to(here, args):
     return os.path.join(here or '', to) if known else None
 
 
-def take(toks, count, levels):
+def take(toks, count, levels, header):
     """Takes the shell's own words off the first `count` words of a command, opening and closing the groups they name."""
-    while toks.taken < count and (toks.taken < toks.body or toks[toks.taken] in GROUPING):
+    while toks.taken < count and (toks.taken < header or toks[toks.taken] in GROUPING):
         at, level = toks.taken, levels[-1]
         word = toks[at]
         change = GROUPING.get(word, word in HEADERS)
         if change > 0:
-            body = at > 0 and word == '{' and (at == toks.body or toks[at - 2:at - 1] == ['function'])
+            body = at > 0 and word == '{' and (at == header or toks[at - 2:at - 1] == ['function'])
             level.empty = False
             levels.append(Level(level.here, level.function or body, body, word == 'case'))
         elif change < 0 and len(levels) > 1:
@@ -947,7 +947,7 @@ def placed(text, cwd=''):
         if isinstance(step, str):
             levels[-1].operator(step)
         elif isinstance(step, Opened):
-            take(step.toks, step.count, levels)
+            take(step.toks, step.count, levels, step.body)
             inside.append((step.opener, step.runs, [Level(levels[-1].here, levels[-1].function or step.function)]))
         elif isinstance(step, Closed):
             # the ) after a pattern of a case closes nothing
@@ -957,7 +957,7 @@ def placed(text, cwd=''):
                 while inside.pop()[0] != step.opener:
                     pass
         else:
-            take(step, len(step), levels)
+            take(step, len(step), levels, step.body)
             rest, level = step[step.taken:], levels[-1]
             level.empty = level.empty and not rest
             if rest and rest[0] in HEADERS:
@@ -973,6 +973,18 @@ def placed(text, cwd=''):
                     bodies = bodies if level.function else []
                     level.here = moved_to(level.here, said[1:]) if said[0] != 'popd' else None
     return out
+
+
+def placed_within(text, cwd, depth=0):
+    """(folder, words) of each command of the text and of the texts it hands to a shell, eval, trap or a heredoc."""
+    out = [(folder, toks) for folder, toks, _ in placed(text, cwd)]
+    if depth == RUN_TEXT_DEPTH:
+        return out
+    inner = [(folder, t) for folder, toks in out for t in texts_to_run(toks)]
+    bodies = split_heredocs(text, carried)[1] if '<<' in text else []
+    # the text doesn't say which command reads a heredoc: the last one's folder stands for it
+    inner += [(out[-1][0] if out else cwd, b) for b in bodies if '<<' in b or not isinstance(b, Expanded)]
+    return out + [found for folder, t in inner for found in placed_within(t, folder, depth + 1)]
 
 
 TO_GIT = re.compile(r'^git\s+(?:commit|tag|add)\b')

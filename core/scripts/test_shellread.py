@@ -476,6 +476,7 @@ class Folders(unittest.TestCase):
         'for i in 1; do @; done; cd b; @': '. b', 'for i in 1; do cd b; @; done; @': 'b b', 'while cd b; do @; break; done; @': 'b b',
         'case a in a) @;; esac; cd b': '.', 'case a in b) cd a;; a) @;; esac': '.', 'case a in (a) cd b; @;; esac; @': 'b b', '(case a in a) cd b;; esac); @': '.',
         'f() { @; }; f; cd b; @': '? b', 'f() { @; }; cd b; f': '?', 'cd b; f() { @; }; f': 'b', 'f() { cd b; @; }; f; { @; }': 'b ?', 'f() ( cd b; @ ); f; @': 'b .',
+        'f() { (:); cd b; }; (@)': '?', 'f() { (@); cd b; @; }; f; { @; }': '. b ?', '{ (:); cd b; }; (@)': 'b',
         'function f { @; }; cd b; f': '?', ': $(@); cd b; @': '. b', ': "$(cd b; @)"; @': 'b .', 'cd b; : `@`; @': 'b b', 'a=$(cd b; @); { @; }': 'b .',
         '{ cd b; @; } | cat; @': 'b .', ': | { cd b; @; }; @': 'b .', 'cd b | cat; @': '.', 'cd b & @': '.', ': && cd b & @': '.', 'cd a && { cd b; } & @': '.',
         'cd b || :; @': 'b', 'false || cd b; { @; }': '?', 'case a in a) cd b;; *) cd a;; esac; (@)': '?', 'if :; then cd b; else cd b; fi; (@)': 'b', 'cd "b" 2>/dev/null; (@)': 'b', 'cd -P b; (@)': 'b', 'cd -- b; (@)': 'b', 

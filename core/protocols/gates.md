@@ -250,9 +250,15 @@ transcript in the machine's config folder; git's installed hooks, in any reposit
 A file tool's path that is not absolute is read the widest way a tool might take it (a leading `@`, `~`, a `file://`
 URL, unusual spaces, a path relative to the folder it runs in) before any of these checks, and a path that reads as no one file is refused. These checks run
 with or without a workspace, because setup runs before there is one. It refuses a
-push that skips git's own hooks or sets a variable that moves the runtime's transcript folder or git's own
+push that skips git's own hooks, names another git folder or work tree, or sets a variable that moves the runtime's transcript folder or git's own
 configuration and programs (`CLAUDE_CONFIG_DIR`, `HOME`, `XDG_CONFIG_HOME`, `GIT_DIR`, `GIT_EXEC_PATH`, any
-`GIT_CONFIG` variable), and the hooks' installer run with a home or config folder set on the command. A push that
+`GIT_CONFIG` variable), and the hooks' installer run with a home or config folder set on the command. In the workspace's
+own repository that covers `git send-pack` and `git http-push`, for which git runs no pre-push hook, an alias to them given
+with `-c`, a push with `--git-dir`, `--work-tree`, `GIT_WORK_TREE`, `GIT_COMMON_DIR` or `TRAMPO_PASS_PRE_PUSH`, set
+earlier on the line too, and `git config` pointing `core.hooksPath` elsewhere. Unsetting it is refused only where the machine
+has its own hooks folder, since git would then run that one. With `--file` the file decides: only the workspace
+repository's own is refused. Each command is judged in the folder it runs in, so the same ones on a code repository pass
+as before, and so does one in a folder the text doesn't tell. A push that
 sets any other variable on its own command line, a proxy or a connection setting for example, is not refused.
 
 A `gated_commands` pattern is tested against every word of each part of the command, with a short list of
@@ -291,7 +297,8 @@ stop one that is trying. Known ways past, all confirmed on the system these hook
   text can't tell the folder, a check that needs it lets the command through: after branches that end in different
   folders, after a `cd` behind `||`, and for a function's commands when a later `cd` moves. An `if`, a `&&` or a loop
   with a `cd` is read as if it ran once. The agent check does not read a quoted argument this way, so a commit message
-  in single quotes that names a command in backticks passes in a worker. Still missed: a command in a heredoc whose body
+  in single quotes that names a command in backticks passes in a worker, and so does a group inside a text given to a
+  shell: `bash -c '(launchctl load x)'`. Still missed: a command in a heredoc whose body
   is given to a shell, or in a `case` inside a substitution that is an argument (`cat "$(case a in a) ...;; esac)"`,
   `cat <(case a in a) ...;; esac)`); a control file written, or a push piped, in backticks or a quoted substitution; and
   zsh's own forms `repeat 3 { }`, `=( )`, `{x}` with no spaces and `if [[ ]] { }`.
@@ -310,6 +317,25 @@ stop one that is trying. Known ways past, all confirmed on the system these hook
 - A no typed while a call is running is seen only once the runtime delivers it, when that call ends. A gated call
   that was already let through is not stopped by it: a person interrupts the turn for that.
 - A machine where no session has run has no pre-push hook, and a person can skip it.
+- The pre-push hook runs in git's own push from a repository where a session start installed it, and nowhere else. The
+  gate hook refuses the plain forms of a push that skips it, written out in a folder the text tells. These get past both:
+  - `git send-pack`, or `git config core.hooksPath <folder>` and a push after it, in a folder the text doesn't tell:
+    `cd "$DIR" && git send-pack ...`, `git -C "$DIR"`, after `cd -` or `popd`, or after a `cd` that may not have run;
+  - the hooks folder moved in another way: the `core` section removed, or a config file outside the repository written
+    with `--file`;
+  - an alias stored earlier that runs `git send-pack`, a program name built at run time, and a script or another
+    language that pushes;
+  - a push from another clone of the workspace, where no session has run, or one told of a copy of its git folder from
+    anywhere but the workspace's top folder;
+  - a call from outside the workspace that names it with `git -C`;
+  - a hook file made not executable;
+  - a change on the remote's side: a remote that is a folder on this machine or a host the account can log in to
+    (a fetch or a ref written there, `git receive-pack` run by hand), a bundle fetched there, and the code host's own page
+    or interface;
+  - a remote helper (`git remote-https`) driven by hand, and a program with its own git that runs no hooks.
+
+  `git svn dcommit` and `git p4 submit` run no pre-push hook either. They send to another system and don't move the
+  team branch. The backstop for all of these is the branch rule on the code host.
 - One repository has one push check. It asks the workspace the last session started in, and each other one a session
   started in, or below, while that folder still holds a `workspace.yaml`, one that cannot be read included. A refusal by
   any stands, so the order of the session starts does not matter. A refusal by another than the last one says whose it

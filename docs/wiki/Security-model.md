@@ -99,7 +99,7 @@ Every commit in the push is read, the first commit of a merged branch included, 
 deletion, a rename, a file mode, a link or a submodule in place of a file or of a whole control folder. A name counts in
 any letter case and with any characters in it. After a push the check allows, each control file reads as the team last
 shared it, or as an approver said yes to in a commit that already had the team's last change to that file in its history.
-A file whose name differs only in letter case from a control file is an exception on a disk that ignores case (#210).
+A file whose name differs only in letter case from a control file is an exception on a disk that ignores case (#234).
 So a merge needs its own yes when its version is in no parent, or when it replaces what the team reads now by a version
 written without it: an approver the team removed doesn't come back through an edit approved on a branch that had not seen
 the removal. A merge needs none for bringing in approved changes, or for settling a conflict with the team's version,
@@ -167,6 +167,15 @@ A standing grant is a written entry in `memory/shared/grants.md` that opens a ga
   outside the repository is written.
 - The install writes `pre-push` and `prepare-commit-msg`. A hook already there is renamed to `<name>.next` and
   still runs after the installed one.
+- The installed hooks start Python isolated and in UTF-8: `PYTHONPATH`, `PYTHONHOME` and modules in the current folder have
+  no say in them. A hook installed by an earlier version is replaced at the next session start.
+- Before it runs a chained hook, the pre-push hook sets `TRAMPO_PASS_PRE_PUSH`. A pre-push hook that finds it set does the
+  whole check and runs no chained hook, so nothing calls itself without end and setting it by hand skips no check. It does
+  skip the chained hooks. A chained hook may call back from a folder that is in no repository: the push is then judged as
+  the workspace's own. One that closed its input hands over no refs, so that second run has nothing to judge. Git itself
+  always hands them over, and the first run judged them.
+- A push is the workspace's own when git's answer says so or when the hook runs in the workspace's top folder. So a push
+  told of a copy of the git folder is checked from there too. From a linked worktree or any other folder it is not.
 - Where the machine's git config names one hooks folder for every repository, that folder is left as it is. The
   install sets the repository's own local hooks-path setting to its `.git/hooks` folder and writes pass-through
   stubs there, so the machine's hooks still run for the workspace.
@@ -286,7 +295,8 @@ These are stated in `core/protocols/gates.md` as known ways past the hooks.
   text can't tell the folder, a check that needs it lets the command through: after branches that end in different
   folders, after a `cd` behind `||`, and for a function's commands when a later `cd` moves. An `if`, a `&&` or a loop
   with a `cd` is read as if it ran once. The agent check does not read a quoted argument this way, so a commit message
-  in single quotes that names a command in backticks passes in a worker. Still missed: a command in a heredoc whose body
+  in single quotes that names a command in backticks passes in a worker, and so does a group inside a text given to a
+  shell: `bash -c '(launchctl load x)'`. Still missed: a command in a heredoc whose body
   is given to a shell, or in a `case` inside a substitution that is an argument (`cat "$(case a in a) ...;; esac)"`,
   `cat <(case a in a) ...;; esac)`); a control file written, or a push piped, in backticks or a quoted substitution; and
   zsh's own forms `repeat 3 { }`, `=( )`, `{x}` with no spaces and `if [[ ]] { }`.
@@ -310,6 +320,25 @@ These are stated in `core/protocols/gates.md` as known ways past the hooks.
 - A no typed while a call is running is seen only once the runtime delivers it, when that call ends. It does not stop
   a gated call already let through: interrupt the turn for that.
 - A machine where no session has run has no pre-push hook, and a person can skip it.
+- The pre-push hook runs in git's own push from a repository where a session start installed it, and nowhere else. The
+  gate hook refuses the plain forms of a push that skips it, written out in a folder the text tells. These get past both:
+  - `git send-pack`, or `git config core.hooksPath <folder>` and a push after it, in a folder the text doesn't tell:
+    `cd "$DIR" && git send-pack ...`, `git -C "$DIR"`, after `cd -` or `popd`, or after a `cd` that may not have run;
+  - the hooks folder moved in another way: the `core` section removed, or a config file outside the repository written
+    with `--file`;
+  - an alias stored earlier that runs `git send-pack`, a program name built at run time, and a script or another
+    language that pushes;
+  - a push from another clone of the workspace, where no session has run, or one told of a copy of its git folder from
+    anywhere but the workspace's top folder;
+  - a call from outside the workspace that names it with `git -C`;
+  - a hook file made not executable;
+  - a change on the remote's side: a remote that is a folder on this machine or a host the account can log in to
+    (a fetch or a ref written there, `git receive-pack` run by hand), a bundle fetched there, and the code host's own page
+    or interface;
+  - a remote helper (`git remote-https`) driven by hand, and a program with its own git that runs no hooks.
+
+  `git svn dcommit` and `git p4 submit` run no pre-push hook either. They send to another system and don't move the
+  team branch. The backstop for all of these is the branch rule on the code host.
 - The pre-push check asks every workspace of the repository that a session started in. One besides the last stops
   counting once its `workspace.yaml` is gone, from the team branch too if it was there, or once its folder is gone or
   renamed. With the file gone from disk the check takes the team branch to be `main`, so a team on another branch has no
