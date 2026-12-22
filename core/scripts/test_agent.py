@@ -1078,10 +1078,10 @@ class NeverList(NeverListWorld):
 
         reads = agent.prepush.control_changes
 
-        def fails(ws, commit, **how):
+        def fails(ws, commit, *how):
             if commit == sha:
                 raise agent.prepush.CannotTell('git diff-tree failed')
-            return reads(ws, commit, **how)
+            return reads(ws, commit, *how)
         with mock.patch.object(agent.prepush, 'control_changes', fails):
             self.assertEqual(self.mon()[0], 'told')
             self.mon()

@@ -1808,11 +1808,12 @@ def never_changed(ws, name, now, dry):
     tip, commits = team_commits(ws, scan.get('tip'), now)
     # the workspace's own first commit came before any approver, so the first reading leaves it out
     first = '' if scan.get('tip') or not tip else common.git(ws, 'rev-list', '--first-parent', '--max-parents=0', tip)[1]
+    versions = prepush.Versions(ws, tip, landed=True)
     for commit, author in commits:
         if commit == first:
             continue
         try:
-            paths = prepush.control_changes(ws, commit, landed=True)
+            paths = prepush.control_changes(ws, commit, versions)
         except prepush.CannotTell:
             flagged[f'never:{commit}'] = 'a commit on the team branch could not be read; check it by hand'
             continue

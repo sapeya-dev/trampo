@@ -171,9 +171,18 @@ name does not say its effect is made strong by listing its name under `strong_ga
   `slots/` or another control folder needs that folder's yes. One in place of a folder above control files (`.claude`,
   `memory`) has no name a yes can carry, so an approver approves that commit by name.
 
-  A merge that brings in approved changes asks nothing again. It answers for a control file when its version is in
-  neither parent, or when it keeps one side's version over a change on the other, unless the team's copy reads that way
-  already. A forced push that leaves out the team's own change to a control file is refused.
+  What the team reads now in a control file gives way only to a version whose own commit had the team's last change to
+  that file in its history. A yes given on a branch that had not taken that change in does not stand against it, whatever
+  its date. Any other version gives way in a merge to a later one, to the team's, or to the one git takes by itself
+  because the other side reads as it did where the two split. So a merge that brings in approved changes asks nothing, and
+  neither does a conflict settled with the team's version, also when the team changes the file again before the push. Any
+  other merge answers for the file. It gets an `Approved-by:` line, or an approver approves it by name. When the team
+  changed the file after the yes, the refusal names the file and spells out that yes, which covers the one commit. A
+  forced push that leaves out the team's own change to a control file is refused.
+
+  Two merges are asked about although git makes them without a conflict: one that combines both sides' lines into a text
+  neither had, and one that would drop a change of the team's that git does not see. Git compares the files at the split
+  and now, so it misses a change the team made and took back, made on both sides, or chose in a merge with a yes.
 - **storage: files.** The file changes only through `event.py journal --approval proposals/<file>.md`, after an
   approver said yes to that proposal by name; the proposal lists the file under `target:`. The health check fails a
   control file written any other way.

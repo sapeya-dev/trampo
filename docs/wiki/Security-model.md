@@ -95,9 +95,12 @@ or change in it.
 
 Every commit in the push is read, the first commit of a merged branch included, and so is every kind of change: a
 deletion, a rename, a file mode, a link or a submodule in place of a file or of a whole control folder. A name counts in
-any letter case and with any characters in it. A merge needs its own yes for a control file when its version is in no
-parent, or when it undoes or drops a change one side made. It needs none for bringing in approved changes, or for
-settling a conflict the way the team's copy has it.
+any letter case and with any characters in it. After a push the check allows, each control file reads as the team last
+shared it, or as an approver said yes to in a commit that already had the team's last change to that file in its history.
+So a merge needs its own yes when its version is in no parent, or when it replaces what the team reads now by a version
+written without it: an approver the team removed doesn't come back through an edit approved on a branch that had not seen
+the removal. A merge needs none for bringing in approved changes, or for settling a conflict with the team's version,
+also when the team changes the file again before the push.
 
 Known limits: a copy that reached the team branch before this rule, or past the hook, with another time or none cannot
 be told from a second message. A merge yes is weaker: an exact copy of a used one opens no second merge, but a merge
