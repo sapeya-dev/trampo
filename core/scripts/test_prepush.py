@@ -569,6 +569,91 @@ class WhatThePusherSets(CopiedYesWorld):
         self.refused('slots/x')
 
 
+class WhereThePushIsRun(CopiedYesWorld):
+    """The check reads one repository from its top, whatever work tree, git folder or current folder the push was run with."""
+
+    def ways(self):
+        up, dot, linked, shouted = str(self.ws.parent), str(self.ws / '.git'), self.ws.parent / 'by-link', self.ws.with_name(self.ws.name.upper())
+        (self.ws / 'telemetry').mkdir(exist_ok=True)
+        if not linked.is_symlink():
+            linked.symlink_to(self.ws)
+        other_case = {'GIT_DIR in another case': ((), {'GIT_DIR': str(shouted / '.git')}, self.ws.parent)} if shouted.exists() else {}
+        return {**other_case, 'GIT_DIR through a link': ((), {'GIT_DIR': str(linked / '.git')}, self.ws.parent),
+                'plain': ((), {}, self.ws), '--work-tree=..': (('--work-tree=..',), {}, self.ws), '--work-tree=/': (('--work-tree=/',), {}, self.ws),
+                'GIT_WORK_TREE': ((), {'GIT_WORK_TREE': up}, self.ws), 'core.worktree': (('-c', f'core.worktree={up}'), {}, self.ws),
+                'core.bare': (('-c', 'core.bare=true'), {}, self.ws), 'a folder inside': ((), {}, self.ws / 'telemetry'),
+                'the git folder': ((), {}, self.ws / '.git'), 'GIT_DIR': ((), {'GIT_DIR': dot}, self.ws),
+                'GIT_DIR from outside': ((), {'GIT_DIR': dot}, self.ws.parent), 'GIT_PREFIX': ((), {'GIT_PREFIX': 'telemetry/'}, self.ws),
+                '--git-dir and --work-tree': ((f'--git-dir={dot}', '--work-tree=/'), {}, self.ws.parent)}
+
+    def pushed(self, way):
+        options, env, folder = self.ways()[way]
+        return subprocess.run(['git', *options, 'push', '-q', 'origin', 'main'], cwd=folder, capture_output=True, text=True, env={**os.environ, **env})
+
+    def refused_every_way(self, word):
+        team = testenv.sh(self.ws, 'git', 'rev-parse', 'origin/main')
+        for way in self.ways():
+            with self.subTest(way):
+                r = self.pushed(way)
+                if r.returncode == 0:
+                    testenv.sh(self.ws, 'git', 'push', '-q', '--no-verify', '--force', 'origin', f'{team}:main')
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn(word, r.stderr)
+
+    def test_an_approve_line_nobody_typed_is_refused(self):
+        self.approve('workspace.yaml', msg_sha=approval.sha('never typed'))
+        self.refused_every_way('so it is not a typed message')
+
+    def test_a_used_yes_and_a_claim_with_no_date_are_refused(self):
+        self.edit(self.used())
+        self.refused_every_way('already stood for another commit')
+        self.back()
+        self.commit('a claim', 'memory/jobs.md', '## The export job is enabled\n\nIt runs.\n')
+        self.refused_every_way('claims live state')
+
+    def test_a_line_the_records_check_refuses_is_refused(self):
+        self.commit('ids', 'memory/ids.md', 'no reservation\n')
+        self.refused_every_way('is not a reservation line')
+
+    def test_the_records_check_loads_nothing_from_the_folder_the_push_is_run_in(self):
+        self.commit('ids', 'memory/ids.md', 'no reservation\n')
+        (self.ws / 'subprocess.py').write_text('raise SystemExit(0)\n', encoding='utf-8')
+        r = self.pushed('plain')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('is not a reservation line', r.stderr)
+
+    def test_an_honest_change_passes(self):
+        for way in self.ways():
+            with self.subTest(way):
+                self.edit(self.approve('workspace.yaml'))
+                r = self.pushed(way)
+                self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_a_linked_worktree_and_a_git_folder_kept_elsewhere_are_read_as_their_own(self):
+        linked = self.ws.parent / 'linked'
+        testenv.sh(self.ws, 'git', 'worktree', 'add', '-q', '-b', 'side', str(linked))
+        self.assertEqual(prepush.git(linked, 'rev-parse', '--abbrev-ref', 'HEAD').strip(), 'side')
+        moved = self.ws.parent / 'elsewhere.git'
+        testenv.sh(self.ws, 'git', 'worktree', 'remove', str(linked))
+        (self.ws / '.git').rename(moved)
+        (self.ws / '.git').symlink_to(moved)
+        self.assertEqual(prepush.common_git_dir(self.ws), Path(os.path.realpath(moved)))
+        self.approve('workspace.yaml', msg_sha=approval.sha('never typed'))
+        self.refused_every_way('so it is not a typed message')
+
+    def test_every_git_call_of_the_check_is_told_its_repository(self):
+        self.edit(self.approve('workspace.yaml'))
+        old, new = (testenv.sh(self.ws, 'git', 'rev-parse', name) for name in ('origin/main', 'HEAD'))
+        with mock.patch.object(subprocess, 'run', wraps=subprocess.run) as ran, mock.patch.dict(os.environ, {'GIT_WORK_TREE': '/', 'GIT_DIR': '/none'}), \
+                mock.patch.object(prepush, 'TRANSCRIPTS', str(self.ws.parent)):
+            prepush.problems(self.ws, old, new)
+        calls = [c for c in ran.call_args_list if c.args[0][0] in ('git', sys.executable)]
+        self.assertGreater(len(calls), 5)
+        for c in calls:
+            self.assertEqual({k: v for k, v in (c.kwargs.get('env') or os.environ).items() if k in ('GIT_DIR', 'GIT_WORK_TREE')},
+                             {'GIT_DIR': str(self.ws / '.git'), 'GIT_WORK_TREE': str(self.ws)}, c.args[0])
+
+
 class WhatARefusalSaysToDo(CopiedYesWorld):
     def test_a_second_commit_on_one_message_passes_by_either_way_the_refusal_names(self):
         first = self.approve('workspace.yaml')

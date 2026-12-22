@@ -36,15 +36,27 @@ MARK = 'trampo pre-push'
 TRANSCRIPTS = None
 
 
+# what git hands its hooks about the place a push was run from: a path given to git is read from there
+PLACES = ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_IMPLICIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_PREFIX')
+
+
 class CannotTell(Exception):
     pass
 
 
+def own_env(ws):
+    """The environment for a git call on the workspace's repository from its top, wherever and however the push was run."""
+    env = {k: v for k, v in os.environ.items() if k not in PLACES and not k.endswith('_PATHSPECS')}
+    dot = Path(os.path.abspath(ws)) / '.git'
+    if dot.exists():
+        env.update(GIT_DIR=str(dot), GIT_WORK_TREE=str(dot.parent))
+    return {**env, 'GIT_GRAFT_FILE': os.devnull}
+
+
 def call(ws, *args, **how):
     """One git call whose answer rests on the objects alone: no replace ref, graft, commit graph or pathspec setting counts."""
-    env = {k: v for k, v in os.environ.items() if not k.endswith('_PATHSPECS')}
     return subprocess.run([*common.GIT, '-c', 'core.commitGraph=false', '-C', str(ws), *args], capture_output=True, timeout=60,
-                          env={**env, 'GIT_GRAFT_FILE': os.devnull}, **how)
+                          env=own_env(ws), **how)
 
 
 def git(ws, *args):
@@ -88,7 +100,8 @@ def records_check(ws, old, new):
     the check reaches a checkout it is refusing, and a push cannot swap the check it is judged by. A team branch that holds
     none yet is judged by the copy that ships with the core."""
     source = at(ws, old, records_check_path) or (Path(__file__).resolve().parent / 'records_check.py').read_text(encoding='utf-8')
-    r = subprocess.run([sys.executable, '-B', '-', str(ws), old, new], input=source, capture_output=True, text=True, timeout=120)
+    r = subprocess.run([sys.executable, '-I', '-B', '-', str(ws), old, new], input=source, capture_output=True, text=True, timeout=120,
+                       env=own_env(ws))
     if r.returncode not in (0, REFUSED):
         raise CannotTell(f'the records check could not run: {(r.stderr or r.stdout).strip()[-200:]}')
     return r.stdout.splitlines() if r.returncode else []
@@ -473,7 +486,7 @@ def ours(ws):
         if here.returncode != 0:
             raise CannotTell('it was not run from inside a repository')
         here_dir = Path(here.stdout.strip())
-    return here_dir == common_git_dir(ws)
+    return os.path.samefile(here_dir, common_git_dir(ws))
 
 
 def then(ws, name, args, text=None):
@@ -500,8 +513,9 @@ def message(ws, args):
             if dot.is_dir() and not dot.is_symlink():
                 replay = any((dot / n).exists() for n in ('CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge'))
             else:
-                replay = any(Path(git(ws, 'rev-parse', '--git-path', n).strip()).exists()
-                             for n in ('CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge'))
+                paths = subprocess.run(['git', 'rev-parse', *(a for n in ('CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge')
+                                                             for a in ('--git-path', n))], capture_output=True, text=True)
+                replay = any(Path(p).exists() for p in paths.stdout.splitlines())
             body = subprocess.run(['git', 'stripspace', '--strip-comments'], input=Path(args[0]).read_text(encoding='utf-8'),
                                   capture_output=True, text=True).stdout.strip() if not replay else ''
             if not replay and body:

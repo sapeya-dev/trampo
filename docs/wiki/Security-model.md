@@ -83,13 +83,15 @@ unanswered ask is a no.
   another language passes them. Behind them, the backstop for the team copy is origin's own protection: a protected
   branch that takes changes only through review, which setup tells a team to turn on.
 
-On git a control-file change also needs an `Approved-by:` line on its commit, tied to a recorded yes. The pre-push
-hook refuses a control-file change headed for the team branch without it. One yes covers one commit. A yes is the
-typed message or the reply its record points to, with its gate and its subject, so a copy of a used record under a new
-id is refused, from any clone. Which yes was used is read from the whole history, in git's own objects: no git
-setting, graft or replace ref of the person who pushes brings one back, and a shallow clone has to fetch the rest
-first. The same words typed again later are a new yes. A record that is new to the team's copy must carry the text and
-the time of a message in the transcript, and a record a commit cites may not leave the ledger or change in it.
+On git a control-file change also needs an `Approved-by:` line on its commit, tied to a recorded yes. The pre-push hook
+refuses a control-file change headed for the team branch without it. One yes covers one commit. A yes is the typed
+message or the reply its record points to, with its gate and its subject, so a copy of a used record under a new id is
+refused, from any clone. Which yes was used is read from the whole history, in git's own objects: no git setting, work
+tree, current folder, graft or replace ref of the person who pushes brings one back, and a shallow clone has to fetch
+the rest first. That holds for a push the check runs on. One that skips the check meets only the gate hook and the
+branch rule on the code host. The same words typed again later are a new yes. A record that is new to the team's copy
+must carry the text and the time of a message in the transcript, and a record a commit cites may not leave the ledger
+or change in it.
 
 Known limits: a copy that reached the team branch before this rule, or past the hook, with another time or none cannot
 be told from a second message. A merge yes is weaker: an exact copy of a used one opens no second merge, but a merge
