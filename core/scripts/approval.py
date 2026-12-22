@@ -135,8 +135,9 @@ def approved_text(ws, rel):
     """A control file as the team last agreed it: origin's copy on storage: git once there is one, else the file
     on disk. An unshared edit in this copy counts for nothing."""
     if storage_of(ws) == 'git' and git(ws, 'rev-parse', '--verify', '-q', common.team_ref(ws))[0]:
-        ok, out = git(ws, 'show', f'{common.team_ref(ws)}:{rel}')
-        return out + '\n' if ok else ''
+        ok, out = git(ws, 'show', f'{common.team_ref(ws)}:{rel}', strip=False)
+        # the blank lines on top stay, so that a line number is the file's own
+        return '\n' * out[:len(out) - len(out.lstrip())].count('\n') + out.strip() + '\n' if ok else ''
     f = Path(ws) / rel
     return f.read_text(encoding='utf-8') if f.is_file() else ''
 
@@ -206,7 +207,8 @@ POINTS_BACK = re.compile(r"\b(?:no|not|don'?t|wait|hold|stop)\b(?:\W+[\w']+){0,2
 
 def action_words(gate):
     """The words of a gated action's name that a person would use for it."""
-    return tuple(w for w in WORD.findall(str(gate).lower()) if len(w) > 3)
+    name = re.sub(re.escape(common.AGAIN).replace(r'\{\}', r'\d+') + '$', '', str(gate))
+    return tuple(w for w in WORD.findall(name.lower()) if len(w) > 3)
 
 
 def verdict(text, key, also=(), action=()):

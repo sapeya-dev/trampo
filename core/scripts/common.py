@@ -49,40 +49,77 @@ def machine_zone():
     return at[1] if at and known_zone(at[1]) else ''
 
 
-def parse_yaml(text):
+# what a setting may read as before anything is written under it
+NOTHING_YET = (None, '', [], '{}', 'null', '~')
+# the lists under run: that hold a worker back: an item lost from one leaves it less guarded than the team believes
+GUARD_LISTS = ('credential_dirs', 'credential_env', 'denied_env', 'forbidden_domains', 'outward_tools', 'probe_must_fail', 'probe_must_pass')
+AGAIN = ' (before line {})'
+
+
+def parse_yaml(text, aside=None):
     """The subset workspace.yaml uses: scalars, one level of nested maps, lists of scalars, and a list of scalars under
-    a key of a nested map."""
-    out, key, sub = {}, None, None
-    for raw in text.splitlines():
+    a key of a nested map. A line that does not fit takes no gate and no guard away. Of a name given twice the last counts, since
+    an earlier one could allow more, but what only holds a session back is joined: the GUARD_LISTS, `gated_commands` and
+    `strong_gates`. `aside` gets (number, block) of each such line."""
+    out, key, sub, column = {}, None, None, 0
+    aside = [] if aside is None else aside
+    for n, raw in enumerate(text.splitlines(), 1):
         line = raw.split(' #', 1)[0].rstrip()
-        if not line.strip() or line.lstrip().startswith('#'):
+        body = line.strip()
+        if not body or body.startswith('#'):
             continue
+        k, colon, v = (part.strip() for part in line.partition(':'))
+        held, depth = out.get(key), len(line) - len(line.lstrip())
+        table = held if isinstance(held, dict) else {}
+        # under approvers a stray dash ends the list as any name does: an item below it could become an approver
+        dash = body[0] == '-' and line != '---' and key != 'approvers'
+        odd = not colon or body[0] == '-' or key is None
         if not line.startswith(' '):
-            k, _, v = line.partition(':')
-            key, sub, v = k.strip(), None, v.strip()
-            out[key] = scalar(v) if v else None
-        elif line.strip().startswith('- ') or line.strip() == '-' and takes_items(out.get(key), sub):
-            item = scalar(line.strip()[2:].strip())
-            nested = out.get(key) if isinstance(out.get(key), dict) else {}
-            if sub in nested and (nested[sub] == '' or isinstance(nested[sub], list)):
-                nested[sub] = nested[sub] or []
-                nested[sub].append(item)
-                continue
-            if not isinstance(out.get(key), list):
-                out[key] = []
-            out[key].append(item)
+            odd = (not colon or body[0] == '-' or line[0] == '\t' or k in out) and (line != '---' or bool(out))
+            if not dash:
+                key, sub = k, None
+                kept = out.get(k) if k in ('gated_commands', 'strong_gates', 'run') and isinstance(out.get(k), (dict, list)) else {}
+                if k == 'run':
+                    kept = {g: kept[g] for g in GUARD_LISTS if g in kept and isinstance(kept[g], list)} if isinstance(kept, dict) else {}
+                out[k] = kept or (scalar(v) if v else None)
+        elif body.startswith('- ') or body == '-' and takes_items(held, sub):
+            into, at = (table, sub) if sub in table and (table[sub] == '' or isinstance(table[sub], list)) else (out, key)
+            odd = key is None or into is out and not isinstance(held, list) and held not in NOTHING_YET
+            if not odd or key in ('approvers', 'strong_gates'):
+                into[at] = into[at] if isinstance(into.get(at), list) else []
+                into[at].append(scalar(body[2:].strip()))
+        elif key == 'strong_gates':
+            odd = True
         else:
-            if not isinstance(out.get(key), dict):
-                out[key] = {}
-            k, _, v = line.strip().partition(':')
-            sub = k.strip()
-            out[key][sub] = scalar(v.strip())
+            before = table.get(k)
+            odd = (odd or k in table or held is not table and held not in NOTHING_YET
+                   or isinstance(table.get(sub), list) and depth > column)
+            out[key] = table
+            if key == 'gated_commands' and isinstance(before, str) and before:
+                table[k + AGAIN.format(n)] = before
+            if key != 'run' or k not in GUARD_LISTS or not (before and isinstance(before, list)):
+                table[k] = scalar(v)
+            if not dash:
+                sub, column = k, depth
+        if odd:
+            aside.append((n, key))
     return out
 
 
 def takes_items(value, sub):
     """Whether a bare `-` is an empty item here: an item among a table's settings would replace the whole table."""
     return not isinstance(value, dict) or sub != '-' and (value.get(sub) == '' or isinstance(value.get(sub), list))
+
+
+def unplaced(text, copy=''):
+    """Why no worker may start under this workspace.yaml: each line that does not fit, with no text of it and no block name
+    Trampo does not know, since a person may have pasted a secret there."""
+    aside = []
+    parse_yaml(text, aside)
+    seed = (HERE.parent / 'seeds' / 'workspace.yaml').read_text(encoding='utf-8') if aside else ''
+    known = {'gates', 'strong_gates', *re.findall(r'(?m)^(?:# )?([a-z_]+):', seed)}
+    return [f'workspace.yaml{copy}, line {n}, ' + (f'under {block}:, ' if block in known else '')
+            + 'does not fit what stands above it or names a setting again: no worker starts until a person fixes it' for n, block in aside]
 
 
 def scalar(v):
@@ -432,13 +469,13 @@ def team_ref(ws):
     return f'refs/remotes/origin/{branch_of(ws)}'
 
 
-def git(ws, *args, timeout=8):
+def git(ws, *args, timeout=8, strip=True):
     """(ok, stdout) of one git call in the workspace."""
     try:
         r = subprocess.run([*GIT, '-C', str(ws), *args], capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.SubprocessError):
         return False, ''
-    return r.returncode == 0, r.stdout.strip()
+    return r.returncode == 0, r.stdout.strip() if strip else r.stdout
 
 
 def config_dir():
