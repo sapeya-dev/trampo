@@ -866,9 +866,11 @@ def say_unjudged(ws):
             return
         given = any('hookspath' in v.lower() for k, v in os.environ.items() if k.startswith(('GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_KEY_')))
         install = shlex.join([sys.executable, '-B', str(Path(__file__).resolve()), 'install', str(ws)])
+        install = install if install.isprintable() else 'prepush.py install <workspace>'
         fix = ('To have a push judged, push without the core.hooksPath setting this one was given' if given else
                f'To put this check first, a person unsets any core.hooksPath this repository sets itself, then runs: {install}')
-        print(f'the pre-push check was handed no refs, so it judged nothing: another hook runs first, {shown(first, 300)}\n{fix}', file=sys.stderr)
+        # print would leave the text in a buffer, and an unreadable stderr would then fail the push when Python exits
+        os.write(2, f'the pre-push check was handed no refs, so it judged nothing: another hook runs first, {shown(first, 300)}\n{fix}\n'.encode())
     except Exception:
         pass
 

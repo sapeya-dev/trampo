@@ -2187,6 +2187,31 @@ class NothingReachedTheCheck(MachineWideHooksWorld):
                       'that calls this check has to pass its own input on). Fix what it names and push again', r.stderr)
         self.assertNotIn(self.SAID, r.stderr)
 
+    def test_a_push_whose_messages_nobody_can_read_still_goes_on(self):
+        gone, end = os.pipe()
+        os.close(gone)
+        self.addCleanup(os.close, end)
+        for name, call, push in (('reader gone', '', 'git push -q origin main'), ('closed by the push', '', 'git push -q origin main 2>&-'),
+                                 ('closed by the hook', '2>&-', 'git push -q origin main')):
+            with self.subTest(name):
+                self.first(f'cat > /dev/null; "{self.stub}" "$@" {call}')
+                testenv.sh(self.ws, 'git', 'commit', '-q', '--allow-empty', '-m', name)
+                r = subprocess.run(['/bin/sh', '-c', push], cwd=self.ws, stdout=subprocess.PIPE, stderr=end, timeout=60)
+                self.assertEqual(r.returncode, 0)
+                self.assertEqual(testenv.sh(self.origin, 'git', 'rev-parse', 'main'), testenv.sh(self.ws, 'git', 'rev-parse', 'main'))
+
+    def test_a_workspace_path_that_is_not_printable_gives_no_command_to_paste(self):
+        odd = Path(self.tmp.name) / 'w\x1b[31ms'
+        self.ws.rename(odd)
+        self.ws = odd
+        self.point_at(None)
+        prepush.install(odd)
+        self.point_at(self.shared)
+        self.first(f'cat > /dev/null; "{odd}/.git/hooks/pre-push" "$@"')
+        said = self.goes_on(self.push())
+        self.assertTrue(all(map(str.isprintable, said)), said)
+        self.assertTrue(said[1].endswith('runs: prepush.py install <workspace>'), said)
+
     def test_the_printed_command_puts_ours_first_and_ends_the_message(self):
         self.first(f'cat > /dev/null; "{self.stub}" "$@"')
         self.unapproved()
@@ -2249,16 +2274,16 @@ class NothingReachedTheCheck(MachineWideHooksWorld):
                 if failure:
                     raise failure
                 return real(args, **how)
-            err = io.StringIO()
-            with contextlib.chdir(self.ws), contextlib.redirect_stderr(err), mock.patch.object(sys, 'stdin', io.StringIO('')), \
+            err = []
+            with contextlib.chdir(self.ws), mock.patch.object(os, 'write', lambda fd, text: err.append((fd, text.decode()))), mock.patch.object(sys, 'stdin', io.StringIO('')), \
                     mock.patch.object(prepush, 'then', return_value=0), mock.patch.object(subprocess, 'run', ran):
                 self.assertEqual(prepush.main(['run', str(self.ws), 'origin']), 0)
-                self.assertEqual((len(asked), self.SAID in err.getvalue()), (1, failure is None))
+                self.assertEqual((len(asked), [fd for fd, text in err if self.SAID in text]), (1, [] if failure else [2]))
                 self.assertLessEqual(asked[0][1], 5)
-                err.truncate(0)
+                err.clear()
                 asked.clear()
                 prepush.say_unjudged(linked)
-            self.assertEqual((len(asked), self.SAID in err.getvalue()), (1, failure is None))
+            self.assertEqual((len(asked), [fd for fd, text in err if self.SAID in text]), (1, [] if failure else [2]))
 
 
 if __name__ == '__main__':

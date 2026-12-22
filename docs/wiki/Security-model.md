@@ -194,7 +194,8 @@ A standing grant is a written entry in `memory/shared/grants.md` that opens a ga
   and a repository that sets its own `core.hooksPath` unsets it first), or to push without the `core.hooksPath` setting
   given to that one push. It says so too when that hook passes its input on and nothing is new, since the two look the
   same. When the check runs first it says nothing, and when git can't tell which hook it runs, or takes over 5 seconds,
-  it says nothing either (issue #254).
+  it says nothing either (issue #254). It is silent too for a push from a linked worktree whose own or relative
+  `core.hooksPath` runs another hook, since it asks git from the workspace's folder.
 - A push is the workspace's own when git's answer says so or when the hook runs in the workspace's top folder. So a push
   told of a copy of the git folder is checked from there too. From a linked worktree or any other folder it is not.
 - Where the machine's git config names one hooks folder for every repository, that folder is left as it is. The
