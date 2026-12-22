@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -1045,7 +1046,8 @@ class AdoptedCommit(Case):
         import contextlib, io, event
         self.commit('add an approver by hand', 'workspace.yaml', (self.ws / 'workspace.yaml').read_text() + 'caps:\n  file_words: 900\n')
         self.full = testenv.sh(self.ws, 'git', 'rev-parse', 'HEAD')
-        self.short = self.full[:8]
+        # bash reads digits right before a > as a file number, so an id of digits alone would leave the command
+        self.short = re.match(r'.{7,}?[a-f]', self.full)[0]
         self.sitting = f'{Path(self.tmp.name).name}-adopt'
         with contextlib.redirect_stdout(io.StringIO()):
             event.main(['open', '--ws', str(self.ws), '--kind', 'adhoc', '--subject', 'tidy-up', '--session', self.sitting])
@@ -1078,6 +1080,10 @@ class AdoptedCommit(Case):
 
     def test_nothing_is_recorded_without_the_approvers_own_yes_naming_that_commit(self):
         self.assertIn('needs a yes', self.adopt(('human', 'please sort out that push')))
+        for command in (f'2>&1 {self.short}', f'{self.short} > 0123abcd', f'{self.short}>out.txt', f'> 0123abcd {self.short} 2>&1', f'{self.short})'):
+            self.assertIn(f'needs a yes for {self.short} from', self.adopt(('human', 'please sort it out'), commit=command))
+        self.assertIn('name the commit', self.adopt(('human', 'Yes, I approve commit 2>&1.'), commit='2>&1'))
+        self.assertIn('name the commit', self.adopt(('human', f'Yes, I approve commit {self.short}.'), commit=f"0 # it's {self.short}"))
         self.assertIn('needs a yes', self.adopt(('human', 'Yes, I approve commit 0123abcd.')))
         self.assertIn('not an approver', self.adopt(('human', f'Yes, I approve commit {self.short}.'), who='Sam Okoro'))
         self.assertEqual(self.records(), [])

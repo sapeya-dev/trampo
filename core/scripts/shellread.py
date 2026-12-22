@@ -532,15 +532,19 @@ ONLY_READS = re.compile(r'^\s*(?:\S*/)?(?:cat|head|tail|less|more|ls|wc|file|sta
 PIPED_TO_A_RUNNER = re.compile(r'\|\s*(?:\w+\s+)?(?:[^\s|]*/)?(?:(?:ba|z|da|k)?sh|xargs|python[\d.]*|node|ruby|perl)\b')
 
 
+def only_kept(before, rest):
+    """Whether a heredoc's body is only stored, printed or recorded, by its opener's line before and after the opener."""
+    line = before + rest
+    return bool(KEEPS_ITS_INPUT.search(segments(before)[-1] + rest)) and not re.search(r'\||\$\(|`', line) and not HANDS_ON.search(line)
+
+
 def run(cmd):
-    """What the command runs, as (text, words) for each part: the text is what a gate pattern is tested against, the
-    words are every argument of that part. Left out of the text: a part that only reads or prints and sends its output
-    to no file, a commit or tag message, the quoted notes handed to the event script, and a heredoc body one of those
-    keeps. A part that redirects its output is tested whole, the file it writes included."""
+    """What the command runs, as (text, words) for each part: the text a gate pattern is tested against, and every argument
+    with its redirects dropped. Left out of the text: a part that only reads or prints and sends its output to no file, a
+    commit or tag message, the quoted notes handed to the event script, and a heredoc body one of those keeps. A part that
+    redirects its output is tested whole, the file it writes included."""
     def said(m):
-        opener = m.group(1) + m.group(4)
-        fed = segments(m.group(1))[-1] + m.group(4)
-        return opener if KEEPS_ITS_INPUT.search(fed) and not re.search(r'\||\$\(|`', opener) and not HANDS_ON.search(opener) else m.group(0)
+        return m.group(1) + m.group(4) if only_kept(m.group(1), m.group(4)) else m.group(0)
 
     fed, out = bool(PIPED_TO_A_RUNNER.search(cmd)), []
     for seg in segments(HEREDOC.sub(said, cmd)):
@@ -550,9 +554,9 @@ def run(cmd):
         text = MESSAGE.sub(' ', seg) if COMMIT.search(seg) else seg
         if not fed and RECORDS.search(seg) and not HANDS_ON.search(QUOTED.sub('', seg)):
             text = QUOTED.sub(lambda q: q.group(0) if re.search(r'\$\(|`', q.group(0)) or not re.search(r'\s', q.group(0)) else ' ', text)
-        toks, full = words(text), words(seg)
-        if toks and full:
-            out.append((' '.join(toks[0]), full[0]))
+        toks = words(text)
+        if toks:
+            out.append((' '.join(toks[0]), [w for command in commands(seg) for w in command]))
     return out
 
 
@@ -898,6 +902,45 @@ def texts_to_run(toks):
             shell = True
         elif shell and re.fullmatch(r'-[a-zA-Z]*c[a-zA-Z]*', tok):
             runs = True
+    return out
+
+
+# a heredoc whose text becomes part of a quoted argument: tool --body "$(cat <<'EOF'
+IN_AN_ARGUMENT = re.compile(r'"\$\(\s*cat\s*$')
+
+
+def carried(opener):
+    """Whether a heredoc's body is text its line only keeps or passes on as an argument, and runs nowhere."""
+    if opener.text.rfind('<<', opener.text.rfind('\n', 0, opener.start) + 1, opener.start) >= 0:
+        return False
+    before, rest = opener.before, opener.rest
+    argument = IN_AN_ARGUMENT.search(before) and '|' not in before + rest and not HANDS_ON.search(before + rest)
+    return bool(argument) or only_kept(before, rest)
+
+
+def commands_within(text, depth=0):
+    """The commands of a text, those in its heredocs and in the text it hands to a shell, eval or trap on their own."""
+    if depth > RUN_TEXT_DEPTH:
+        return []
+    out, bodies = commands(text), split_heredocs(text, carried)[1] if '<<' in text else []
+    # the substitutions of an expanded body are among the commands already, but not a heredoc inside one
+    inner = [t for toks in out for t in texts_to_run(toks)] + [b for b in bodies if '<<' in b or not isinstance(b, Expanded)]
+    return out + [toks for t in inner for toks in commands_within(t, depth + 1)]
+
+
+@functools.lru_cache(maxsize=8)
+def calls(cmd):
+    """(text, words) of each command the shell would run, nested ones on their own, without comments and redirects."""
+    fed, out = bool(PIPED_TO_A_RUNNER.search(cmd)), []
+    for toks in commands_within(cmd):
+        text = ' '.join(toks)
+        if not fed and not toks.writes and ONLY_READS.search(text) and not RUNS_INSIDE.search(text.replace('$()', '')):
+            continue
+        if COMMIT.search(text):
+            text = ' '.join(t for before, t in zip(['', *toks], toks) if not re.fullmatch(r'-[a-zA-Z]*m|--message', before) and not t.startswith('--message='))
+        elif not fed and RECORDS.search(text):
+            text = ' '.join(t for t in toks if not re.search(r'\s', t))
+        out.append((text, toks))
     return out
 
 
