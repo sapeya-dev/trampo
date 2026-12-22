@@ -55,7 +55,9 @@ command that parks the item, with its open question as a blocker. Run it, then d
 worktree, where the old worker's work still is. `state` also writes one `spawn` line in the run's ledger for each worker
 that ended, with the model and effort it really used (`unknown` when its transcript does not say), and `confirm` does so
 for an item that passes; a worker continued after that gets no second line. When it prints no such command, a worker may still run: do what it
-names, and put what only a person can do to the person. Read the phase log. Read each worker's report, and `run.py publish` each one that handed something
+names, and put what only a person can do to the person. When it cannot tell, it asks for a fact and dispatch refuses until it has it,
+also for a parked item. Find the worker's session and write its id in the item's worker cell with the printed command. Only when you know
+that none runs, type the printed command that says it is gone: the ledger keeps who said so and when. When you do not know, ask the person. Read the phase log. Read each worker's report, and `run.py publish` each one that handed something
 over. Read the items from the tracker. Sweep the open review requests in a helper that returns a digest. Update the register and dispatch what is now free. When nothing is free and nothing changed, the tick is over: do not poll by hand, the background wait wakes you.
 
 ## After a restart of this session

@@ -212,6 +212,12 @@ name does not say its effect is made strong by listing its name under `strong_ga
   neither had, and one that would drop a change of the team's that git does not see. Git compares the files at the split
   and now, so it misses a change the team made and took back, made on both sides, or chose in a merge with a yes.
 
+  Two names of a control file that differ only in the case of the letters a to z are one file to these rules. So a
+  merge that brings in `SLOTS/x` after the team changed or deleted `slots/x` answers for it. A branch whose name
+  differs from the team branch only in letter case, any letter's, or in how an accent is stored counts as the team
+  branch. A push that creates one is refused with the right name, one that deletes it is refused, and one that updates
+  it is checked against the team's copy as last fetched.
+
   A merge yes is used once for each review it names, by the message's hash or the reply's id, whatever time its record
   carries: a merge does not read the transcript, so the time proves nothing there. The same words typed again are no new
   yes for that review, whoever types them: the approver types it in other words, such as with the full head commit. A
