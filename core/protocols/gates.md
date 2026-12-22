@@ -58,6 +58,12 @@ Three things open a gate, and the assistant can write none of them.
    doubt it is a no. It counts only when the person at the keyboard, as the machine names them, is an approver.
    Otherwise the assistant hands over the exact draft, says who can approve, and parks.
 
+   A message typed while the assistant is working counts too, from the moment the runtime delivers it, and each message
+   counts once. The order is by when it was typed: a yes that waited in the queue does not outrank a no typed after it.
+   A yes typed during a turn must name the subject, even where a yes sent between turns may use other words, because it may have been
+   typed before the ask. A short refusal typed during a turn counts against the gated command that turn runs, named or
+   not. Text queued as a shell command, and a message from another agent or a notification, never counts.
+
    For a file change that waits outside the workspace the subject is the file's name. While that write is the only
    one waiting in the sitting, a yes typed after it was refused may also name it by the words of its file name the
    hook printed (a code such as `acct-77` whole, a word of five letters or more by its start). With two or more
@@ -192,6 +198,8 @@ stop one that is trying. Known ways past, all confirmed on the system these hook
 - The transcript and the bridge records a yes is read from are ordinary files on the machine, and so is git's hook
   file with the transcript folder written in it. The guard on them is a hook that reads commands: a folder copied
   or moved into place, a path reached after a `cd`, and a write from another language all get past it.
+- A no typed while a call is running is seen only once the runtime delivers it, when that call ends. A gated call
+  that was already let through is not stopped by it: a person interrupts the turn for that.
 - A machine where no session has run has no pre-push hook, and a person can skip it.
 - The hook is installed only in the workspace repository's own hooks folder. A repository whose own `core.hooksPath`
   a person set to another folder gets no hook until they unset it, and the session start says so.

@@ -367,6 +367,23 @@ class TheApproval(Case):
             setup.show(self.ws, setup.answers_of(self.answers), now=SHOWN_AT + 3600)
         self.assertIn('have not answered since it was shown', self.refused(('human', 'Yes, go ahead with the setup.')))
 
+    def test_an_answer_typed_while_the_assistant_works_is_read_like_any_other(self):
+        def midturn(text, stamp):
+            return {'type': 'attachment', 'sessionId': 's1', 'timestamp': stamp, 'attachment': {
+                'type': 'queued_command', 'prompt': text, 'commandMode': 'prompt', 'origin': {'kind': 'human'}}}
+        self.show()
+        agree, wait = 'Yes, go ahead with the setup.', 'Wait with the setup.'
+        self.says(midturn(agree, '2026-01-05T08:59:00.000Z'))
+        self.assertIn('have not answered since', self.run_setup('build', status=1))
+        self.says(('human', agree), midturn(wait, '2026-01-05T09:05:00.000Z'))
+        self.assertIn('not an agreement', self.run_setup('build', status=1))
+        queued = {'type': 'user', 'sessionId': 's1', 'origin': {'kind': 'human'}, 'message': {'content': agree},
+                  'timestamp': '2026-01-05T09:09:00.000Z', 'sentAtMs': (SHOWN_AT + 60) * 1000}
+        self.says(midturn(wait, '2026-01-05T09:05:00.000Z'), queued)
+        self.assertIn('not an agreement', self.run_setup('build', status=1))
+        self.says(midturn(wait, '2026-01-05T09:05:00.000Z'), midturn(agree, '2026-01-05T09:06:00.000Z'))
+        self.assertIn('Robin Vale agreed to the setup summary', self.run_setup('build'))
+
     def test_an_agreement_is_for_the_summary_as_shown(self):
         self.show()
         self.says(('human', 'Yes, go ahead with the setup.'))
