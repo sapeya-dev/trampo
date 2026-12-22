@@ -616,6 +616,10 @@ def check(ws, rebuild=False):
     fails += check_improvements(ws, files)
     import run
     fails += run.team_problems(cfg.get('run') if isinstance(cfg.get('run'), dict) else {})
+    try:
+        run.worker_model(cfg)
+    except run.Refused as e:
+        fails.append(str(e))
     f2, w2 = extra_checks(ws, cfg, events, files)
     f4, w4 = check_findings(ws)
     f2, w2 = f2 + f4, w2 + w4

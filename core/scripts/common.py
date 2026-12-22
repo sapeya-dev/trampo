@@ -648,8 +648,15 @@ def append(ws, sid, event, ts=None):
         raise SystemExit(why)
     path = Path(ws) / 'telemetry' / 'events' / f'{sid}.jsonl'
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open('a', encoding='utf-8') as fh:
-        fh.write(json.dumps(event, ensure_ascii=False) + '\n')
+    line = (json.dumps(event, ensure_ascii=False) + '\n').encode('utf-8')
+    with path.open('ab', buffering=0) as fh:
+        done = fh.write(line)
+        if done != len(line):
+            end = fh.tell()
+            # a line another session added since then stays
+            if fh.seek(0, os.SEEK_END) == end:
+                fh.truncate(end - done)
+            raise OSError(f'{path.name} took only part of a line: is the disk full?')
     return event
 
 

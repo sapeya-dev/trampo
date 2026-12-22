@@ -153,6 +153,23 @@ class Emit(Case):
         self.emit('--ev', 'usage', '--usage', '{"turns": 4, "cost_usd": null}')
         self.assertEqual(self.events()[-1]['usage']['turns'], 4)
 
+    def test_a_runs_start_and_end_say_what_the_controller_ran_on_then(self):
+        f = Path(self.ws) / 'transcript.jsonl'
+        line = lambda i, model, effort: json.dumps({'type': 'assistant', 'effort': effort, 'message': {'id': f'm{i}', 'model': model}}) + '\n'
+        f.write_text(line(1, 'claude-sonnet-5-6', 'high'))
+        common.pin_transcript('c1', str(f))
+        given = dict(sid='lead', subject='export', session='c1')
+        start = event.emit(self.ws, event.emit_args(kind='run', ev='start', **given))
+        f.write_text(f.read_text() + line(2, 'claude-opus-5-6', 'medium'))
+        end = event.emit(self.ws, event.emit_args(kind='run', ev='end', outcome='abandoned', **given))
+        self.assertEqual([(e['model'], e['effort']) for e in (start, end)], [('claude-sonnet-5-6', 'high'), ('claude-opus-5-6', 'medium')])
+        f.write_text('[' * 200000 + '\n' + line(3, 'claude-opus-5-6', 'low'))
+        nested = event.emit(self.ws, event.emit_args(kind='run', ev='start', sid='deep', subject='deep', session='c1'))
+        self.assertEqual(nested['effort'], 'low')
+        blind = event.emit(self.ws, event.emit_args(kind='run', ev='start', sid='other', subject='other', session='c9'))
+        self.assertEqual((blind['model'], blind['effort']), ('unknown', 'unknown'))
+        self.assertNotIn('model', event.emit(self.ws, event.emit_args(kind='card', ev='start', sid='w', subject='W-1', session='c1')))
+
     def test_lines_only_a_hook_or_the_journal_writes_are_never_emitted_by_hand(self):
         self.emit('--ev', 'start')
         for ev in ('approve', 'write', 'remove'):
