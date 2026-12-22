@@ -3,7 +3,8 @@
 
   run.py --ws W --run R plan ITEM...            read each item from the tracker slot, write the run ledger, print the lanes
   run.py --ws W --run R state [ITEM]            open blockers, where every item is, what can be dispatched now, and whose
-                                                worker has ended, with what to do about it
+                                                worker has ended, with what to do about it; without ITEM also the
+                                                worktrees of finished items, each with the command that removes it
   run.py --ws W --run R write FILE|-            apply a batch to the three files, as one commit of those files
   run.py --ws W --run R dispatch ITEM --brief F --worktree DIR
                                                 check the item may start, bind its worktree, write its sandbox
@@ -541,7 +542,108 @@ def state(run, item=None):
         lines += [f'  {i}: {deaf}'] if deaf else []
         old = phase in PROVEN and outdated(run, i)
         lines += [f'  {i}: {old}'] if old else []
-    return lines
+    return lines + finished_worktrees(run, listing)
+
+
+# for reading all worktrees of one `state` together, so many large ones never hold it up
+LOOK_SECONDS = 10
+LOW_SPACE = 10 * 10**9
+
+
+def gb(size):
+    return f'{size / 1e9:.1f} GB' if size >= 10**8 else 'under 0.1 GB'
+
+
+def low_space(folder):
+    """The warning that the disk of this folder is nearly full, as a list of no or one line."""
+    free = shutil.disk_usage(folder).free
+    return [f'warning: only {gb(free)} is free on the disk of {folder}, and a full disk stops every worker. Before you make another '
+            'worktree, look at the finished ones `run.py state` lists'] if free < LOW_SPACE else []
+
+
+def size_of(tree, seconds):
+    try:
+        r = subprocess.run(['du', '-sk', str(tree)], capture_output=True, text=True, errors='replace', timeout=max(seconds, 0))
+        return gb(int(r.stdout.split()[0]) * 1024)
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return 'size not measured'
+
+
+def worktrees(ws):
+    """{worktree still there: [(run, item) dispatched into it]}, from the settings dispatch wrote: a closed item has no binding."""
+    out = {}
+    for f in sorted((Path(ws) / 'sessions').glob('*/workers/*.settings.json')):
+        try:
+            tree = json.loads(f.read_text(encoding='utf-8'))['sandbox']['filesystem']['allowWrite'][0]
+            if os.path.isdir(tree):
+                out.setdefault(os.path.realpath(tree), []).append((f.parent.parent.name, f.name.removesuffix('.settings.json')))
+        except (OSError, ValueError, LookupError, TypeError):
+            continue
+    return out
+
+
+def held_files(tree, seconds):
+    """What the worktree holds beside its commits, by count and top folder, or '' when nothing."""
+    tops = {'changed': [], 'untracked': [], 'ignored': []}
+    try:
+        ok, out = common.git(tree, 'status', '--porcelain', '-z', '--no-renames', '--ignored', '--untracked-files=all', timeout=max(seconds, 0), strip=False)
+    except UnicodeDecodeError:
+        ok = False
+    if not ok:
+        raise Refused('its files could not be listed in time')
+    for code, path in ((e[:2], e[3:]) for e in out.split('\0') if e):
+        tops[{'??': 'untracked', '!!': 'ignored'}.get(code, 'changed')].append(path.split('/')[0] + '/' if '/' in path else 'top folder')
+    return ' and '.join(f"{len(t)} {kind} file{'s' if len(t) > 1 else ''} ({', '.join(shown(n, 40) for n in list(dict.fromkeys(t))[:5])}"
+                        f"{', and more' if len(set(t)) > 5 else ''})" for kind, t in tops.items() if t)
+
+
+def finished(ws, tree, users, listing):
+    """(branch, the repository's git folder) of a worktree nobody needs; Refused says in a phrase why it may still be needed."""
+    for name, item in users:
+        run = Run(ws, name)
+        phase = run.phases().get(item, 'Open')
+        if phase not in CLOSED:
+            raise Refused(f'{item} of run {name} has it too and is at {phase}')
+        fate = worker_fate(run, item, listing)[0]
+        if fate not in ('ended', 'gone'):
+            raise Refused(f'the worker of {item} still runs' if fate == 'live' else f'whether the worker of {item} still runs cannot be told')
+    for b in map(common.read_binding, common.binding_files()):
+        if not b or os.path.realpath(str(b.get('worktree'))) == tree:
+            raise Refused('a dispatch still holds it' if b else 'a dispatch binding cannot be read')
+    git = git_folders(tree)
+    if not git or git[0] == git[1]:
+        raise Refused('it is a clone of its own, which git worktree does not remove' if git else 'git cannot tell whose worktree it is')
+    ok, ref = common.git(tree, 'symbolic-ref', '-q', 'HEAD')
+    if not ok:
+        # a commit made there after this look would go with the worktree, and git would not refuse
+        raise Refused('no branch is checked out in it')
+    branch = ref.removeprefix('refs/heads/')
+    ok, n = common.git(tree, 'rev-list', '--count', 'HEAD', '--not', f'--exclude={branch}', '--branches', '--remotes')
+    if not ok or n != '0':
+        raise Refused(f"{n} commit{'s are' if n != '1' else ' is'} on no branch but {branch} and not on the remote as last fetched" if ok
+                      else 'git could not compare its commits')
+    return branch, git[1]
+
+
+def finished_worktrees(run, listing):
+    """The worktrees of this run's closed items, for a person to remove: nothing here removes one."""
+    phases, lines, until = run.phases(), [], time.monotonic() + LOOK_SECONDS
+    for tree, users in worktrees(run.ws).items():
+        mine = ', '.join(i for name, i in users if name == run.name and phases.get(i) in CLOSED)
+        if not mine:
+            continue
+        try:
+            branch, shared = finished(run.ws, tree, users, listing)
+            held = held_files(tree, until - time.monotonic())
+        except Refused as why:
+            lines.append(f'  {mine}: not listed as finished: {why} ({shown(tree, 200)})')
+            continue
+        lines += [f'  {mine}: {shown(tree, 200)}, {size_of(tree, until - time.monotonic())}, branch {branch}. '
+                  + (f'It holds {held}.' if held else 'Nothing in it is uncommitted, untracked or ignored.'),
+                  f"    {shlex.join(['git', '-C', shared, 'worktree', 'remove', tree])}"]
+    head = ('worktrees of closed items: Trampo removes none. A person reads what one holds and types its command. Git refuses the command while '
+            'changed or untracked files are there: commit, move or delete them first. It deletes ignored files without asking.')
+    return low_space(run.ws) + ([head] + lines if lines else [])
 
 
 def worker_marks(ws, item):
@@ -2046,6 +2148,8 @@ def main(argv=None):
             print('\n'.join(merge(run, a.item)))
         elif a.cmd == 'dispatch':
             print(dispatch(run, a.item, a.brief, a.worktree))
+            for line in low_space(a.worktree):
+                print(line, file=sys.stderr)
             warning = env_warning(worker_config(run.ws))
             if warning:
                 print(warning, file=sys.stderr)
