@@ -1490,6 +1490,8 @@ def by_hand(run, item):
              ['python3', '-B', str(Path(__file__).resolve().with_name('sync.py')), top]]
     steps = steps if claims.on_git(run.ws) else [['rm', '--', *(f'{top}/{f}' for f in files)]]
     return (f"its worker is said to be gone, and claims of another copy for {item} still stand: {'; '.join(f'{n} ({what})' for n, what in away.values())}. "
+            f'If some time has passed, or a claim no longer says the time shown here, dispatch {item} again instead of typing this step: a '
+            'renewed claim can keep its time, and the step would remove it. '
             f"A person removes them and shares that: `{' && '.join(map(shlex.join, steps if claims.store(run.ws) != 'HEAD' else steps[:2]))}`. "
             f'Then dispatch {item} again')
 

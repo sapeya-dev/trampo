@@ -1856,7 +1856,7 @@ class DeadWorker(DispatchWorld):
         self.to('parked')
         before = self.held()
         if ports:
-            self.by_hand(self.refused('claims of another copy for W-1 still stand', 'by run export', *(n for n, _ in claims.shared(self.ws))))
+            self.by_hand(self.refused('claims of another copy for W-1 still stand', 'dispatch W-1 again instead of typing this step', 'by run export', *(n for n, _ in claims.shared(self.ws))))
             before = set()
         self.go()
         self.assertEqual(self.held(), before | set(ports))
