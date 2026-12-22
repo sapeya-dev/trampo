@@ -331,7 +331,7 @@ class Accounted(Case):
         self.base(**{'.gitattributes': '*.guard filter=guard\n'})
         self.theirs('theirs', **{'theirs.md': 'theirs\n'})
         self.mine('a.guard', 'one\n')
-        self.commit(self.ws, 'after it', **{'fine.md': 'fine\n'})
+        self.commit(self.ws, 'after it', **{'b.guard': 'two\n'})
         self.filter('false')
         before, shared = self.rev('HEAD'), self.rev('refs/heads/main', self.origin)
         code, text = self.sync(*self.MODE)
@@ -341,7 +341,7 @@ class Accounted(Case):
         self.assertEqual((self.rev('HEAD'), self.rev('refs/heads/main', self.origin)), (before, shared))
         self.filter('cat')
         self.ends_with('a.guard', 'one\n')
-        self.assertTrue((self.ws / 'fine.md').exists())
+        self.assertTrue((self.ws / 'b.guard').exists())
 
     def test_only_the_commit_a_colleague_shared_with_more_is_skipped_and_named(self):
         self.base(**{'b.md': 'one\n'})
@@ -405,8 +405,55 @@ class Accounted(Case):
         self.assertTrue((self.ws / 'late.md').exists())
 
 
+    def test_a_message_is_kept_as_it_is(self):
+        sh = lambda repo, *args, **kw: subprocess.run(['git', '-C', str(repo), *args], check=True, capture_output=True, **kw).stdout
+        messages = [b'#12 log\n', b'# only\n# comments\n', b';own comment char\n', b'ends in \\\n', b'caf\xe9 \xff\n', b'a\n\n\n# b  \n\n', b'']
+        sh(self.ws, 'config', 'core.commentChar', ';')
+        for n, message in enumerate(messages):
+            with self.subTest(message):
+                # git itself writes a message that is not UTF-8 as the same text in UTF-8
+                kept = message.decode('latin-1').encode() if b'\xe9' in message else message
+                self.theirs(f'theirs {n}', **{self.LEDGER: (self.ws / self.LEDGER).read_text() + f'theirs {n}\n'})
+                with (self.ws / self.LEDGER).open('a') as f:
+                    f.write(f'mine {n}\n')
+                sh(self.ws, 'commit', '-q', '-a', '--allow-empty-message', '--cleanup=verbatim', '-F', '-', input=message)
+                code, text = self.sync(*self.MODE)
+                self.assertEqual((code, self.level()), (0, True), text)
+                self.assertEqual(sh(self.ws, 'cat-file', 'commit', 'HEAD').split(b'\n\n', 1)[1], kept)
+                self.assertIn(f'theirs {n}\nmine {n}\n', (self.ws / self.LEDGER).read_text())
+
+    def test_a_line_a_colleague_shared_in_a_file_they_renamed_is_skipped(self):
+        text = ''.join(f'line {n}\n' for n in range(12))
+        self.base(**{'docs/a.md': text})
+        self.mine('docs/a.md', text + 'mine\n')
+        testenv.sh(self.other, 'git', 'pull', '-q')
+        testenv.sh(self.other, 'git', 'mv', 'docs/a.md', 'docs/z.md')
+        self.theirs('theirs', **{'docs/z.md': text + 'mine\nmore\n'})
+        self.assertRegex(self.ends_with('docs/z.md', text + 'mine\nmore\n'), 'skipped, .*mine 1')
+
+    def test_a_ledger_line_shared_out_of_turn_does_not_stop_the_ones_after_it(self):
+        self.base(**{self.LEDGER: '1\n'})
+        self.theirs('theirs', **{self.LEDGER: '1\nm1\ntheirs\n'})
+        for n, lines in enumerate(('1\nm0\n', '1\nm0\nm1\n', '1\nm0\nm1\nm2\n')):
+            self.commit(self.ws, f'mine {n}', **{self.LEDGER: lines, f'n{n}.md': 'n\n'})
+        self.assertNotIn('conflict', self.ends_with(self.LEDGER, '1\nm1\ntheirs\nm0\nm2\n'))
+        self.assertTrue(all((self.ws / f'n{n}.md').exists() for n in range(3)))
+
+
 class AccountedStranding(Accounted):
     MODE = ('--strand',)
+
+    def test_one_commit_git_cannot_replay_is_set_aside_and_the_rest_is_shared(self):
+        self.base(**{'.gitattributes': '*.guard filter=guard\n'})
+        self.theirs('theirs', **{'theirs.md': 'theirs\n'})
+        self.mine('a.guard', 'one\n')
+        self.commit(self.ws, 'after it', **{'fine.md': 'fine\n'})
+        self.filter('false')
+        before = self.rev('HEAD')
+        text = self.ends_with('fine.md', 'fine\n')
+        self.assertRegex(text, 'set aside: .*mine 1')
+        self.assertIn('smudge filter', text)
+        self.assertEqual(testenv.sh(self.ws, 'git', 'for-each-ref', '--format=%(objectname)', 'refs/sync/stranded/').strip(), before)
 
 
 class Resumed(Case):

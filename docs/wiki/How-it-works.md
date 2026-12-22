@@ -133,7 +133,9 @@ Each person works in their own clone. A session commits only the paths it wrote 
 `core/scripts/sync.py`, which replays local commits onto the team branch in a throwaway worktree. The checkout
 itself is never pulled, stashed or rebased. Before the push, every local commit has been replayed, or was
 skipped and is named because the team's copy already has it or replaying it changes nothing. A commit that git cannot
-replay stops the sync, which names it, says why and leaves the branch as it was.
+replay stops the sync, which names it, says why and leaves the branch as it was. The sync at a session start runs in the
+background with no time limit. It sets such a commit aside, names it and shares the rest, and stops only when git fails
+for every commit.
 
 The stop hook holds a turn that leaves its own files, its session ledger or a file one of its shell commands wrote
 uncommitted or unshared, and names each. A session start syncs in the background and installs git's hooks in the workspace

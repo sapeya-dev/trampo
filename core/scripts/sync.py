@@ -5,7 +5,7 @@
   sync.py <workspace> --continue  after resolving a replay conflict in the folder it printed; refused, before
                                   anything is pushed, while a person's git worktree lock is on that folder
   sync.py <workspace> --abort     drop the replay; the branch is left as it was
-  sync.py <workspace> --strand    as the default, but a commit that conflicts is skipped and kept on
+  sync.py <workspace> --strand    as the default, but a commit that cannot be replayed is skipped and kept on
                                   refs/sync/stranded/<time>; the branch still moves
 
 Exit: 0 level or a dispatched worker, 1 refused (nothing changed), 2 a conflict is waiting, 3 another sync is running.
@@ -35,6 +35,8 @@ NAME = 'trampo-sync'
 FILE_MODES = {'000000', '100644', '100755'}
 # without it git reads a name such as [a].md as a pattern, which matches other files too
 LITERAL = '--literal-pathspecs'
+# a commit's message is kept as it is: git's own cleanup drops lines that start with #
+AS_IS = ('-c', 'commit.cleanup=verbatim')
 # long enough that no line of a file reads as one of these conflict markers
 MARK = 97
 HUNK = re.compile(rb'(?ms)^<{%d} o\r?\n(.*?)^\|{%d} b\r?\n(.*?)^={%d}\r?\n(.*?)^>{%d} m\r?\n' % ((MARK,) * 4))
@@ -63,10 +65,10 @@ def run(cwd, *args, binary=False):
 
 
 def raw(cwd, *args):
-    code, data = run(cwd, *args, binary=True)
-    if code:
-        raise Stop(1, f'git {" ".join(args[:3])} failed')
-    return data
+    r = git(cwd, *args)
+    if r.returncode:
+        raise Stop(1, f'git {" ".join(args[:3])} failed{said(r, cwd)}')
+    return r.stdout
 
 
 def out(cwd, *args):
@@ -158,7 +160,7 @@ class Sync:
         self.list = self.common_dir / f'{NAME}-stranded.txt'
         self.w, self.start, self.local, self.stranded = None, '', [], []
         self.carry, self.keep, self.picking = None, None, False
-        self.todo, self.at = None, ''
+        self.todo, self.at, self.moved = None, '', None
         self.append_only = [EVENT_LOGS, *common.listed(common.config(self.ws), 'append_only')]
 
     # Every session's git shares one lock on origin's ref, so a fetch can lose a race it would win seconds later
@@ -245,24 +247,29 @@ class Sync:
 
     def to_send(self, tip):
         """The commits of tip to replay, oldest first; each other one is named."""
-        theirs, mine = (out(self.ws, 'rev-list', '--reverse', '--topo-order', '--cherry-mark', side, f'{self.origin}...{tip}').split()
-                        for side in ('--left-only', '--right-only'))
-        shared, send = [self.patch(c[1:]) for c in theirs if c[0] == '='], []
-        for mark, c in ((c[0], c[1:]) for c in mine):
+        theirs, mine = ([l.split() for l in out(self.ws, 'rev-list', '--reverse', '--topo-order', '--parents', '--cherry-mark', side,
+                                                f'{self.origin}...{tip}').splitlines()] for side in ('--left-only', '--right-only'))
+        shared, send = [self.patch(c[1:]) for c, *_ in theirs if c[0] == '='], []
+        self.moved = self.moved_since({p for _, *ps in mine for p in ps} - {c[1:] for c, *_ in mine})
+        for mark, c, parents in ((c[0], c[1:], ps) for c, *ps in mine):
             patch = self.patch(c) if mark == '=' else None
             if patch in shared:
                 shared.remove(patch)
                 say(f'skipped, already shared: {self.row(c)}')
-            elif not raw(self.ws, 'diff-tree', '--cc', '--root', '--no-commit-id', c):
+            elif len(parents) > 1 and not raw(self.ws, 'diff-tree', '--cc', '--no-commit-id', c):
                 say(f'skipped, it changes nothing of its own: {self.row(c)}')
             else:
                 send.append(c)
         return send
 
+    def moved_since(self, starts):
+        """The paths origin changed since the oldest commit the local ones start from, or None when there is no such commit."""
+        code, base = run(self.ws, 'merge-base', '--octopus', self.origin, *starts)
+        return None if code else set(fields(self.ws, 'diff', '--name-only', '-z', '--no-renames', base.strip(), self.origin))
+
     def paths_of(self, c):
-        if not ok(self.ws, 'rev-parse', '-q', '--verify', f'{c}~1'):
-            return []
-        return fields(self.ws, 'diff', '--name-only', '-z', '--no-renames', f'{c}~1', c)
+        code, names = run(self.ws, 'diff', '--name-only', '-z', '--no-renames', f'{c}~1', c, binary=True)
+        return [] if code else os.fsdecode(names).split('\0')[:-1]
 
     def git_dir(self):
         return Path(out(self.w, 'rev-parse', '--absolute-git-dir'))
@@ -271,8 +278,12 @@ class Sync:
         return any(fnmatch.fnmatchcase(path, pat) for pat in self.append_only)
 
     # two logs that hold the same lines in another order can merge clean, with a second copy of a line
-    def merge_ledgers(self, c):
-        for path in filter(self.is_append_only, self.paths_of(c)):
+    def merge_ledgers(self, c, clean):
+        """Whether it changed the index after the pick of c."""
+        changed = False
+        for path in self.paths_of(c):
+            if not self.is_append_only(path) or clean and self.moved is not None and path not in self.moved:
+                continue
             base, mine = blob(self.ws, f'{c}~1:{path}'), blob(self.ws, f'{c}:{path}')
             ours, merged = blob(self.w, f'{self.at}:{path}'), blob(self.w, f':{path}')
             if mine is None or ours is None:
@@ -285,17 +296,20 @@ class Sync:
                 if short[l] > 0:
                     short[l] -= 1
                     missing.append(l)
-            if merged is None and missing and have[:len(old)] != old:
+            if merged is None and missing and Counter(old) - Counter(have):
                 continue
             if merged is not None and Counter(lines_of(merged)) == Counter(have + missing):
                 continue
             self.take(path, b''.join(l + b'\n' for l in have + missing) if missing else ours)
+            changed = True
             if missing:
                 say(f"kept both sides' appended lines, origin's first: {shown(path)}")
+        return changed
 
     def take(self, path, data):
         (self.w / path).write_bytes(data)
-        out(self.w, LITERAL, 'add', '--', path)
+        # a file origin renamed is outside the paths checked out here, and git then refuses to add it
+        out(self.w, '-c', 'core.sparseCheckout=false', LITERAL, 'add', '--', path)
 
     # The same change shared once from another worktree has other context, so its replay conflicts on its own lines.
     def drop_shared_hunks(self):
@@ -321,43 +335,60 @@ class Sync:
             out(self.w, 'reset', '-q', '--hard', self.origin)
             self.at = self.head(self.w)
             self.save()
-        waiting = self.git_dir() / 'CHERRY_PICK_HEAD'
+        waiting, first, failed = self.git_dir() / 'CHERRY_PICK_HEAD', self.at, []
+        merges = out(self.ws, 'rev-list', '--no-walk', '--min-parents=2', *self.todo).split() if self.todo else []
         while self.todo:
-            c, r = self.todo[0], None
-            if not waiting.exists() and self.head(self.w) == self.at:
-                main = ['-m', '1'] if ok(self.ws, 'rev-parse', '-q', '--verify', f'{c}^2') else []
-                r = git(self.w, 'cherry-pick', '--allow-empty-message', *main, c)
-                if waiting.exists() or r.returncode == 0:
-                    self.merge_ledgers(c)
-                if r.returncode == 0 and not ok(self.w, 'diff', '--cached', '--quiet'):
-                    picked = self.head(self.w)
-                    out(self.w, 'reset', '-q', '--soft', self.at)
-                    same = ok(self.w, 'diff', '--cached', '--quiet')
-                    r = self.skip(c) if same else git(self.w, 'commit', '-q', '-n', '--allow-empty-message', '-C', picked)
-            if waiting.exists():
-                self.drop_shared_hunks()
-                if self.unmerged():
-                    if not self.strand:
-                        self.stop_on_conflict(c)
-                    self.stranded.append(c)
-                    out(self.w, 'reset', '-q', '--hard')
-                    r = None
-                elif ok(self.w, 'diff', '--cached', '--quiet'):
-                    r = self.skip(c)
-                else:
-                    r = git(self.w, 'cherry-pick', '--continue')
-            if r and (r.returncode or self.head(self.w) == self.at):
-                self.stop_on_failure(c, r)
+            c = self.todo[0]
+            try:
+                self.pick(c, waiting, c in merges)
+                self.at = self.head(self.w)
+            except Stop as e:
+                if not self.strand:
+                    raise
+                run(self.w, 'reset', '-q', '--hard', self.at)
+                if waiting.exists() or self.head(self.w) != self.at:
+                    raise
+                if e.code == 1:
+                    failed.append(e)
+                self.stranded.append(c)
             self.todo.pop(0)
-            self.at = self.head(self.w)
             self.save()
+        if failed and len(failed) == len(self.stranded) and self.at == first:
+            raise failed[0]
+        for e in failed:
+            say(f'set aside: {e}')
 
-    def skip(self, c):
-        out(self.w, 'reset', '-q', '--hard')
-        say(f'skipped, replaying it changes nothing: {self.row(c)}')
+    def pick(self, c, waiting, merge):
+        """Replay c, or skip and name it; raises when a person or git has to settle something first."""
+        here = not waiting.exists()
+        if here:
+            if self.head(self.w) != self.at:
+                return
+            r = git(self.w, *AS_IS, 'cherry-pick', '--allow-empty-message', *(['-m', '1'] if merge else []), c)
+            clean = r.returncode == 0
+            if not clean and not waiting.exists():
+                self.stop_on_failure(c, r)
+            if not self.merge_ledgers(c, clean) and clean:
+                return
+            if clean:
+                out(self.w, 'reset', '-q', '--soft', self.at)
+        self.drop_shared_hunks()
+        if self.unmerged():
+            self.stop_on_conflict(c)
+        if ok(self.w, 'diff', '--cached', '--quiet'):
+            out(self.w, 'reset', '-q', '--hard')
+            say(f'skipped, replaying it changes nothing: {self.row(c)}')
+            return
+        # like a clean pick, a merge the sync made itself runs no commit hook that refuses
+        r = git(self.w, *AS_IS, 'commit', '-q', '--allow-empty-message', *(['-n'] if here else []), '-C', c)
+        if r.returncode:
+            self.stop_on_failure(c, r)
 
     def stop_on_failure(self, c, r):
-        text = f'git could not replay {self.row(c)}{said(r, self.ws)}\nThe branch is untouched. Settle that, then run '
+        text = f'git could not replay {self.row(c)}{said(r, self.ws)}'
+        if self.strand:
+            raise Stop(1, text)
+        text += '\nThe branch is untouched. Settle that, then run '
         # a replay this run started holds nothing settled by hand
         if self.local:
             self.remove_worktree()
@@ -391,7 +422,7 @@ class Sync:
         out(self.ws, 'update-ref', ref, self.start)
         rows = [out(self.ws, 'log', '-1', '--format=%H %s', c) for c in self.stranded]
         self.list.write_text(''.join(r + '\n' for r in rows), encoding='utf-8')
-        say(f'stranded {len(rows)} local commit(s) that conflict with {self.origin}; kept on {ref}:')
+        say(f'stranded {len(rows)} local commit(s) that could not be replayed onto {self.origin}; kept on {ref}:')
         for r in rows:
             say(f'  {shown(r)}')
         say(f'inspect: git log --oneline {self.origin}..{ref}')
