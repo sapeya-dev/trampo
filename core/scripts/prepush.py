@@ -861,6 +861,9 @@ def main(argv=None, beside=()):
         by = '' if w == ws else (f' (by {w}, where a session started too: if it is no workspace, a person removes its workspace.yaml, '
                                  'from the team branch too if it is there)')
         try:
+            # anyone can set the mark, so with the terminal as input nothing shows that a first call judged this push
+            if text is None and (sys.stdin is None or sys.stdin.isatty()):
+                raise ValueError('no pushed refs reach it: the hook that calls this check has to pass its own input on')
             text = sys.stdin.read() if text is None else text
             found = run(w, remote, text.splitlines()) if (w == ws or is_asked(w, text.splitlines())) and ours(w) else []
         except Exception as e:  # the boundary: unsure is a refusal, with the reason
