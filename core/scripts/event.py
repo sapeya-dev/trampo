@@ -1069,7 +1069,8 @@ def green_line(events, since=None, until=None):
     passing = sum(all(u.get(c) is True for c in ('tests', 'review', 'proof')) for _, u in ready.values())
     failed = Counter(c for _, u in raised.values() for c in str(u.get('failed') or '').split(','))
     order = sorted(signed.values(), key=lambda eu: eu[0].get('ts', ''))
-    hours = [(epoch(e.get('ts')) - epoch(ready[e['refs'][0]][0].get('ts'))) / 3600 for e, _ in order if e['refs'][0] in ready]
+    spans = [(epoch(ready[e['refs'][0]][0].get('ts')), epoch(e.get('ts'))) for e, _ in order if e['refs'][0] in ready]
+    hours = [(end - start) / 3600 for start, end in spans if None not in (start, end)]
     items = set(taken)
     cost = Counter()
     for e in events:
@@ -1207,7 +1208,7 @@ def settled(events):
             out.append(e)
         elif e is first[k]:
             tag = tags.get(k) or last[k].get('gap')
-            out.append({**last[k], 'ts': first[k].get('ts'), 'gap': tag if last[k]['verdict'] in PRECISE and tag in GAPS else None})
+            out.append({**last[k], 'ts': first[k].get('ts', ''), 'gap': tag if last[k]['verdict'] in PRECISE and tag in GAPS else None})
     return out
 
 

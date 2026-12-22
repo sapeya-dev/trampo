@@ -1502,6 +1502,15 @@ class Report(Case):
         out = self.run_cmd('stats')
         self.assertIn('review findings: posted 3, accepted 1, rejected 1, ignored 1, not reviewed 1; people accepted 1 of the 2 they decided', out)
 
+    def test_a_label_with_no_time_does_not_stop_a_report_of_a_window(self):
+        self.finding('posted')
+        self.finding('fixed')
+        f = Path(self.ws) / 'telemetry/events/r.jsonl'
+        posted, fixed = map(json.loads, f.read_text().splitlines())
+        del fixed['ts']
+        f.write_text(json.dumps(posted) + '\n' + json.dumps(fixed) + '\n')
+        self.assertIn('review findings: posted 1, accepted 0', '\n'.join(event.report(self.ws, since='2020-01-01')))
+
     def test_a_finding_carries_its_rank_on_the_scale_and_the_report_counts_posted_findings_by_rank(self):
         self.emit('--ev', 'start', '--subject', 'R1', sid='r', kind='review')
         for rank in ('low', 'critical', 'high', 'critical'):

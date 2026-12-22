@@ -153,6 +153,13 @@ class Line(unittest.TestCase):
                          'signed 4 (unchanged 3), hours from ready to signature median 5.5, worker cost per item median $2.50, '
                          'bar: 4 of 20 signed so far, too early to judge')
 
+    def test_a_step_whose_time_is_not_a_date_is_counted_and_left_out_of_the_hours(self):
+        self.item('G-0', 5)
+        self.item('G-1', 7)
+        for f in (self.ws / 'telemetry/events').glob('*.jsonl'):
+            f.write_text(f.read_text().replace('2026-12-01T09:00:00Z', 'soon'))
+        self.assertIn('signed 2 (unchanged 2), hours from ready to signature median 5,', self.line())
+
     def test_with_no_prices_set_the_cost_part_says_so(self):
         self.item('G-0', 5)
         self.assertIn('hours from ready to signature median 5, worker cost: no prices set, bar:', self.line())
