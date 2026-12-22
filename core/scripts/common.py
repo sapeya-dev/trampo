@@ -51,15 +51,16 @@ def machine_zone():
 
 # what a setting may read as before anything is written under it
 NOTHING_YET = (None, '', [], '{}', 'null', '~')
-# named twice, these are joined: they only hold a session back, where an earlier `hooks:` or `approvers:` could allow more
-JOINED = ('run', 'gated_commands', 'strong_gates')
+# the lists under run: that hold a worker back: an item lost from one leaves it less guarded than the team believes
+GUARD_LISTS = ('credential_dirs', 'credential_env', 'denied_env', 'forbidden_domains', 'outward_tools', 'probe_must_fail', 'probe_must_pass')
+AGAIN = ' (before line {})'
 
 
 def parse_yaml(text, aside=None):
     """The subset workspace.yaml uses: scalars, one level of nested maps, lists of scalars, and a list of scalars under
-    a key of a nested map. A line that does not fit takes no gate and no guard away: what is JOINED
-    keeps what it holds, and both patterns of a gate named twice count. Anything else named twice is the last one, and so is
-    `allowed_domains`. `aside` gets (number, block) of each such line."""
+    a key of a nested map. A line that does not fit takes no gate and no guard away. Of a name given twice the last counts, since
+    an earlier one could allow more, but what only holds a session back is joined: the GUARD_LISTS, `gated_commands` and
+    `strong_gates`. `aside` gets (number, block) of each such line."""
     out, key, sub, column = {}, None, None, 0
     aside = [] if aside is None else aside
     for n, raw in enumerate(text.splitlines(), 1):
@@ -77,8 +78,10 @@ def parse_yaml(text, aside=None):
             odd = (not colon or body[0] == '-' or line[0] == '\t' or k in out) and (line != '---' or bool(out))
             if not dash:
                 key, sub = k, None
-                if k not in JOINED or not (out.get(k) and isinstance(out[k], (dict, list))):
-                    out[k] = scalar(v) if v else None
+                kept = out.get(k) if k in ('gated_commands', 'strong_gates', 'run') and isinstance(out.get(k), (dict, list)) else {}
+                if k == 'run':
+                    kept = {g: kept[g] for g in GUARD_LISTS if g in kept and isinstance(kept[g], list)} if isinstance(kept, dict) else {}
+                out[k] = kept or (scalar(v) if v else None)
         elif body.startswith('- ') or body == '-' and takes_items(held, sub):
             into, at = (table, sub) if sub in table and (table[sub] == '' or isinstance(table[sub], list)) else (out, key)
             odd = key is None or into is out and not isinstance(held, list) and held not in NOTHING_YET
@@ -93,8 +96,8 @@ def parse_yaml(text, aside=None):
                    or isinstance(table.get(sub), list) and depth > column)
             out[key] = table
             if key == 'gated_commands' and isinstance(before, str) and before:
-                table[f'{k} (before line {n})'] = before
-            if key != 'run' or k == 'allowed_domains' or not (before and isinstance(before, list)):
+                table[k + AGAIN.format(n)] = before
+            if key != 'run' or k not in GUARD_LISTS or not (before and isinstance(before, list)):
                 table[k] = scalar(v)
             if not dash:
                 sub, column = k, depth

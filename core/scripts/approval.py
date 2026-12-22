@@ -207,7 +207,8 @@ POINTS_BACK = re.compile(r"\b(?:no|not|don'?t|wait|hold|stop)\b(?:\W+[\w']+){0,2
 
 def action_words(gate):
     """The words of a gated action's name that a person would use for it."""
-    return tuple(w for w in WORD.findall(str(gate).lower()) if len(w) > 3)
+    name = re.sub(re.escape(common.AGAIN).replace(r'\{\}', r'\d+') + '$', '', str(gate))
+    return tuple(w for w in WORD.findall(name.lower()) if len(w) > 3)
 
 
 def verdict(text, key, also=(), action=()):

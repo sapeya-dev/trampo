@@ -308,14 +308,14 @@ class EmptyItem(DispatchWorld):
 
     def test_the_items_after_it_count_in_every_list_and_none_of_it_is_an_item(self):
         for place, (_, *lines) in self.PLACES.items():
-            for key in run.GUARD_LISTS:
+            for key in common.GUARD_LISTS:
                 self.assertEqual(common.listed(self.read(key, lines)['run'], key), ['one', 'two'], (place, key))
             for key in ('approvers', 'strong_gates', 'repositories'):
                 self.assertEqual(common.listed(self.read(key, lines, '  ', ''), key), ['one', 'two'], (place, key))
         self.assertEqual(self.read('denied_env', ('-', '- {a}', '-', '-', '- {b}'))['run'], {'denied_env': ['', 'one', '', '', 'two'], 'after': 'x'})
 
     def test_no_worker_starts_and_each_is_told_by_its_list_and_position(self):
-        for key in run.GUARD_LISTS:
+        for key in common.GUARD_LISTS:
             for place, (n, *lines) in self.PLACES.items():
                 with self.subTest(key=key, place=place):
                     said = [p for p in run.team_problems(self.read(key, lines)['run']) if 'filled in' in p]
@@ -333,7 +333,7 @@ class EmptyItem(DispatchWorld):
         self.assertEqual((cfg['gated_commands']['send'], cfg['gated_commands']['deploy']), ('s', 'd'))
 
     def test_a_guard_list_in_another_form_is_refused(self):
-        for key in run.GUARD_LISTS:
+        for key in common.GUARD_LISTS:
             for form in (' TEAM_X=FAKEVALUE', '\n    TEAM_X: FAKEVALUE', ' 86420975', '', ' ""', ' [TEAM_X=FAKEVALUE]'):
                 with self.subTest(key=key, form=form):
                     said = ' '.join(run.team_problems(common.parse_yaml(f'run:\n  {key}:{form}\n')['run']))
@@ -409,12 +409,17 @@ PEOPLE = ['Robin Vale', 'Kai Moss', 'Lee Ash']
 STRAYS = ['- x', ' - x', '  - x', '    - x', '  -', '  word', '    word', 'word', '  a: b', '      a: b', '    a:', '  -x', '    -x', '  -y: p', '    -\tx',
           '\t- x', '\ta: b', '\trun:', '---', '- a: b', 'run', 'run:', 'run: text', 'run:\t# c', 'gated_commands:', 'gated_commands: text',
           'gated_commands:\t# c', 'approvers:', 'approvers: text', '  - Kai Moss', '- Kai Moss', 'strong_gates:', 'strong_gates: x', '  send: other',
-          '  send:', '  denied_env: z', '  denied_env:', '     credential_dirs:', '  credential_dirs: []']
+          '  writable_dirs:', '  allowed_domains:', '    - /again', '  tls_trust_service: true', '  send:', '  denied_env: z', '  denied_env:', '     credential_dirs:', '  credential_dirs: []']
+
+
+OPENS = ('allowed_domains', 'unix_sockets', 'writable_dirs')
 
 
 def right_lines(r):
     team = ['run:']
-    for key in r.sample(run.GUARD_LISTS, r.randint(1, 4)):
+    for key in r.sample(OPENS, r.randint(0, 2)):
+        team += [f'  {key}:', *(f'    - {key}_{i}' for i in range(r.randint(1, 2)))]
+    for key in r.sample(common.GUARD_LISTS, r.randint(1, 4)):
         team += [f'  {key}:', *(f'    - {key}_{i}' for i in range(r.randint(1, 3)))]
     blocks = [['storage: git'], ['approvers:', *(f'  - {p}' for p in r.sample(PEOPLE, r.randint(1, 3)))], [*team, '  model: opus'],
               ['gated_commands:', *(f'  {g}: {g}.*' for g in r.sample(['send', 'deploy', 'post'], r.randint(1, 3)))], ['strong_gates:', '  - post', '  - send']]
@@ -426,10 +431,26 @@ def held_back(cfg):
     """Every gate's pattern, strong gate, guard entry and probe of a reading."""
     gates, team = (cfg[k] if isinstance(cfg.get(k), dict) else {} for k in ('gated_commands', 'run'))
     return {('gate', p) for p in gates.values() if isinstance(p, str) and p} | {('strong', s) for s in common.listed(cfg, 'strong_gates')} | {
-        (key, v) for key in run.GUARD_LISTS for v in common.listed(team, key)}
+        (key, v) for key in common.GUARD_LISTS for v in common.listed(team, key)}
+
+
+def opened(cfg):
+    """What a reading lets a worker reach."""
+    team = cfg['run'] if isinstance(cfg.get('run'), dict) else {}
+    return {(key, v) for key in OPENS for v in common.listed(team, key)} | {(k, team[k]) for k in ('tls_trust_service',) if k in team}
 
 
 class ReadsNoWeaker(unittest.TestCase):
+    def test_of_each_list_under_run_named_twice_only_one_that_holds_a_worker_back_is_joined(self):
+        seed = (HERE.parent / 'seeds/workspace.yaml').read_text()
+        block = re.search(r'(?m)^# run:\n((?:#  .*\n)+)', seed)[1]
+        names = re.findall(r'(?m)^#   ([a-z_]+):', block)
+        self.assertLess({*common.GUARD_LISTS, *OPENS}, set(names))
+        for name in names:
+            for again in ('', 'run:\n'):
+                read = common.parse_yaml(f'run:\n  {name}:\n    - a\n{again}  {name}:\n    - b\n')['run'][name]
+                self.assertEqual(read, ['a', 'b'] if name in common.GUARD_LISTS else ['b'], (name, again))
+
     def test_no_text_takes_a_guard_away_or_makes_an_approver_and_a_right_file_reads_the_same(self):
         for seed in range(6000):
             r = random.Random(seed)
@@ -442,8 +463,14 @@ class ReadsNoWeaker(unittest.TestCase):
             before, now = reader_before(text), common.parse_yaml(text)
             self.assertEqual(held_back(before) - held_back(now), set(), text)
             self.assertEqual(common.listed(now, 'approvers'), common.listed(before, 'approvers'), text)
+            aside = []
+            common.parse_yaml(text, aside)
             if before != now:
-                self.assertTrue(common.unplaced(text), text)
+                self.assertTrue(aside, text)
+            # these alone made the reader before drop the whole block, with what the team opened there
+            strays = {n for n, _ in aside if lines[n - 1].strip().startswith('-') or lines[n - 1] == '  denied_env: z'}
+            without = reader_before('\n'.join(line for n, line in enumerate(lines, 1) if n not in strays))
+            self.assertEqual(opened(now) - opened(before) - opened(without), set(), text)
 
 
 class StrayLine(DispatchWorld):
