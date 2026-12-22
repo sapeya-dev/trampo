@@ -146,11 +146,34 @@ class Writes(unittest.TestCase):
         self.assertEqual(sr.split_heredocs("cat <<'E'\nb\nE")[1], [])
         self.assertEqual(sr.split_heredocs("bash <<'E'\nb\nE")[1], ['b\n'])
 
+    def test_each_command_the_shell_would_run_is_given_on_its_own(self):
+        for cmd, want in (("bash <<'A'\nbash <<'B'\nx 1\nB\nx 2\nA", ['bash', 'bash', 'x 2', 'x 1']), ('cat <<E\nx 0 $(bash <<F\nx 1\nF\n)\nE', ['bash', 'bash', 'x 1']),
+                          ("eval \"bash -c 'x 1; x 2'\"", ["eval bash -c 'x 1; x 2'", 'bash -c x 1; x 2', 'x 1', 'x 2']), ("trap 'x 1' EXIT", ['trap x 1 EXIT', 'x 1']),
+                          ("cat <<'A' <<'B'\nx 1\nA\nx 2\nB", ['x 2']), ('cat <<E\nx 1', ['x 1'])):
+            self.assertEqual([text for text, _ in sr.calls(cmd)], want, cmd)
+
+    def test_a_heredoc_a_line_only_keeps_or_passes_on_is_data_and_its_substitutions_still_run(self):
+        kept = ('cat > n', 'cd a && tee n', 'python3 core/scripts/event.py note', 'git commit -F -', 'tool --body "$(cat')
+        run = ('bash', 'python3 -', 'ssh host', 'sudo tee n | sh', 'cat | sh', 'bash -c "$(cat', 'x "$(sort', 'cat; eval "$(cat', 'xargs')
+        for lines, quote, want in ((kept, "'", 0), (kept, '', 1), (run, "'", 2), (run, '', 2)):
+            for before in lines:
+                word = "it's" if want < 2 else '2'
+                cmd = f"{before} <<{quote}E{quote}\nx {word}\nx `x 1`\nE" + ('\n)"' if '$(' in before else '')
+                found = [text for text, _ in sr.calls(cmd) if text.startswith('x ')]
+                self.assertEqual('x 1' in found, want > 0, cmd)
+                self.assertEqual('x ' + word in found, want > 1, cmd)
+
+    def test_a_command_that_only_prints_is_left_out_unless_its_output_goes_to_a_file(self):
+        for cmd in ('echo x', 'cat x 2>f', 'grep x f >/dev/null', '(echo x) > f'):
+            self.assertEqual(sr.calls(cmd), [], cmd)
+        for cmd in ('echo x > f', 'cat x >> "f"', 'echo x | sh', 'rg --pre ./x y'):
+            self.assertNotEqual(sr.calls(cmd), [], cmd)
+
     def test_many_unclosed_heredocs_are_read_in_time(self):
         import time
         for unit in ('curl <<E\n', "cat <<'E'\n", 'cat <<E ', 'cat <<E\n$(cat <<F\n', 'sh -c a ', 'tee|'):
             cmd = unit * (200_000 // len(unit)) + '\n"curl" -o' + self.P
-            for read in (lambda: sr.shell_write(cmd, NAMES), lambda: sr.write_texts(cmd), lambda: sr.live(cmd), lambda: sr.run(cmd)):
+            for read in (lambda: sr.shell_write(cmd, NAMES), lambda: sr.write_texts(cmd), lambda: sr.live(cmd), lambda: sr.run(cmd), lambda: sr.calls(cmd)):
                 start = time.process_time()
                 read()
                 self.assertLess(time.process_time() - start, 5, unit)

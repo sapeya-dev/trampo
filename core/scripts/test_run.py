@@ -21,12 +21,14 @@ import testenv  # noqa: E402
 import agent  # noqa: E402
 import claims  # noqa: E402
 import common  # noqa: E402
+import doctor  # noqa: E402
 import event  # noqa: E402
 import hooks  # noqa: E402
 import outward  # noqa: E402
 import release_gate  # noqa: E402
 import run  # noqa: E402
 import runtime  # noqa: E402
+import slot  # noqa: E402
 from test_asks import GOOD  # noqa: E402
 from test_slots import mocked  # noqa: E402
 from test_card_check import record  # noqa: E402
@@ -111,6 +113,17 @@ class Records(Case):
     def setUp(self):
         super().setUp()
         self.cmd('plan', 'W-1', 'W-2', 'W-3')
+
+    def test_the_controllers_task_list_beside_the_ledger_survives_a_write_and_passes_the_checks(self):
+        before = doctor.check(self.ws)
+        mine = self.ws / 'sessions/export/tasks.md'
+        mine.write_text('# Tasks: export\n\n- [ ] W-1 is done (in progress)\n')
+        self.write({'op': 'block', 'missing': 'the test site login', 'items': 'W-1', 'owner': 'Robin Vale',
+                    'resume': 'the login works', 'ask': 'access'})
+        self.assertIn('W-1 is done', mine.read_text())
+        self.assertEqual(doctor.check(self.ws), before)
+        call = {'tool_name': 'Write', 'tool_input': {'file_path': str(mine), 'content': 'x'}, 'cwd': str(self.ws), 'session_id': 'c1'}
+        self.assertIsNone(hooks.gate_why(call))
 
     def test_a_blocker_is_one_row_for_the_missing_thing_and_every_item_that_waits(self):
         self.write({'op': 'block', 'missing': 'the test site login', 'items': 'W-1 W-3', 'owner': 'Robin Vale',
@@ -1563,6 +1576,98 @@ class OwnerValidation(Case):
         self.move('Ready for release')
         self.assertEqual(run.Run(self.ws, 'export').phases()['W-1'], 'Ready for release')
         self.assertTrue(any(e.get('gate') == event.OWNER_GATE and e.get('key') == self.ref for e in common.load_events(self.ws)[0]))
+
+    REDIRECTED = ('{0} 2>&1', '{0} > out.txt', '{0} >out.txt 2>&1', '{0} 2>err.txt', '{0} 2> err.txt', '{0} &> all.txt', '{0} &>>all.txt',
+                  '{0} >| out.txt', '{0} >> "my log.txt"', '{0} < /dev/null', '{0} <<< x', '{0}>out.txt', '{0} >&2', '{0} 2>&-',
+                  '2>&1 {0}', '> out.txt {0}', '{0} | tee log.txt', '{0} 2>&1 | head -3', '{0} |& cat', '{0}; ls', '{0} && ls', '{0} &',
+                  '-- {0}', '"{0}" 2>&1', "'{0}' > R99")
+
+    def test_the_owners_yes_names_the_review_however_the_command_is_redirected(self):
+        self.move('Ready')
+        base = 'python3 core/scripts/run.py --ws . --run export validate '
+        spelled = [base + s.format(self.ref) for s in self.REDIRECTED] + [
+            f'python3 core/scripts/run.py --ws . 2>err.txt --run export validate {self.ref}',
+            f'python3 core/scripts/run.py --ws=. --run=validate > R99 validate {self.ref}',
+            f'2>&1 python3 core/scripts/run.py --ws . --run export validate {self.ref}',
+            f'(python3 core/scripts/run.py --ws . --run export validate {self.ref})',
+            f'OUT=$(python3 core/scripts/run.py --ws . --run export validate {self.ref} 2>&1)',
+        ]
+        for command in spelled:
+            with self.subTest(command):
+                said = self.says(command, ('human', 'looks fine, carry on'))
+                self.assertIn(f'needs a yes for {self.ref} from', said or '')
+        for command in spelled:
+            with self.subTest(command):
+                self.assertIn(f'needs a yes for {self.ref} from', self.says(command, ('human', 'Yes, I approve R99.')) or '')
+        self.assertEqual(self.given(), [])
+        self.assertIsNone(self.says(base + f'{self.ref} > R99 2>&1', ('human', f'Yes, I validate {self.ref} as the owner.')))
+        self.assertEqual(self.given(), [self.ref])
+
+    def given(self):
+        return [e.get('key') for e in common.load_events(self.ws)[0] if e.get('ev') == 'approve']
+
+    def test_a_validate_whose_review_cannot_be_read_asks_for_no_yes_and_records_none(self):
+        self.move('Ready')
+        said = [('human', 'Yes, I validate 2>&1 as the owner.'), ('human', 'Yes, I validate validate as the owner.'),
+                ('human', 'Yes, I validate $R as the owner.'), ('human', f'Yes, I validate {self.ref} as the owner.')]
+        for rest in ('', '2>&1', '"2>&1"', '> out.txt', '$R', '"$R"', '$(cat r.txt)', '`cat r.txt`', f'{self.ref} R99', f'R99 -- {self.ref}',
+                     f'{self.ref} --force', '"R99 two"', '"> R99"', 'R*', '{R1,R2}', '-h', "<<'E'\nR99\nE", '../R99'):
+            with self.subTest(rest):
+                why = self.says(f'python3 core/scripts/run.py --ws . --run export validate {rest}', *said) or ''
+                self.assertIn('names no single review request', why)
+                self.assertNotIn('needs a yes', why)
+        self.assertEqual(self.given(), [])
+
+    def test_one_yes_never_covers_the_review_named_in_a_redirect_or_beside_it(self):
+        self.move('Ready')
+        yes = ('human', f'Yes, I validate {self.ref} as the owner.')
+        self.assertIsNone(self.yes(yes))
+        base = 'python3 core/scripts/run.py --ws . --run export validate '
+        for rest in (f'R99 > {self.ref}', f'R99 2>{self.ref}', f'> {self.ref} R99', f'R99 | tee {self.ref}', f'R99 # {self.ref}', f'R99>{self.ref}'):
+            with self.subTest(rest):
+                self.assertIn('needs a yes for R99 from', self.says(base + rest, yes) or '')
+        self.assertIn('needs a yes for R99 from', self.says(f'{base}{self.ref}; {base}R99', yes) or '')
+        self.assertEqual(self.given(), [self.ref])
+
+    def test_a_validate_is_found_behind_a_comment_a_heredoc_and_inside_another_command(self):
+        self.move('Ready')
+        base = 'python3 core/scripts/run.py --ws . --run export validate '
+        yes = ('human', f'Yes, I validate {self.ref} as the owner.')
+        self.assertIsNone(self.yes(yes))
+        for command in (f"# don't wait\n{base}R99", f"cat > n.md <<'EOF'\nit's\nEOF\n{base}R99 > {self.ref}", f'X="$({base}R99)"', f"bash -c '{base}R99'",
+                        f'eval "{base}{self.ref}; {base}R99"', f"{base}{self.ref} # it's ok\n{base}R99", f'{base}R99 > $(date +%F)-{self.ref}'):
+            with self.subTest(command):
+                self.assertIn('needs a yes for R99 from', self.says(command, yes) or '')
+        for command in (f"cat > n.md <<'EOF'\nit's\nEOF\n{base}{self.ref} 2>&1", f'X="$({base}{self.ref} 2>&1)"', f"# it's\n{base}{self.ref} > $(date +%F).log",
+                        f"cat > n.md <<'EOF'\nit's {base}R99\nEOF", 'cat core/scripts/run.py validate R99', f'gh pr create --body "$(cat <<\'EOF\'\n{base}R99\nEOF\n)"'.replace('gh pr', 'tool')):
+            with self.subTest(command):
+                self.assertIsNone(self.says(command, yes))
+        self.assertIn('names no single review request', self.says(f'echo R99 | xargs {base}', yes) or '')
+        self.assertIn('needs a yes for R99 from', self.says(f'echo {base}R99 > do.sh', yes) or '')
+
+    def test_a_merge_is_read_behind_a_heredoc_with_an_apostrophe(self):
+        self.at_ready_for_release()
+        merge = 'python3 core/scripts/slot.py . code-host merge '
+        yes = ('human', f'Yes, merge {self.ref} at {slot.head_of(self.ws, self.ref)}')
+        for before in ("cat > n.md <<'EOF'\nit's\nEOF\n", "# don't wait\n"):
+            with self.subTest(before):
+                self.assertIsNone(self.says(f'{before}{merge}{self.ref} 2>&1', yes))
+                self.assertIsNotNone(self.says(f'{before}{merge}R99 > {self.ref}', yes))
+
+    def test_a_run_named_like_the_verb_is_not_a_validate(self):
+        self.assertIsNone(self.says('python3 core/scripts/run.py --ws . --run validate plan W-1'))
+
+    def test_a_merge_names_its_review_however_it_is_redirected_and_a_merge_that_names_none_is_refused(self):
+        self.at_ready_for_release()
+        merge = 'python3 core/scripts/slot.py . code-host merge '
+        for rest in ('{0} 2>&1', '{0} > out.txt', '2>err.txt {0}', '{0} --rows 2>&1', '--rows {0}', '{0} --timeout 9 &> x', '{0} > R99', '{0} | cat'):
+            with self.subTest(rest):
+                self.assertIn(f'needs a yes for {self.ref} from', self.says(merge + rest.format(self.ref), ('human', 'carry on')) or '')
+        for rest in ('', '2>&1', '"2>&1"', '$R', f'{self.ref} R99', f'R99 {self.ref} > x', '--force'):
+            with self.subTest(rest):
+                why = self.says(merge + rest, ('human', f'Yes, merge {self.ref} at {"a" * 40}'), ('human', 'Yes, merge 2>&1')) or ''
+                self.assertIn('names no single review request', why)
+                self.assertNotIn('needs a yes', why)
 
     def at_ready_for_release(self):
         self.team_off('the owner reviews every change on the code host, 2026-12-17')

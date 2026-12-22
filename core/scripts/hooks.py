@@ -416,7 +416,7 @@ def subject_of_active(ws, data):
 def journal_proposals(cmd):
     """The --approval values of every `event.py journal` the command runs, read from its words, not from its text."""
     found = []
-    for toks in shellread.words(shellread.live(cmd)):
+    for _, toks in shellread.calls(cmd):
         for i, t in enumerate(toks):
             if t.rsplit('/', 1)[-1] != 'event.py' or toks[i + 1:i + 2] != ['journal']:
                 continue
@@ -457,7 +457,7 @@ def agent_names(ws):
 
 
 def slot_call(toks):
-    """A call of the slot runner as the runner itself reads it, or None: its workspace as one word and its timeout
+    """A call of the slot runner as the runner itself reads it, or []: its workspace as one word and its timeout
     option, which it takes anywhere after the verb, left out. A gate pattern is tested against this too, so where the
     words sit in the typed line does not decide whether the gate sees them."""
     at = next((i for i, t in enumerate(toks) if t.rsplit('/', 1)[-1] == 'slot.py'), None)
@@ -465,7 +465,35 @@ def slot_call(toks):
     if '--timeout' in rest[3:]:
         cut = rest.index('--timeout', 3)
         del rest[cut:cut + 2]
-    return 'slot.py WS ' + ' '.join(rest[1:]) if len(rest) >= 3 else None
+    return ['slot.py', 'WS', *rest[1:]] if len(rest) >= 3 else []
+
+
+def subject_words(pattern, text, toks):
+    """The words of a gated command that may name its subject, or None when the pattern does not match it."""
+    program = shellread.program_at(toks)
+    words = [w for n, w in enumerate(toks) if n >= program or not re.match(r'\w+=', w)] or toks
+    if not pattern.search(text):
+        words = slot_call(toks)
+        if not pattern.search(' '.join(words)):
+            return None
+    matched = pattern.search(' '.join(words))
+    start, end = matched.span() if matched else (0, 0)
+    named, at, beside, options, may_be_value = [], 0, False, True, False
+    for word in words:
+        if at < end and at + len(word) > start:
+            named.append(word)
+            options, may_be_value = True, False
+        elif options and word == '--':
+            options, may_be_value = False, False
+        elif options and word.startswith('-') and len(word) > 1:
+            may_be_value = '=' not in word
+        elif may_be_value or at < start and re.match(r'\w+=', word):
+            may_be_value = False
+        else:
+            named.append(word)
+            beside = beside or bool(matched) and at >= end
+        at += len(word) + 1
+    return named if beside else words
 
 
 def gate_patterns(cfg, ws=None):
@@ -488,7 +516,7 @@ def skip_close_why(ws, data, cmd):
     """`event.py close --outcome done` of a card whose QA was recorded as skipped: why no approver's yes to closing it
     that way is on record yet, or None. The yes is recorded here like any other, and the close command reads it."""
     import event
-    for _, toks in shellread.run(cmd):
+    for _, toks in shellread.calls(cmd):
         at = next((i for i, t in enumerate(toks) if t.rsplit('/', 1)[-1] == 'event.py' and toks[i + 1:i + 2] == ['close']), None)
         rest = toks[at + 2:] if at is not None else []
         if at is None or not ('--outcome=done' in rest or any(a == '--outcome' and b == 'done' for a, b in zip(rest, rest[1:]))):
@@ -508,6 +536,18 @@ def skip_close_why(ws, data, cmd):
 HEAD_WORDS = 12
 
 
+def review_named(toks):
+    """(gate, its operands) of a call that validates or merges a review request, or None for any other call."""
+    at = next((i for i, t in enumerate(toks) if t.rsplit('/', 1)[-1] == 'run.py'), None)
+    rest = toks[at + 1:] if at is not None else []
+    while rest and rest[0].startswith('-'):
+        rest = rest[1 if '=' in rest[0] or rest[0] in ('-h', '--help') else 2:]
+    if rest[:1] == ['validate']:
+        return event.OWNER_GATE, rest[2 if rest[1:2] == ['--'] else 1:]
+    words = slot_call(toks)
+    return (event.MERGE_GATE, [w for w in words[4:] if w != '--rows']) if words[2:4] == ['code-host', 'merge'] else None
+
+
 def review_yes_why(ws, data, cmd):
     """`run.py validate <review>` and `slot.py <workspace> code-host merge <review>`: why no approver's yes naming that review
     request is on record yet, or None once it is. The yes is recorded here from the approver's own words, like any other.
@@ -515,16 +555,18 @@ def review_yes_why(ws, data, cmd):
     another head or spent by a merge, is not read again, so a new yes is typed for a new head."""
     import event
     import slot
-    for _, toks in shellread.run(cmd):
-        at = next((i for i, t in enumerate(toks) if t.rsplit('/', 1)[-1] == 'run.py' and 'validate' in toks[i:]), None)
-        merging = re.fullmatch(r'slot\.py WS code-host merge (\S+)(?: --rows)?', slot_call(toks) or '')
-        fields = {}
-        if at is not None:
-            gate, key = event.OWNER_GATE, toks[-1]
+    for _, toks in shellread.calls(cmd):
+        gate, operands = review_named(toks) or (None, [])
+        if not gate:
+            continue
+        if len(operands) != 1 or not slot.FINDING_ID.fullmatch(operands[0]):
+            return (f'{gate}: the command names no single review request that can be read, so no yes is asked for. Write its id '
+                    'plainly, as the only word after the verb: no variable, substitution or heredoc')
+        key, fields = operands[0], {}
+        if gate == event.OWNER_GATE:
             if event.approver_of(ws, gate, key):
                 continue
-        elif merging:
-            gate, key = event.MERGE_GATE, merging.group(1)
+        else:
             head = slot.head_of(ws, key)
             if head is None:
                 return (f'{gate}: the head commit of {key} could not be read from the code-host slot (status), and a merge yes is '
@@ -541,8 +583,6 @@ def review_yes_why(ws, data, cmd):
                 return (f'a merge yes names the head commit it is given at, at least {HEAD_WORDS} characters of it, so that nobody '
                         f'approves a commit pushed after they looked. {key} is at {head} now: an approver types, for example, "{words}"')
             fields = {'accept': accept, 'head': head, 'used': {x for e in event.approvals_of(ws, gate, key) for x in (e.get('msg_sha'), e.get('ref')) if x}}
-        else:
-            continue
         why = ask(ws, data, gate, key, cmd, **fields)
         if why:
             return f'{gate}: {why}'
@@ -553,7 +593,7 @@ def adopt_why(ws, data, cmd):
     """`prepush.py adopt <workspace> <commit>`: why an approver's yes for that commit is not on record yet, or None once
     it is. The record is written here, from the approver's own typed message naming the commit, and never from a
     bridge reply: approving a control file's change after the fact is done by the approver at the keyboard."""
-    for _, toks in shellread.run(cmd):
+    for _, toks in shellread.calls(cmd):
         at = next((i for i, t in enumerate(toks) if t.rsplit('/', 1)[-1] == 'prepush.py' and toks[i + 1:i + 2] == ['adopt']), None)
         if at is None:
             continue
@@ -601,7 +641,8 @@ def direct_slot_why(ws, data, cmd):
     top = Path(ws) / 'slots'
     folders = {os.path.abspath(top), os.path.realpath(top)}
     cwd = data.get('cwd') or str(ws)
-    for toks in shellread.words(cmd):
+    # the second reading starts in the shell's own folder again
+    for toks in [*shellread.words(cmd), ['cd', cwd], *(toks for _, toks in shellread.calls(cmd))]:
         toks = shellread.unwrapped(toks)
         if toks[:1] == ['cd'] and len(toks) > 1:
             cwd = os.path.join(cwd, os.path.expanduser(toks[1]))
@@ -627,10 +668,11 @@ def gated_why(ws, cfg, data, cmd):
     why = direct_slot_why(ws, data, cmd)
     if why:
         return why
-    parts = shellread.run(cmd)
+    parts, commands = shellread.run(cmd), shellread.calls(cmd)
     for gate, pattern in gate_patterns(cfg, ws):
-        args = next((toks for text, toks in parts if pattern.search(text) or pattern.search(slot_call(toks) or '')), None)
-        if not args:
+        runs = [words for text, words in parts if pattern.search(text) or pattern.search(' '.join(slot_call(words)))]
+        runs += [words for words in (subject_words(pattern, *c) for c in commands) if words is not None]
+        if not runs:
             continue
         here = common.active(ws, data.get('session_id'))
         if not here:
@@ -638,14 +680,15 @@ def gated_why(ws, cfg, data, cmd):
                     'session first (event.py open --kind <kind> --subject <subject>)')
         sid, kind = here
         subject = subject_of(ws, sid)
-        g = approval.granted(ws, gate, kind, sid, data.get('cwd') or str(ws), args, cfg)
-        if g:
+        grants = approval.granted(ws, gate, kind, sid, data.get('cwd') or str(ws), runs, cfg)
+        if all(grants):
             common.append(ws, sid, {'ev': 'approve', 'gate': gate, 'by': 'grant', 'via': 'grant', 'subject': subject,
-                                    'ref': shown(g['title'], 100)})
+                                    'ref': shown(grants[0]['title'], 100)})
             continue
-        if not approval.names(' '.join(args), subject):
-            return (f'"{gate}" is a gated action and this command names no {subject}: a yes is for one subject, and the '
-                    'command must name the subject it runs for')
+        if not all(g or approval.names(' '.join(args), subject) for g, args in zip(grants, runs)):
+            return (f'"{gate}" is a gated action and this command names no {subject}: a yes is for one subject, and each gated '
+                    f'command on the line must name it. Write {subject}, or a path that holds it, as a plain argument: a variable, '
+                    "a substitution, a redirect's file or an option's value beside another argument does not count")
         # the one gated action a sitting waits on may be agreed to in the action's own words, typed after it was asked for
         store, waiting = waiting_in(ws, data)
         mine, words = f'{gate}: {subject}', approval.action_words(gate)
