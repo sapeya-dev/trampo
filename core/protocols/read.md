@@ -6,7 +6,10 @@ category, and each category index (`memory/<category>/<category>.md`) lists its 
 1. **At every start, after a clear and after a compaction**, the start hook says the `## Categories` section of
    `memory.md` and, from `memory/shared/approval-gates.md`, each entry's heading with its How to apply paragraph. Both
    are cut from the live files, so there is no second copy to drift. Sessions were measured skipping these files,
-   which is why they are said and not left to be opened.
+   which is why they are said and not left to be opened. The working rules need no hook: in a
+   session started in the workspace folder the runtime loads `CLAUDE.md`, which imports `AGENTS.md` and then the team's
+   `constitution.md`. The health check warns when nothing brings `constitution.md` in, since the team's own rules are
+   then not in force.
 2. **Read whole only when the trigger fires:** `memory/shared/approval-gates.md` before a gated action;
    `memory/shared/verification-method.md` before saying a result is verified or done; `memory/shared/grants.md`
    before relying on a grant; `people/<name>.md` before choosing how to work with the person here.

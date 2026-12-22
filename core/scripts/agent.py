@@ -103,6 +103,7 @@ AGENT_STATES = (*OUR_LIMIT_STATES, 'in review')
 NOTICE_CHARS = 300
 # an option line of a question, as the ask slot reads one: "a) csv"
 OPTION = re.compile(r'^\s*[a-z][).]\s')
+UPPER_LETTER = re.compile(r'(?m)^[ \t]*[A-Z](?=[).]\s)|^Recommended:[ \t]*[A-Z]\b')
 ASK_CHARS = 200
 URL = re.compile(r'\b[a-z][a-z0-9+.-]*://\S+', re.I)
 STATE_KEY = re.compile(r'\bagent-[\w-]+\.\w+|(?<!\w)\.trampo\b|\b[a-z][\w-]*-r\d+-[0-9a-f]{8}\b')
@@ -192,7 +193,7 @@ def moved_once(ws):
 # every state file an agent keeps as JSON: one that cannot be read stops the agent rather than read as empty
 STATE = ('pool', 'waits', 'told', 'watching', 'seen', 'reviews', 'intake', 'launched', 'proofs', 'dispositions', 'ready',
          'declined', 'reported', 'scanned', 'questions', 'research', 'coverage', 'noted', 'blockers', 'notices', 'sessions')
-STATE += ('held', 'alarms', 'closed')
+STATE += ('held', 'alarms', 'closed', 'opened', 'retry')
 
 
 class Damaged(SystemExit):
@@ -328,6 +329,8 @@ def program(ws, cfg, field, item, env=None):
     prog = Path(ws) / str(cfg.get(field) or '')
     if not cfg.get(field) or not prog.is_file():
         return False, f'the agent definition names no {field} program in the workspace'
+    if field == 'launch':
+        record(ws, cfg['name'], item, None)  # a launch that fails or is cut off may still have opened a session
     r = subprocess.run([str(prog), '--', item], cwd=ws, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL,
                        env=env)
     if r.returncode == 0:
@@ -459,6 +462,9 @@ def begin(ws, name, now, dry=False):
             return cfg, 'paused'
         if not dry:
             release_held(ws, name, now)
+            opened = load(ws, name, 'opened')
+            for unit in set(load(ws, name, 'sessions')) - set(opened):  # started by an earlier version
+                record(ws, name, unit, recorded(ws, name, unit))
         return cfg, None
     if not dry and not told.exists() and notify(ws, name, 'stopped, and acts on nothing until a person repairs or removes the '
                                                           'saved state it cannot read. Removing it forgets what it held.',
@@ -480,6 +486,9 @@ def start(ws, cfg, pool, unit, now, lane=None, brief=None):
     ports = claims.ports(ws, unit, f"agent {cfg['name']}") if brief is None and claims.port_range(worker_config(ws)) else ()
     if ports is None:
         return False, 'no block of ports under run: ports is free and shared for its worker yet'
+    why = restart_held(ws, cfg, unit, now)
+    if why:
+        return False, why
     ok, said = launch(ws, cfg, unit, ports, brief)
     if ok:
         pool[unit] = stamp(now)
@@ -508,6 +517,69 @@ def listed(ws):
     return runtime.sessions(runtime.of(worker_config(ws)))
 
 
+def recorded(ws, name, unit):
+    """The session of the unit's last start or resume, kept after its place and its claim are gone; '' when it is not known."""
+    opened = load(ws, name, 'opened')
+    return opened[unit] if unit in opened else (load(ws, name, 'sessions').get(unit) or {}).get('session') or ''
+
+
+def record(ws, name, unit, session):
+    """The one writer of a unit's session, in `opened` and in its worker claim: unknown when it has not the shape of an id."""
+    session = session if runtime.is_id(session) else None
+    claims.update(ws, 'worker', f'item:{unit}', unit, session=session)
+    mark(ws, name, 'opened', json.dumps({**load(ws, name, 'opened'), unit: session or ''}))
+
+
+class Held(str):
+    """The note of an act held back, which the next tick tries again."""
+
+
+def left(ws, name, unit, act, why, now, research='', command=''):
+    """Tell a person, once a day, that the unit's worker was left alone, why, and what settles it."""
+    ends = 'Close that session and the agent goes on.' if why == runtime.OPEN else (
+        'If that worker is over, the command in the research line settles it.')
+    text = f'{unit}: {why}, so its worker was not {act}. {ends}'
+    command = '' if why == runtime.OPEN else f"`{command or f'agent.py --ws <workspace> let-go {name} {unit}'}` "
+    tell(ws, name, [f'left:{act}:{unit}'], text, now, research=f'{command}(session: {research or "unknown"})')
+    return Held(text)
+
+
+def judged(ws, name, unit):
+    """(answer, why, row, research) of `runtime.may_act` for the unit's last recorded start, on a list read now."""
+    (rows, unread), session = listed(ws), recorded(ws, name, unit)
+    answer, why = runtime.may_act(rows, session)
+    # with no id to look for, a list with no person's row still proves that no person has it open
+    if rows is not None and not runtime.is_id(session) and all(r['who'] == 'agent' for r in rows):
+        answer = 'yes'
+    return answer, why, runtime.find(rows, session), unread or session
+
+
+def held_back(ws, name, unit, act, now, state=None):
+    """Why the agent must not act on the unit's session now, or None; `state` is the one that called for the act."""
+    answer, why, row, research = judged(ws, name, unit)
+    if answer != 'yes':
+        return left(ws, name, unit, act, why, now, research)
+    return Held(f'{unit}: its worker went on meanwhile, so it was not {act}.') if state and (row or {}).get('state') != state else None
+
+
+def begun(ws, name, unit):
+    """Whether a start of the unit is on record, whatever id it left."""
+    return any(unit in load(ws, name, suffix) for suffix in ('opened', 'sessions', 'pool', 'retry'))
+
+
+def restart_held(ws, cfg, unit, now):
+    """`held_back` for a unit's next worker; never a first one, nor under a runtime with no list, where none would ever start."""
+    known = runtime.of(worker_config(ws)) == 'claude' and begun(ws, cfg['name'], unit)
+    return held_back(ws, cfg['name'], unit, 'replaced', now) if known else None
+
+
+def prune(ws, name, over):
+    """Forget the recorded start of each unit that is `over`."""
+    opened = load(ws, name, 'opened')
+    if any(map(over, opened)):
+        mark(ws, name, 'opened', json.dumps({u: s for u, s in opened.items() if not over(u)}))
+
+
 def spawned(ws, cfg, unit, said, now):
     """Keep the runtime's session id the launch program printed, as the runtime's list names it in full when the list can,
     beside the worker's place and in its worker claim, and say it in the agent's day ledger. A program that printed no id
@@ -516,8 +588,7 @@ def spawned(ws, cfg, unit, said, now):
     name = cfg['name']
     row = runtime.find(listed(ws)[0], session) if session else None
     session = row['session'] if row else session
-    if session:
-        claims.update(ws, 'worker', f'item:{unit}', unit, session=session)
+    record(ws, name, unit, session)
     mark(ws, name, 'sessions', json.dumps({**load(ws, name, 'sessions'), unit: {'session': session, 'at': stamp(now)}}))
     diary(ws, name, cfg['kind'], now, 'spawn', refs=[unit], **({'worker': session} if session else {'note': 'session unknown'}))
 
@@ -615,7 +686,9 @@ def let_go(ws, name, cfg, units, now, skip=(), released=()):
     # a held unit is seen again only through its open row: an ended unit reaches here once
     open_rows = {k.partition(':')[2] for k, b in held.items() if k.startswith(('unshared:', 'unread:')) and not b['cleared']}
     unread = [f for f in common.unread_bindings() if common.BINDING_NAME.fullmatch(f.name)]
-    for unit in sorted((set(units) | open_rows | set(released)) - set(skip)):
+    retry, pool = load(ws, name, 'retry'), load(ws, name, 'pool')
+    again = {u for u, act in retry.items() if act == 'stop' and u not in pool}
+    for unit in sorted((set(units) | open_rows | again | set(released)) - set(skip)):
         tree = bound_tree(ws, unit)
         if not tree and unit not in released and unread:
             # the binding that cannot be read may be this unit's own record of where its unshared commits are
@@ -646,7 +719,13 @@ def let_go(ws, name, cfg, units, now, skip=(), released=()):
                 notes.append(f'{unit}: kept, {plural(n, "commit")} not shared')
             continue
         records.clear(held, key, day, log)
+        retry.pop(unit, None)
         if not cfg.get('stop'):
+            continue
+        why = held_back(ws, name, unit, 'stopped', now)
+        if why:
+            notes.append(why)
+            retry[unit] = 'stop'
             continue
         ok, said = program(ws, cfg, 'stop', unit)
         if ok:
@@ -654,6 +733,7 @@ def let_go(ws, name, cfg, units, now, skip=(), released=()):
         else:
             tell(ws, name, [f'unstopped:{unit}'], f'{unit}: its worker ended and was not stopped ({shown(said, 120)}). It may still be '
                  'running: stop it by hand.', now, every=float('inf'))
+    mark(ws, name, 'retry', json.dumps(retry))
     if json.dumps(held, sort_keys=True) != before:
         mark(ws, name, 'blockers', json.dumps(held))
         wrote += records.write(ws, name, {'blockers.md': records.blockers(held, name)})
@@ -662,18 +742,31 @@ def let_go(ws, name, cfg, units, now, skip=(), released=()):
 
 def let_go_held(ws, name, item, now):
     """A person's word that the held worker of `item` has no commits left to keep: its hold rows clear and it is stopped.
-    Refused when nothing holds it, or when its checkout reads and still holds commits its upstream does not."""
-    held = load(ws, name, 'blockers')
-    if not any(k in held and not held[k]['cleared'] for k in (f'unread:{item}', f'unshared:{item}')):
+    Refused when nothing holds it, or when its checkout reads and still holds commits its upstream does not. A worker whose
+    session cannot be told is forgotten and never stopped, so the item's next one can start."""
+    held, cfg = load(ws, name, 'blockers'), spec(ws, name)
+    answer, why, _, _ = judged(ws, name, item)
+    if answer == 'no':
+        return f'{item}: {why}: close it first'
+    unsure = answer == 'unsure' and begun(ws, name, item)
+    kept_back = any(k in held and not held[k]['cleared'] for k in (f'unread:{item}', f'unshared:{item}'))
+    if not unsure and not kept_back:
         return f'there is no hold on {shown(item, 60)} to let go'
-    tree = bound_tree(ws, item)
+    tree = bound_tree(ws, item) if kept_back else None
     n = unshared(tree) if tree else 0
     if n:
         return f'{item}: its checkout still holds {plural(n, "commit")} its upstream does not: share or drop them first'
     if n is None:
         return f'{item}: git cannot say what its checkout holds, so it is not let go'
-    cfg = spec(ws, name)
-    wrote, notes = let_go(ws, name, cfg, [], now, released=(item,))
+    if unsure:
+        cfg['stop'] = None
+    wrote, notes = let_go(ws, name, cfg, [], now, released=(item,)) if kept_back else ([], [])
+    if unsure:
+        measured(ws, name, cfg['kind'], item, now)
+        for suffix in ('opened', 'pool', 'launched', 'retry'):
+            mark(ws, name, suffix, json.dumps({u: v for u, v in load(ws, name, suffix).items() if u != item}))
+        claims.release(ws, item=item, kinds=('worker',))
+        notes.append(f'{item}: its earlier worker is let go and was not stopped: if it still runs, stop it by hand')
     return None, notes
 
 
@@ -1043,6 +1136,12 @@ def unshaped(lines):
     return None
 
 
+def lettered(text):
+    """A question with its answer letters, and the recommended one, in lower case, as every ask slot reads them."""
+    question, end, rest = str(text).lstrip().partition('\n')
+    return question + end + UPPER_LETTER.sub(lambda m: m[0][:-1] + m[0][-1].lower(), rest)
+
+
 def unfit(text, asking=False):
     """Why a notice, or a question, written under an agent's name is out of its form, or None. A notice is one line. A
     question is the question, `Risk:`, `Flagged:`, two or three lettered answers and `Recommended:`, each line at most
@@ -1385,7 +1484,7 @@ def tick(ws, name, now=None):
     if mine is None:
         return finish(ws, name, 'no-tracker', ['the tracker slot gave no answer: nothing is picked up this tick'])
     controller = os.environ.get('TRAMPO_CONTROLLER') or common.runtime_session_id()
-    start_notes = recover(ws, name, controller, now)[1] if controller else []
+    start_notes = recover(ws, name, controller, now)[1] if controller or 'recover' in load(ws, name, 'retry').values() else []
     pool, waits, notes, wrote, handed_units = load(ws, name, 'pool'), load(ws, name, 'waits'), start_notes, [], []
     for item, entry, said in heard(ws, name, list(pool), now):
         key, handed = str(said.get('key')), False
@@ -1427,6 +1526,11 @@ def tick(ws, name, now=None):
     by_id, ran = {r['id']: r for r in mine}, load(ws, name, 'launched')
     reassigned = [i for i in ran if i not in by_id]
     for item in reassigned:
+        why = held_back(ws, name, item, 'stopped after its item was reassigned', now) if cfg.get('stop') else None
+        if why:
+            notes.append(why)
+            mark(ws, name, 'retry', json.dumps({**load(ws, name, 'retry'), item: 'stop'}))
+            continue
         ok, said = program(ws, cfg, 'stop', item)
         if ok:
             notes.append(f'{item}: reassigned, its worker was stopped')
@@ -1503,6 +1607,8 @@ def tick(ws, name, now=None):
     gone = set(load(ws, name, 'sessions')) - set(pool)
     wrote += settle(ws, name, cfg, pool, now)
     let, said = let_go(ws, name, cfg, gone, now, skip=reassigned)
+    busy = set(ran) | set(load(ws, name, 'retry'))
+    prune(ws, name, lambda i: i not in busy and (by_id[i]['state'] == 'done' if i in by_id else closed(ws, i)))
     notes += said
     wrote += let
     outward_records = [Path(ws) / 'sessions' / i / outward.RECORD for i in by_id]
@@ -1525,8 +1631,7 @@ def prompts(ws, name, cfg, pool, waits, now):
     log and parked on its item, a blocker row of cause `prompt` and a `block` line in one step, and the worker is stopped. The
     item waits until a person fixes its brief. A blocked worker is no such wait: its last turn is read and told, and it is left
     running. A list that cannot be read changes nothing. (the notes, the ledger and record files written)"""
-    held = load(ws, name, 'sessions')
-    watched = {u: (held.get(u) or {}).get('session') for u in sorted(pool) if (held.get(u) or {}).get('session')}
+    watched = {u: recorded(ws, name, u) for u in sorted(pool) if runtime.is_id(recorded(ws, name, u))}
     if not watched:
         return [], []
     rt = runtime.of(worker_config(ws))
@@ -1537,6 +1642,10 @@ def prompts(ws, name, cfg, pool, waits, now):
     blockers, day = load(ws, name, 'blockers'), stamp(now)[:10]
     log = lambda ev, **fields: wrote.append(diary(ws, name, cfg['kind'], now, ev, **fields))
     for unit, ident in watched.items():
+        answer, why = runtime.may_act(rows, ident)
+        if answer != 'yes':
+            notes.append(left(ws, name, unit, 'checked for a prompt', why, now, ident))
+            continue
         row = runtime.find(rows, ident)
         if not row or row['state'] not in ('waiting', 'blocked'):
             continue
@@ -1545,6 +1654,10 @@ def prompts(ws, name, cfg, pool, waits, now):
             notes.append(f'{unit}: its worker is blocked, not waiting, and was left running. Its last turn: {turn or "not readable"}')
             tell(ws, name, [f'blocked:{unit}'], f'{unit}: its worker is blocked and was left running. Its last turn is in the research '
                  'line.', now, every=DAY, research=turn)
+            continue
+        why = held_back(ws, name, unit, 'stopped', now, state='waiting')
+        if why:
+            notes.append(why)
             continue
         key = f'prompt:{unit}'
         records.block(blockers, key, run_cell(turn or 'the prompt could not be read from its log'), day, log, cause='prompt',
@@ -1568,31 +1681,38 @@ def run_cell(text):
     return run.cell(shown(text, ASK_CHARS))
 
 
-def claimed_session(ws, name, unit):
-    """The session id recorded for the unit's worker: its claim's, else the agent's own record of the launch."""
-    claim = claims.holding(ws, 'worker', f'item:{unit}', unit) or {}
-    return claim.get('session') or (load(ws, name, 'sessions').get(unit) or {}).get('session')
-
-
 def recovery_plan(ws, name):
     """{unit: (outcome, detail)} for each unit that holds a worker: `live` (its session runs), `finished` (the runtime says it
-    is done), `resume` (stopped, or the list no longer names it) or `unknown` (no id recorded, judged from the unit's records:
-    detail `finished` when its report names a commit, else `new`). None when the session list cannot be read."""
+    is done), `resume` (stopped, or the list no longer names it), `held` (not an agent's to act on, detail why) or `unknown`
+    (no id recorded, judged from the unit's records: detail `finished` when its report names a commit, else `new`). None
+    when the session list cannot be read."""
     rows = listed(ws)[0]
     if rows is None:
         return None
     plan = {}
     for unit in sorted(load(ws, name, 'pool')):
-        session = claimed_session(ws, name, unit)
+        session = recorded(ws, name, unit)
         report = Path(ws) / 'sessions' / unit / 'report.md'
-        if not session:
+        if not runtime.is_id(session):
             plan[unit] = ('unknown', 'finished' if report.is_file() and re.search(r'(?m)^Commit:', report.read_text(
                 encoding='utf-8', errors='replace')) else 'new')
             continue
+        answer, why = runtime.may_act(rows, session)
+        if answer != 'yes':
+            plan[unit] = ('held', why)
+            continue
         row = runtime.find(rows, session)
         state = row['state'] if row else None
-        plan[unit] = ('live' if state in runtime.LIVE else 'finished' if state == 'done' else 'resume', session)
+        plan[unit] = ('live' if state in runtime.RUNNING else 'finished' if state == 'done' else 'resume', session)
     return plan
+
+
+def not_resumed(ws, name, unit, old, now):
+    """The note of a worker that a list read now does not call for resuming, or None."""
+    outcome, detail = (recovery_plan(ws, name) or {}).get(unit, ('held', NO_LIST))
+    if outcome == 'resume':
+        return None
+    return left(ws, name, unit, 'resumed', detail, now, old) if outcome == 'held' else f'{unit}: worker {outcome}'
 
 
 def resumed(ws, name, cfg, unit, old, pool, now):
@@ -1602,13 +1722,21 @@ def resumed(ws, name, cfg, unit, old, pool, now):
     turn = last_turn(ws, old)
     said = f'interrupted: {turn or "its worker was running when the controller stopped"}'
     ports = claims.ports(ws, unit, f'agent {name}') if claims.port_range(worker_config(ws)) else ()
+    why = not_resumed(ws, name, unit, old, now)
+    if why:
+        return why
     ok, out = launch(ws, cfg, unit, ports, extra={'TRAMPO_RESUME': old, 'TRAMPO_INTERRUPTED': said})
     how = 'resumed'
     if ok:
         spawned(ws, cfg, unit, out, now)
     else:
+        if any(runtime.named(r, old) and (r['who'] == 'person' or r['state'] in runtime.RUNNING) for r in listed(ws)[0] or []):
+            record(ws, name, unit, old)
+            return not_resumed(ws, name, unit, old, now)
         how = f'its resume failed ({shown(out, 120)}), a new worker started from its records'
         ok, out = start(ws, cfg, pool, unit, now, lane='item')
+        if isinstance(out, Held):
+            return out
         if not ok:
             pool.pop(unit, None)
             return f'{unit}: not resumed and no new worker started ({shown(out, 120)}); the next tick tries again'
@@ -1616,7 +1744,13 @@ def resumed(ws, name, cfg, unit, old, pool, now):
     new = (load(ws, name, 'sessions').get(unit) or {}).get('session')
     rows = listed(ws)[0]
     before, after = runtime.find(rows, old), runtime.find(rows, new)
-    if before and after and before['state'] in runtime.LIVE and before['session'] != after['session']:
+    answer, why = runtime.may_act(rows, old)
+    replaced = before and after and before['session'] != after['session']
+    if answer == 'yes' and replaced and before['state'] == 'working':
+        answer, why = 'unsure', 'its old session works again beside the new one, and a person may have started it'
+    if answer != 'yes':
+        how += f". {left(ws, name, unit, 'stopped after its resume', why, now, old, f'claude stop {old}')}"
+    elif replaced and before['state'] in runtime.LIVE:
         runtime.stop(before['session'], runtime.of(worker_config(ws)))
         how += ', and the replaced session was stopped'
     return f'{unit}: {how}'
@@ -1630,22 +1764,37 @@ def recover(ws, name, controller, now=None):
     spec(ws, name)
     moved_once(ws)
     done = mark(ws, name, 'recovered')
-    if done.exists() and done.read_text(encoding='utf-8') == str(controller):
+    retry, again = load(ws, name, 'retry'), not controller or done.exists() and done.read_text(encoding='utf-8') == str(controller)
+    if again and 'recover' not in retry.values():
         return 'already-recovered', []
     plan = recovery_plan(ws, name)
     if plan is None:
+        if not again:
+            mark(ws, name, 'retry', json.dumps({**retry, **dict.fromkeys(load(ws, name, 'pool'), 'recover')}))
         return 'refused', [f'{NO_LIST} ({shown(listed(ws)[1], 120)}): recovery changed nothing']
     cfg, pool, notes = spec(ws, name), load(ws, name, 'pool'), []
     for unit, (outcome, detail) in plan.items():
-        if outcome == 'resume':
+        if again and retry.get(unit) != 'recover':
+            continue
+        retry.pop(unit, None)
+        why = restart_held(ws, cfg, unit, now) if (outcome, detail) == ('unknown', 'new') else None
+        if why:
+            notes.append(why)
+        elif outcome == 'held':
+            notes.append(left(ws, name, unit, 'resumed', detail, now, recorded(ws, name, unit)))
+        elif outcome == 'resume':
             notes.append(resumed(ws, name, cfg, unit, detail, pool, now))
         elif outcome == 'unknown' and detail == 'new':
             del pool[unit]
             notes.append(f'{unit}: no session was recorded for its worker and its records show no finished work: a new worker starts from them')
         else:
             notes.append(f'{unit}: worker {outcome}')
+        if isinstance(notes[-1], Held):
+            retry[unit] = 'recover'
+    mark(ws, name, 'retry', json.dumps({u: act for u, act in retry.items() if act == 'stop' or u in pool}))
     mark(ws, name, 'pool', json.dumps(pool))
-    mark(ws, name, 'recovered', str(controller))
+    if controller:
+        mark(ws, name, 'recovered', str(controller))
     return 'recovered', notes
 
 
@@ -1674,13 +1823,15 @@ def handed_over(ws, name, cfg, item, pool, waits, notes, now, wrote):
             notes.append(f'{item}: its proof is posted and it was not moved to {READY}: {why}')
         else:
             try:
+                outward.round_over(ws, item)
                 more, files = release_gate.ready(ws, name, item, sent.get('commit'), value, now)
             except (outward.Unread, colours.Refused, OSError, ValueError) as e:
                 more, files = release_gate.unreadable(ws, name, item, e, now)
             notes += more
             wrote += files
     if word in ('failed', 'nothing'):
-        tell(ws, name, [f'handover:{item}:{said[-1]}'], f'{item}: the worker\'s handover went nowhere, and nothing it left went out.', now,
+        held = f":{sent['held']}" if word == 'nothing' and sent.get('held') else ''
+        tell(ws, name, [f'handover:{item}:{said[-1]}{held}'], f'{item}: the worker\'s handover went nowhere, and nothing it left went out.', now,
              every=float('inf'), research=said[-1])
     else:
         del pool[item]
@@ -1771,8 +1922,8 @@ def team_commits(ws, since, now):
         return None, []
     known = since and common.git(ws, 'cat-file', '-e', f'{since}^{{commit}}')[0]
     span = [f'{since}..{tip}'] if known else [f'--since={stamp(now - NEVER_DAYS * DAY)}', tip]
-    ok, out = common.git(ws, 'log', '--reverse', '--format=%H%x1f%an', *span, timeout=60)
-    return tip, [tuple(line.split('\x1f', 1)) for line in out.splitlines()] if ok else []
+    ok, out = common.git(ws, 'log', '--reverse', '-z', '--no-show-signature', '--format=%H%x1f%an', *span, timeout=60)
+    return tip, [tuple(line.split('\x1f', 1)) for line in out.split('\0') if line] if ok else []
 
 
 def approved(ws, commit, paths):
@@ -1780,11 +1931,11 @@ def approved(ws, commit, paths):
     team's copy already, so each is read as the hook reads a standing one."""
     try:
         approvers = common.listed(common.parse_yaml(prepush.at(ws, f'{commit}^', 'workspace.yaml')), 'approvers')
-        ledger, message = prepush.records(ws, commit), prepush.git(ws, 'log', '-1', '--format=%B', commit)
-        spent = prepush.cited(prepush.git(ws, 'log', '-i', '--grep=^Approved-by:', '--format=%B', f'{commit}^'))
+        ledger, [message] = prepush.records(ws, commit), prepush.messages(ws, '-1', commit).values()
+        spent = prepush.cited(prepush.messages(ws, f'{commit}^').values(), ledger)
         standing = set(ledger)
         return prepush.adopted(ws, commit, approvers, ledger, standing) or all(
-            prepush.not_covered(ws, message, p, approvers, ledger, standing, spent) is None for p in paths)
+            prepush.not_covered(ws, message, p, approvers, ledger, standing, spent, landed=True) is None for p in paths)
     except prepush.CannotTell:
         return False
 
@@ -1797,9 +1948,14 @@ def never_changed(ws, name, now, dry):
     told = load(ws, name, 'told')
     flagged = {k: v for k, v in (scan.get('flagged') or {}).items() if k not in told}
     tip, commits = team_commits(ws, scan.get('tip'), now)
+    # the workspace's own first commit came before any approver, so the first reading leaves it out
+    first = '' if scan.get('tip') or not tip else common.git(ws, 'rev-list', '--first-parent', '--max-parents=0', tip)[1]
+    versions = prepush.Versions(ws, tip, landed=True)
     for commit, author in commits:
+        if commit == first:
+            continue
         try:
-            paths = prepush.control_changes(ws, commit)
+            paths = prepush.control_changes(ws, commit, versions)
         except prepush.CannotTell:
             flagged[f'never:{commit}'] = 'a commit on the team branch could not be read; check it by hand'
             continue
@@ -1818,12 +1974,11 @@ def findings(ws, name, now, fetch=True, dry=False):
         level(ws)
     found = never_changed(ws, name, now, dry)
     stuck, dirty = float(cfg.get('stuck_hours', 8)), float(cfg.get('dirty_hours', 1))
-    running = {r['name'] for r in listed(ws)[0] or [] if r['state'] in runtime.LIVE}
     for watched in common.listed(cfg, 'watches'):
         w = spec(ws, watched)
         seen, here, far = ticked(ws, watched)
         grace = 0 if here else BEAT_SHARED
-        if watched not in running and now - seen > 2 * 60 * interval(ws, w) + grace:
+        if now - seen > 2 * 60 * interval(ws, w) + grace:
             found.append((1, f'{watched}: no tick within twice its interval', f'alive:{watched}'))
         try:
             pool = load(ws, watched, 'pool') if here else far.get('pool') or {}

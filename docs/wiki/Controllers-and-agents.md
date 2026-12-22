@@ -43,9 +43,13 @@ Setting it up:
    for the word to go.
 5. List the code repository under `repositories:` in `workspace.yaml`. Dispatch refuses any other folder.
 6. For each free item: make a worktree and branch, write the brief from `templates/brief.md`, then
-   `run.py dispatch <item> --brief <file> --worktree <dir>`. Type the command it prints. Record the move with
-   `run.py write`.
-7. Each tick: `run.py state`, read reports, `run.py publish <item>` for each worker that handed something over,
+   `run.py dispatch <item> --brief <file> --worktree <dir>`. Type the command it prints, whole and alone: it starts the worker
+   in `sessions/<item>/`, and a start that differs is refused with the line to type. It names the worker's model and effort: `run: model`
+   and `run: effort` in `workspace.yaml`, or Opus at `medium`. Record the move with `run.py write`.
+7. Each tick: `run.py state`, which also marks an item whose worker has ended and prints the command that parks it so
+   it can be dispatched again (a session whose folder is `sessions/<item>/` or the item's worktree counts as its worker)
+   and records in the run's ledger the model and effort each ended worker really used,
+   read reports, `run.py publish <item>` for each worker that handed something over,
    `run.py confirm <item>` when a worker reports, `run.py follow` to move
    the tracker, share with `sync.py`.
 
@@ -146,7 +150,10 @@ What a person still does with unattended agents:
 - **What a worker hands over.** A worker writes no outward state. It leaves a `Commit:` line in its report, its proof
   in `sessions/<item>/proof.md` and a question in `sessions/<item>/ask.md`; the controller (`run.py publish`) or the
   agent's tick shares, deploys to the test environment while holding its one lock, posts and asks, and writes what it
-  did to `sessions/<item>/outward.md`. Its work area, in `sessions/<item>/area.md`, is claimed before it edits.
+  did to `sessions/<item>/outward.md`. Only a proof whose last line is `Status: final` is posted, and
+  it moves the item to ready only when it was handed over with the newest shared commit, or after it. An item that is already ready when
+  a newer commit is shared is reported by `run.py follow` and held by the release gate until a new proof is posted. Its work area, in
+  `sessions/<item>/area.md`, is claimed before it edits, and the call that claims it sends nothing out.
 - **Claims.** A worker's work area, its port block and the test environment's lock are files in
   `sessions/agents/claims/`, shared like the other records: the one shared first holds, so two machines never hold one.
   The lock also has a file per environment on the machine, taken first, so two workspaces on one machine never deploy
@@ -166,6 +173,8 @@ What a person still does with unattended agents:
   hold, or the other system's own approval step.
 - A worker loads the hooks only if the plugin is enabled for its session. The printed start command names the trampo
   plugin's folder, the repository root, for that reason. `run.py state` says per worker whether the gate hook was seen.
+- A worker starts in its record folder. Dispatch hands it the team's rules and settings, and a team hook runs in it from the
+  workspace, but the `cwd` in that hook's input is the record folder.
 - Sub-agents a worker starts are not known to load hooks.
 - The tick has no real runtime in its tests. A fake launch program stands in.
 - The mock's branch rule is a model of a code host's, not a copy of one.

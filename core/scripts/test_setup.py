@@ -117,6 +117,11 @@ class FromNothing(Case):
         for name in slot.used(self.ws):
             self.assertEqual((self.ws / 'slots' / name).read_bytes(), (HERE.parent / 'mocks/slot').read_bytes(), name)
 
+    def test_setup_imports_the_teams_rules_and_the_health_check_says_nothing_of_them(self):
+        self.built()
+        self.assertEqual(self.on_team_copy('CLAUDE.md').splitlines(), ['@AGENTS.md', '@constitution.md'])
+        self.assertEqual([w for w in doctor.check(self.ws)[1] if 'constitution.md' in w], [])
+
     def test_a_stub_is_seeded_for_each_slot_the_chosen_modes_use_and_for_no_other(self):
         self.put_answers(ANSWERS.format(storage='git', remote=f'remote: {self.remote}\n').replace('slots: mock', 'slots: stub'))
         self.built()
@@ -361,6 +366,23 @@ class TheApproval(Case):
         with contextlib.redirect_stdout(io.StringIO()):
             setup.show(self.ws, setup.answers_of(self.answers), now=SHOWN_AT + 3600)
         self.assertIn('have not answered since it was shown', self.refused(('human', 'Yes, go ahead with the setup.')))
+
+    def test_an_answer_typed_while_the_assistant_works_is_read_like_any_other(self):
+        def midturn(text, stamp):
+            return {'type': 'attachment', 'sessionId': 's1', 'timestamp': stamp, 'attachment': {
+                'type': 'queued_command', 'prompt': text, 'commandMode': 'prompt', 'origin': {'kind': 'human'}}}
+        self.show()
+        agree, wait = 'Yes, go ahead with the setup.', 'Wait with the setup.'
+        self.says(midturn(agree, '2026-01-05T08:59:00.000Z'))
+        self.assertIn('have not answered since', self.run_setup('build', status=1))
+        self.says(('human', agree), midturn(wait, '2026-01-05T09:05:00.000Z'))
+        self.assertIn('not an agreement', self.run_setup('build', status=1))
+        queued = {'type': 'user', 'sessionId': 's1', 'origin': {'kind': 'human'}, 'message': {'content': agree},
+                  'timestamp': '2026-01-05T09:09:00.000Z', 'sentAtMs': (SHOWN_AT + 60) * 1000}
+        self.says(midturn(wait, '2026-01-05T09:05:00.000Z'), queued)
+        self.assertIn('not an agreement', self.run_setup('build', status=1))
+        self.says(midturn(wait, '2026-01-05T09:05:00.000Z'), midturn(agree, '2026-01-05T09:06:00.000Z'))
+        self.assertIn('Robin Vale agreed to the setup summary', self.run_setup('build'))
 
     def test_an_agreement_is_for_the_summary_as_shown(self):
         self.show()

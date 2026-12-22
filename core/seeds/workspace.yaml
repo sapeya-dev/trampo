@@ -4,7 +4,7 @@ team: <team name>
 storage: git            # git, or files for a team with no git (a shared folder)
 branch: main
 timezone: <IANA zone, e.g. Europe/Paris>   # the zone times a person reads are given in
-core_version: 0.11.1
+core_version: 0.12.0
 telemetry: off
 
 # People hours: when asks, sign-off requests and pings go to a person. days is a range such as mon-fri or a list such as
@@ -79,7 +79,14 @@ owner_validation: on
 # overlapping ~/.ssh, credential_dirs or the workspace.
 # tls_trust_service: true lets a worker reach the macOS certificate trust service, which Go programs (container
 # engines, cloud command lines) need to verify TLS; it loosens the sandbox, so set it only for such a tool.
+# review_required: true makes `run.py confirm` refuse an item until a review by a session other than its worker's is on
+# record at the review request's head. Left out, false, off or no: confirm only says that there is none.
+# model, effort: what each worker of a run is started on, and the helpers of its controller and workers: fable, opus,
+# sonnet, haiku or a full model name; low, medium, high, xhigh or max. Left out: opus at medium. Dispatch refuses another
+# value. The unattended agents' workers take theirs from the agent's own launch program.
 # run:
+#   model: opus
+#   effort: medium
 #   allowed_domains:
 #     - registry.example.test
 #   forbidden_domains:
@@ -107,6 +114,7 @@ owner_validation: on
 #   writable_dirs:
 #     - ~/.engine/build
 #   tls_trust_service: true
+#   review_required: true
 
 # Off by default. `ask-first` makes a file change outside the workspace wait for an approver; setup turns it on when
 # the team's changes pass no review before they take effect.

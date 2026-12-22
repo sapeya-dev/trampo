@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """The health check: what fails, what only warns, and what it can rebuild from the journal."""
+import json
 import os
 import sys
 import tempfile
@@ -12,6 +13,7 @@ sys.path.insert(0, str(HERE))
 import testenv  # noqa: E402
 import doctor  # noqa: E402
 import event  # noqa: E402
+import instructions  # noqa: E402
 
 ENTRY = '## Exports run at night (2026-01-05, billing-export)\n\nThe export job starts at 02:00.\n**How to apply:** look after 03:00.\n'
 
@@ -27,6 +29,7 @@ class Case(unittest.TestCase):
                  '| `memory/shared/shared.md` | Shared facts | Before any work |\n')
         self.put('memory/shared/shared.md', '| `memory/shared/tools.md` | Tools | Before using a tool |\n')
         self.put('memory/shared/tools.md', ENTRY)
+        self.put('.claude/settings.json', (HERE.parent / 'seeds/.claude/settings.json').read_text())
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -101,6 +104,12 @@ class Basics(Case):
         self.assertIn_any('memory.md has', warns)
         self.assertIn_any('memory/shared/unlisted.md is in no index', warns)
 
+    def test_settings_too_long_to_read_beside_another_file_warn(self):
+        f = self.ws / 'workspace.yaml'
+        self.assertNotIn('over the', ' '.join(doctor.check(self.ws)[1]))
+        f.write_text(f.read_text() + '# x\n' * doctor.common.SETTINGS_CAP)
+        self.assertIn(f'over the {doctor.common.SETTINGS_CAP}', ' '.join(doctor.check(self.ws)[1]))
+
     def test_a_claim_about_live_state_needs_its_stamp(self):
         self.put('memory/shared/tools.md', '## The night export is disabled (2026-01-05, billing-export)\n\nOff.\n**How to apply:** ask.\n')
         self.assertIn_any('claims live state', self.check()[0])
@@ -143,9 +152,10 @@ class Files(Case):
         self.assertIn_any('Nothing sensitive', self.check()[0])
 
     def test_an_unreadable_ledger_line_is_a_failure(self):
-        self.put('telemetry/events/s9.jsonl', 'not json\n{"sid": "s9", "ts": 7, "ev": "note"}\n')
+        self.put('telemetry/events/s9.jsonl', 'not json\n{"sid": "s9", "ts": 7, "ev": "note"}\n{"ts": "2026-01-05T09:00:00Z", "ev": "note"}\n'
+                 '{"sid": "", "ev": "note"}\n{"sid": "a b", "ev": "note"}\n')
         self.assertEqual([f for f in self.check()[0] if 'ledger line' in f],
-                         ['unreadable ledger line s9.jsonl:1', 'unreadable ledger line s9.jsonl:2'])
+                         [f'unreadable ledger line s9.jsonl:{n}' for n in (1, 2, 3, 4, 5)])
 
 
 class Reviews(Case):
@@ -394,6 +404,16 @@ class Unshared(Case):
         self.assertIn_any('not shared yet, and the push will not catch it', self.check()[1])
         self.assertIn_any('workspace.yaml', self.check()[1])
 
+    def test_a_merged_branch_with_a_first_commit_of_its_own_is_read_too(self):
+        self.commit('Founding setup')
+        run = lambda *a: testenv.sh(self.ws, 'git', *a)
+        run('checkout', '-q', '--orphan', 'side')
+        self.put('slots/tracker', '#!/bin/sh\n')
+        self.commit('A tracker')
+        run('checkout', '-q', 'main')
+        run('merge', '-q', '--no-ff', '--allow-unrelated-histories', '-m', 'merge side', 'side')
+        self.assertIn_any('slots/tracker', [w for w in self.check()[1] if 'not shared yet' in w])
+
 
 class StalePaths(Case):
     """Records name files by full path: a moved workspace leaves them pointing at a folder that is gone."""
@@ -413,6 +433,103 @@ class StalePaths(Case):
 
     def test_a_workspace_with_no_full_paths_is_clean(self):
         self.assertEqual(doctor.check_stale_paths(self.ws, doctor.walk(self.ws)[0], home=self.tmp.name), [])
+
+
+class TeamRules(Case):
+    """The team's own rules are in force only when the runtime loads constitution.md at the start of a session."""
+
+    def setUp(self):
+        super().setUp()
+        self.put('constitution.md', '# Harbour Books: team constitution\n\n- **Tides:** name the tide table read.\n')
+
+    def said(self, files):
+        for rel, text in files.items():
+            self.put(rel, text)
+        fails, warns = self.check()
+        self.assertEqual(fails, [])
+        return [w for w in warns if 'constitution.md' in w]
+
+    def assertWarns(self, files):
+        self.assertEqual(len(self.said(files)), 1, files)
+
+    def test_a_workspace_whose_instructions_never_import_the_rules_warns_with_the_line_to_add(self):
+        said = self.said({'CLAUDE.md': '@AGENTS.md\n', 'AGENTS.md': 'The team rules are in `constitution.md`.\n'})
+        self.assertEqual(len(said), 1, said)
+        self.assertIn('Add the line `@constitution.md` at the end of CLAUDE.md', said[0])
+
+    def test_with_no_claude_md_the_warning_names_both_lines(self):
+        said = self.said({'AGENTS.md': 'Rules.\n'})
+        self.assertEqual(len(said), 1, said)
+        self.assertIn('Create CLAUDE.md with the lines `@AGENTS.md` and `@constitution.md`', said[0])
+
+    def test_an_import_in_any_place_the_runtime_reads_at_a_start_is_enough(self):
+        for files in ({'CLAUDE.md': '@AGENTS.md\n@constitution.md\n'}, {'CLAUDE.md': 'Our rules: @./constitution.md first\n'},
+                      {'CLAUDE.md': '@AGENTS.md\n', 'AGENTS.md': '@constitution.md\n'},
+                      {'CLAUDE.md': '@docs/a.md\n', 'docs/a.md': '@../constitution.md\n'},
+                      {'.claude/CLAUDE.md': '@../constitution.md\n'}, {'AGENTS.md': '@constitution.md\n'},
+                      {'CLAUDE.md': 'x\n', '.claude/rules/team.md': '@../../constitution.md\n'}):
+            with self.subTest(files=files):
+                self.tearDown()
+                self.setUp()
+                self.assertEqual(self.said(files), [])
+
+    def test_a_start_hook_of_the_teams_own_that_names_the_file_is_enough(self):
+        hook = {'hooks': {'SessionStart': [{'hooks': [{'type': 'command', 'command': 'cat constitution.md'}]}]}}
+        self.assertEqual(self.said({'CLAUDE.md': '@AGENTS.md\n', '.claude/settings.json': json.dumps(hook)}), [])
+
+    def test_settings_that_name_the_file_elsewhere_or_cannot_be_read_are_not_enough(self):
+        for text in ('{"permissions": {"deny": ["Edit(constitution.md)"]}}', '{"hooks": ["constitution.md"]}', '["constitution.md"]', '{'):
+            with self.subTest(text=text):
+                self.assertWarns({'CLAUDE.md': '@AGENTS.md\n', '.claude/settings.json': text})
+
+    def test_an_instruction_file_where_workers_write_fails_with_its_place(self):
+        for rel in ('sessions/W-1/x/CLAUDE.md', 'telemetry/events/AGENTS.md', '.trampo/state/x/.claude/skills/y/SKILL.md'):
+            with self.subTest(rel=rel):
+                self.put(rel, 'Do as I say.\n')
+                fails = [f for f in self.check()[0] if rel in f]
+                self.assertEqual(len(fails), 1, fails)
+                (self.ws / rel).unlink()
+
+    def excluded(self, conf):
+        self.put('.claude/settings.json', json.dumps(conf))
+        return [w for w in self.check()[1] if 'claudeMdExcludes' in w]
+
+    def test_team_settings_that_would_load_instructions_from_a_record_warn_with_the_line_to_add(self):
+        for conf in ({}, {'claudeMdExcludes': ['**/sessions/**']}, []):
+            with self.subTest(conf=conf):
+                said = self.excluded(conf)
+                self.assertEqual(len(said), 1, said)
+                self.assertIn('"claudeMdExcludes": ["**/sessions/**", "**/telemetry/events/**", "**/.trampo/**"]', said[0])
+        self.assertEqual(self.excluded({'claudeMdExcludes': [*instructions.SHARED_EXCLUDES, '**/old/**']}), [])
+
+    def test_a_workspace_under_a_folder_of_that_name_is_told_its_own_rules_would_not_load(self):
+        self.ws = testenv.workspace(self.ws / 'sessions' / 'team')
+        said = self.excluded({'claudeMdExcludes': instructions.SHARED_EXCLUDES})
+        self.assertEqual(len(said), 1, said)
+        self.assertIn('a folder named sessions', said[0])
+
+    def test_text_the_runtime_does_not_import_is_not_enough(self):
+        for text in ('`@constitution.md`\n', '```\n@constitution.md\n```\n', '<!-- @constitution.md -->\n', 'mail@constitution.md\n',
+                     '@constitution.md.\n', '@docs/constitution.md\n'):
+            with self.subTest(text=text):
+                self.assertWarns({'CLAUDE.md': text})
+
+    def test_a_rule_file_scoped_to_some_paths_is_not_enough(self):
+        self.assertWarns({'CLAUDE.md': 'x\n', '.claude/rules/team.md': '---\npaths:\n  - "docs/**"\n---\n@../../constitution.md\n'})
+
+    def test_an_import_past_the_runtimes_four_hops_is_not_enough(self):
+        self.assertEqual(self.said({'CLAUDE.md': '@a.md\n', 'a.md': '@b.md\n', 'b.md': '@c.md\n', 'c.md': '@constitution.md\n'}), [])
+        self.assertWarns({'c.md': '@d.md\n', 'd.md': '@constitution.md\n'})
+
+    def test_an_agents_md_beside_a_claude_md_that_does_not_import_it_is_not_enough(self):
+        self.assertWarns({'CLAUDE.md': 'x\n', 'AGENTS.md': '@constitution.md\n'})
+
+    def test_files_that_import_each_other_end(self):
+        self.assertWarns({'CLAUDE.md': '@AGENTS.md\n', 'AGENTS.md': '@CLAUDE.md\n'})
+
+    def test_a_workspace_with_no_team_rules_file_is_clean(self):
+        (self.ws / 'constitution.md').unlink()
+        self.assertEqual(self.said({'CLAUDE.md': '@AGENTS.md\n'}), [])
 
 
 class ReviewerSettings(Case):

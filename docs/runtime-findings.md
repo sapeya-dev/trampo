@@ -27,6 +27,22 @@ on any of these. Fill each row with what was observed, not what the docs say.
   top-level `bin/` is not installed by claude.ai or Cowork:
   https://code.claude.com/docs/en/plugins/manifest-reference (read 2026-10-25).
 
+## Checked here
+
+- A `CLAUDE.md` holding `@AGENTS.md` and `@constitution.md` loads both files whole in a session started in the
+  workspace folder. Started in `sessions/<name>/`, the session gets the two import lines and neither file, because the
+  runtime counts an import from outside the start folder as external. Its docs say a person at a terminal is asked
+  once whether to load them; a session with nobody there went without. The runtime loads no `CLAUDE.md` from a
+  session's scratchpad folder (Claude Code 2.1.354 on macOS, print mode, 2026-12-22).
+- `claude agents --json --all` lists a person's own open sessions beside the background ones. Those have a `status`
+  (`busy` or `idle`) and neither `state` nor `id`. A background session has both `id` and `state`; the states seen were
+  `working`, `blocked`, `done`, `stopped` and `failed`, and an ended one stays in the list. Only a row with a running
+  process had a `pid` and, on a background row, a `status`. A background session a person had resumed at a terminal was
+  listed twice under one `sessionId`. Most background rows had a work item's id, in lower case, in the name the runtime
+  gave them, and as `cwd` the workspace a worker was started from, not its worktree. The list covers one config folder: with `CLAUDE_CONFIG_DIR` set to another it was
+  empty while sessions ran. `claude stop` fails for a session that is not listed. Whether a session resumed in print mode
+  is listed was not tested (Claude Code 2.1.354 on macOS, 2026-12-22).
+
 ## From the plan review, not yet re-checked here
 
 - A `CLAUDE.md` above the working directory stops `AGENTS.md` loading on its own, which is

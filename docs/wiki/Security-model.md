@@ -52,8 +52,10 @@ and a grant is written only on an approver's yes. That refusal is a guard that r
 Known limits.
 
 1. **A typed yes.** A message a person typed in this session that names the subject and agrees. A message with a
-   refusal or a condition is a no. When in doubt it is a no. It counts only when the person at the keyboard is an
+   refusal or a condition is a no, and the subject's own name is not read as either. When in doubt it is a no. It counts only when the person at the keyboard is an
    approver.
+   A message typed while the assistant is working counts once it is delivered, placed by when it was typed.
+   A yes typed that way must name the subject.
 2. **A bare yes through the ask slot.** The reply must be the approver's latest on an ask for the same subject,
    not withdrawn, and a bare yes. A yes with a condition is a new question.
 3. **A standing grant.** See below.
@@ -83,9 +85,42 @@ unanswered ask is a no.
   another language passes them. Behind them, the backstop for the team copy is origin's own protection: a protected
   branch that takes changes only through review, which setup tells a team to turn on.
 
-On git a control-file change also needs an `Approved-by:` line on its commit, tied to a recorded yes. The pre-push
-hook refuses a control-file change headed for the team branch without it. One record covers one commit. The text
-of the change is not bound to the yes. The branch rule on the code host is what stands behind that.
+On git a control-file change also needs an `Approved-by:` line on its commit, tied to a recorded yes. The pre-push hook
+refuses a control-file change headed for the team branch without it. One yes covers one commit. A yes is the typed
+message or the reply its record points to, with its gate and its subject, so a copy of a used record under a new id is
+refused, from any clone. Which yes was used is read from the whole history, in git's own objects: no git setting, work
+tree, current folder, graft or replace ref of the person who pushes brings one back, and a shallow clone has to fetch
+the rest first. That holds for a push the check runs on. One that skips the check meets only the gate hook and the
+branch rule on the code host. The same words typed again later are a new yes. A record that is new to the team's copy
+must carry the text and the time of a message in the transcript, and a record a commit cites may not leave the ledger
+or change in it.
+
+Every commit in the push is read, the first commit of a merged branch included, and so is every kind of change: a
+deletion, a rename, a file mode, a link or a submodule in place of a file or of a whole control folder. A name counts in
+any letter case and with any characters in it. After a push the check allows, each control file reads as the team last
+shared it, or as an approver said yes to in a commit that already had the team's last change to that file in its history.
+A file whose name differs only in letter case from a control file is an exception on a disk that ignores case (#234).
+So a merge needs its own yes when its version is in no parent, or when it replaces what the team reads now by a version
+written without it: an approver the team removed doesn't come back through an edit approved on a branch that had not seen
+the removal. A merge needs none for bringing in approved changes, or for settling a conflict with the team's version,
+also when the team changes the file again before the push.
+
+Known limits: a copy that reached the team branch before this rule, or past the hook, with another time or none cannot
+be told from a second message.
+
+A merge yes is used once for each review it names. It counts as used by the message's hash or the reply's id, the gate
+and the review, in any letter case, so a copy of a used record opens no second merge because its time, session or
+approver was changed. The same words typed again are no new yes, whoever types them: the refused merge asks for other
+words, such as the full head commit. A yes is used up when the code host reports the merge done, not when it refuses or
+fails. A merge reads the ledger alone and never the transcript, so that it also runs on a machine without it. These
+still pass: a record written by hand, which a copy with an invented hash, with its hash removed or given another
+review's id is; a used record copied under the id of the line that records its use, which hides that use because the
+first of two lines with one id counts; a copy of a record whose use this clone has not received; one message for a review
+written in two ways that differ in more than letter case, such as `#R1` and `R1`, on a code host that takes both; and
+two merges of one review started at the same moment, which both reach the code host. What stands before the first is the gate hook, which keeps a session from
+writing the ledger.
+
+The text of the change is not bound to the yes. The branch rule on the code host is what stands behind that.
 
 ## The never list
 
@@ -97,7 +132,11 @@ The push hook refuses a commit that makes such a change without that yes. Behind
 commit on the team branch, whatever author it names, and tells a person once of any that changed a control file without
 the yes the hook accepts, and of any whose changed paths git cannot list. So a change pushed from a machine without the
 hook, or with it off, is seen within a tick. A person reverts it or approves it by name. `agent.py monitor <name>
---dry-run` prints it as `would tell:`.
+--dry-run` prints it as `would tell:`. The monitor counts a used yes by its record's id alone, so that commits already
+on the branch stay valid: it does not tell of a commit that cites a copied record. In a shallow clone it knows only the
+uses in the commits that clone holds. It always tells of a merged commit with no parent that holds a control file, since
+nothing there says who the approvers were. It does not tell of a merge that settled a conflict by keeping one side whole,
+since the history does not say which side was the team's.
 
 The gate hook also refuses a session's write to: the declared name and working areas in the machine's config
 folder, the git user name, the ask slot's records, the session ledger, the runtime's own transcripts (the one the
@@ -128,6 +167,15 @@ A standing grant is a written entry in `memory/shared/grants.md` that opens a ga
   outside the repository is written.
 - The install writes `pre-push` and `prepare-commit-msg`. A hook already there is renamed to `<name>.next` and
   still runs after the installed one.
+- The installed hooks start Python isolated and in UTF-8: `PYTHONPATH`, `PYTHONHOME` and modules in the current folder have
+  no say in them. A hook installed by an earlier version is replaced at the next session start.
+- Before it runs a chained hook, the pre-push hook sets `TRAMPO_PASS_PRE_PUSH`. A pre-push hook that finds it set does the
+  whole check and runs no chained hook, so nothing calls itself without end and setting it by hand skips no check. It does
+  skip the chained hooks. A chained hook may call back from a folder that is in no repository: the push is then judged as
+  the workspace's own. One that closed its input hands over no refs, so that second run has nothing to judge. Git itself
+  always hands them over, and the first run judged them.
+- A push is the workspace's own when git's answer says so or when the hook runs in the workspace's top folder. So a push
+  told of a copy of the git folder is checked from there too. From a linked worktree or any other folder it is not.
 - Where the machine's git config names one hooks folder for every repository, that folder is left as it is. The
   install sets the repository's own local hooks-path setting to its `.git/hooks` folder and writes pass-through
   stubs there, so the machine's hooks still run for the workspace.
@@ -209,7 +257,8 @@ A standing grant is a written entry in `memory/shared/grants.md` that opens a ga
   does not tell. The way around: `cd <folder> && grep -rn x .` alone on the line, or the folder as grep's argument.
 - `mask.py` counts only as the last stage of the pipe that prints: a `{ }` group in front of it, or a stage after it, is
   judged as if it were not there.
-- Another runtime that only reads `AGENTS.md` gets the rules as text and none of the hooks.
+- Another runtime that only reads `AGENTS.md` gets the rules as text and none of the hooks, and the team's own rules only
+  when it opens `constitution.md`, which that file names.
 
 ## The backstop each gated action must name
 
@@ -231,6 +280,26 @@ per gate. The health check warns while one is missing, and keeps warning while o
 
 These are stated in `core/protocols/gates.md` as known ways past the hooks.
 
+- A shell command with a line that ends in a backslash is read both ways: as written, then, when that lets it through, with
+  each such line joined to the next. The second reading knows no quotes, comments or heredocs, and it can only add a
+  refusal. It may refuse text bash keeps on two lines, such as a quoted note that names a control file. One case passes
+  that the text as written refuses: a gated command with its item on the next line (`./send.sh \` and then the item), when
+  the item has its yes and the command holds no quote, `#`, backtick, `$`, `<<` or unusual space. PowerShell text and
+  code in another language are read only as written.
+  What the one-line form of a command gets past a check, its split form may too. A command after a comment that ends in
+  a backslash is missed by the `secret-read` check. A second reading that is not done 10 seconds into the hook is
+  dropped, so a very long command that only this reading would refuse goes through.
+- A command in a `{ }` or `( )` group, a loop, an `if`, a `case`, a function (also one that is only defined), a
+  substitution, or after `!`, `time` or `coproc` is read as if it stood alone in the folder it runs in: a `cd` in round
+  brackets, a substitution, a pipeline or a `&` ends with it, one in curly brackets, an `if` or a loop stays. Where the
+  text can't tell the folder, a check that needs it lets the command through: after branches that end in different
+  folders, after a `cd` behind `||`, and for a function's commands when a later `cd` moves. An `if`, a `&&` or a loop
+  with a `cd` is read as if it ran once. The agent check does not read a quoted argument this way, so a commit message
+  in single quotes that names a command in backticks passes in a worker, and so does a group inside a text given to a
+  shell: `bash -c '(launchctl load x)'`. Still missed: a command in a heredoc whose body
+  is given to a shell, or in a `case` inside a substitution that is an argument (`cat "$(case a in a) ...;; esac)"`,
+  `cat <(case a in a) ...;; esac)`); a control file written, or a push piped, in backticks or a quoted substitution; and
+  zsh's own forms `repeat 3 { }`, `=( )`, `{x}` with no spaces and `if [[ ]] { }`.
 - A hook that reads a command is passed by rewording it: quoting, a variable, a wrapper script, a function,
   command substitution, a tool the wiring does not list.
 - A hook that times out or throws lets the call through. Every hook lets the call through when it cannot tell.
@@ -238,15 +307,71 @@ These are stated in `core/protocols/gates.md` as known ways past the hooks.
   refuse. The skip is logged by name in the workspace's `.trampo/state/hook-log.jsonl` when the call is in a workspace
   the hook can find; outside one, nothing is logged.
   The one check that refuses when unsure is git's pre-push hook.
+- A call answers to every folder with a `workspace.yaml` above the session's folder or the file it writes, each with its
+  own settings and records, so a second file adds refusals and removes none. What stays open:
+  - A session that moves to an unrelated folder with a `workspace.yaml` answers to that file, as between two workspaces
+    side by side. The gated commands of the workspace it left are not asked there.
+  - The gate is off once the workspace's own `workspace.yaml` is gone, and removing it by a shell command is not refused.
+  - A check that needs more than its share of the time beside other files is stopped, as a hook that times out is. A
+    read of a file of several GB cannot be stopped midway, so a few of them can use up the hook's whole time.
+  - Beside another file, a `workspace.yaml` over 64 KB is passed over. The health check warns of it.
 - The transcript and the records a yes is read from are ordinary files on the machine, and so is git's hook file.
   The guard on them is a hook that reads commands, so it can be passed the same way.
+- A no typed while a call is running is seen only once the runtime delivers it, when that call ends. It does not stop
+  a gated call already let through: interrupt the turn for that.
 - A machine where no session has run has no pre-push hook, and a person can skip it.
+- The pre-push hook runs in git's own push from a repository where a session start installed it, and nowhere else. The
+  gate hook refuses the plain forms of a push that skips it, written out in a folder the text tells. These get past both:
+  - `git send-pack`, or `git config core.hooksPath <folder>` and a push after it, in a folder the text doesn't tell:
+    `cd "$DIR" && git send-pack ...`, `git -C "$DIR"`, after `cd -` or `popd`, or after a `cd` that may not have run;
+  - the hooks folder moved in another way: the `core` section removed, or a config file outside the repository written
+    with `--file`;
+  - an alias stored earlier that runs `git send-pack`, a program name built at run time, and a script or another
+    language that pushes;
+  - a push from another clone of the workspace, where no session has run, or one told of a copy of its git folder from
+    anywhere but the workspace's top folder;
+  - a call from outside the workspace that names it with `git -C`;
+  - a hook file made not executable;
+  - a change on the remote's side: a remote that is a folder on this machine or a host the account can log in to
+    (a fetch or a ref written there, `git receive-pack` run by hand), a bundle fetched there, and the code host's own page
+    or interface;
+  - a remote helper (`git remote-https`) driven by hand, and a program with its own git that runs no hooks.
+
+  `git svn dcommit` and `git p4 submit` run no pre-push hook either. They send to another system and don't move the
+  team branch. The backstop for all of these is the branch rule on the code host.
+- The pre-push check asks every workspace of the repository that a session started in. One besides the last stops
+  counting once its `workspace.yaml` is gone, from the team branch too if it was there, or once its folder is gone or
+  renamed. With the file gone from disk the check takes the team branch to be `main`, so a team on another branch has no
+  check from that workspace until the file is back.
 - Identity is declared, never proven. There are no signatures and no cryptography.
 - The QA verdict a card needs before it closes as done is one line in `sessions/<card>/qa-report.md`, a file the
   assistant writes. The close reads the line. Nothing checks that QA ran, that a separate helper ran it, or that
   the evidence above the line is true. A person who needs to know reads the report.
 - A worker loads the hooks only if the plugin is enabled for its session, and sub-agents a worker starts are not
   known to load them.
+- A dispatched worker's shell writes its checkout and that checkout's git paths, its own record, `telemetry/events/`, this
+  copy's `.trampo/state/` without the folders a yes, an item or a proof is read from, the team's `run: writable_dirs` and
+  the runtime's temporary folder. The rest of the workspace is refused, names that do not exist yet included: control
+  files, instruction files, runbooks, `.trampo/agents/` and other items' records (new). The runtime lets a session's shell
+  write the whole folder it starts in, whatever its settings say, so this rests on the worker starting in its record
+  folder. It was checked with a script in one print-mode session on macOS, and on Linux in a container, where the
+  runtime's own sandbox package ran the same rules. What stays open:
+  - Not tested: a background worker with a login, and whether the rules are still there after a resume or a compaction.
+  - The start check compares the command as it was typed with the line dispatch printed. A card agent's worker is started by the team's own program, which
+    no check reads: start it in the record folder too, as the example in `docs/agents.md` does.
+  - A folder built elsewhere and then moved into the record brings its `CLAUDE.md` or `.claude/` along, since the sandbox
+    judges only the folder that is moved. On Linux, which takes no pattern, a script can also write such a file below the top of
+    the record, and a `workspace.yaml` anywhere in it. Workers, read workers and every session under the team's `claudeMdExcludes` line load no instructions
+    from there. A skill in such a folder is not covered by that setting: a session with no sandbox that reads a file
+    beside it is shown the skill. So the health check fails on any such file, and dispatch, publish and confirm stop
+    until a person has read it and removed it.
+  - That line also leaves out the instruction files of any other folder named `sessions` a person's session reads, a code
+    repository's included. A workspace kept under a folder of that name would lose its own rules, and the health check
+    warns.
+  - The runtime itself refuses a shell write to some files of a checkout, such as `.claude/skills/`,
+    `.claude/settings.json`, `.mcp.json` and a new `.claude/`. A merge or a rebase that changes one stops half-way, as it
+    did before: the worker parks, and a person does that step. The checkout's `CLAUDE.md` and `AGENTS.md` are the
+    worker's to change.
 - A worker's session does not start from the environment of the shell that typed its start: the runtime's background
   service gives it its own, which may hold a person's credentials. A worker's and a read worker's sandbox takes a
   fixed list of credential variables from every shell command, by name (`DENIED_ENV` in `core/scripts/common.py`: code

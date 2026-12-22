@@ -202,7 +202,7 @@ def sid(n):
 
 
 def row(n, state, name='worker'):
-    return {'id': sid(n)[:8], 'session': sid(n), 'name': name, 'state': state}
+    return {'id': sid(n)[:8], 'session': sid(n), 'name': name, 'state': state, 'who': 'agent', 'process': False}
 
 
 class Liveness(Base):
@@ -286,7 +286,7 @@ class Liveness(Base):
 
 
 class Pending(Liveness):
-    def hand(self, item='W-1', proof='# Proof\n\nit works\n'):
+    def hand(self, item='W-1', proof='# Proof\n\nit works\nStatus: final\n'):
         d = self.ws / 'sessions' / item
         d.mkdir(parents=True, exist_ok=True)
         (d / 'proof.md').write_text(proof)
@@ -300,6 +300,12 @@ class Pending(Liveness):
         self.assertIsNotNone(outward.machine_lock('staging'))
         word = outward.deliver(self.ws, 'W-1', 'agent a', lambda *a: ([], ''))[0]
         self.assertEqual(word, 'ready')
+
+    def test_an_ended_holder_that_left_only_an_interim_proof_handed_nothing_over_and_is_freed(self):
+        self.hold()
+        self.hand(proof='# Proof\n\nstaging not read yet\n')
+        self.sweep([row(1, 'done')])
+        self.assertEqual(self.held(), [])
 
     def test_an_ended_holder_with_nothing_handed_over_is_freed(self):
         self.hold()

@@ -80,7 +80,8 @@ flowchart TD
 ```
 AGENTS.md  CLAUDE.md     the working rules, loaded at every turn
 workspace.yaml           settings: storage, approvers, gated commands, backstops, caps, hook modes
-constitution.md          the team's own rules, added to the core's
+constitution.md          the team's own rules, added to the core's; CLAUDE.md imports it, so a session started here has them
+.claude/settings.json    keeps a session from taking instructions from the folders workers write
 memory.md                index of indexes: one row per category, with read triggers
 memory/shared|dev|support|review/   one index per category, one file per subject
 modes/<mode>.md          each mode's working instructions; the team edits them directly

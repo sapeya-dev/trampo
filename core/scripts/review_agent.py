@@ -47,7 +47,7 @@ import learning
 import run
 import review_check
 import severity
-from agent import (DAY, NOT_A_PASS, answered, begin, candidate, day_ledger, findings_answer, finish, forget, heard, ledger, load, mark, memory_text, outside, quiet_for, say, settle,
+from agent import (DAY, NOT_A_PASS, answered, begin, candidate, day_ledger, findings_answer, finish, forget, heard, ledger, load, mark, memory_text, outside, prune, quiet_for, restart_held, say, settle,
                    share, spec, stamp, start, tell, unranked, when)
 import common
 from common import load_events, same
@@ -675,6 +675,10 @@ def tick(ws, name, now=None):
                     f'review at its head, with every worker busy. It is not reviewed yet; {NOT_A_PASS}.', now, every=float('inf')):
                 notes.append(f'{ref}: waiting for a review, told')
             continue
+        why = rec and restart_held(ws, cfg, ref, now)
+        if why:
+            notes.append(why)
+            continue
         if not rec:
             subject = subject_of(ref)
             rec = recs[ref] = {'ref': ref, 'subject': subject, 'sid': f'{subject}-{event.stamp()}', 'seen': {}, 'author': still[ref]}
@@ -698,6 +702,7 @@ def tick(ws, name, now=None):
     mark(ws, name, 'pool', json.dumps(pool))
     mark(ws, name, 'reviews', json.dumps(recs))
     mark(ws, name, 'intake', json.dumps(intake))
+    prune(ws, name, lambda ref: ref not in still)
     touched += promote(ws, name, now)
     touched += settle(ws, name, cfg, pool, now)
     return finish(ws, name, word, notes + share(ws, name, now, sorted(set(map(str, touched)))))

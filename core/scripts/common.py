@@ -65,7 +65,8 @@ def parse_yaml(text):
             item = scalar(line.strip()[2:].strip())
             nested = out.get(key) if isinstance(out.get(key), dict) else {}
             if sub in nested and (nested[sub] == '' or isinstance(nested[sub], list)):
-                nested[sub] = [*(nested[sub] or []), item]
+                nested[sub] = nested[sub] or []
+                nested[sub].append(item)
                 continue
             if not isinstance(out.get(key), list):
                 out[key] = []
@@ -91,6 +92,46 @@ def find_workspace(start):
         if (d / 'workspace.yaml').exists():
             return d
     return None
+
+
+def folder_id(folder):
+    """What tells one folder from another however its path is spelled."""
+    try:
+        st = os.stat(folder)
+        return st.st_dev, st.st_ino
+    except (OSError, ValueError):
+        return str(folder)
+
+
+def workspaces_above(*starts):
+    """Every folder with a workspace.yaml above one of these paths, nearest first, as given and as links resolve."""
+    found = {}
+    for way in (w for start in starts for w in (Path(start), Path(os.path.realpath(start)))):
+        for d in (way, *way.parents):
+            if os.path.exists(d / 'workspace.yaml'):
+                found.setdefault(folder_id(d), d)
+    return list(found.values())
+
+
+# many times a real one, and small enough to read several times within a hook's time
+SETTINGS_CAP = 65536
+
+
+def small_settings(ws):
+    """Whether its workspace.yaml is a plain file of at most SETTINGS_CAP bytes, told without opening it."""
+    try:
+        f = os.stat(Path(ws) / 'workspace.yaml')
+        return stat.S_ISREG(f.st_mode) and f.st_size <= SETTINGS_CAP
+    except (OSError, ValueError):
+        return False
+
+
+def names_a_workspace(ws):
+    """Whether its workspace.yaml reads as Trampo's: with neither key it is another tool's file of that name."""
+    try:
+        return bool({'storage', 'approvers'} & set(config(ws)))
+    except (OSError, ValueError):
+        return False
 
 
 # dispatch names each binding by a hash of its worktree's path, so a file of another name was never a binding
@@ -524,18 +565,23 @@ def ledger_files(ws):
 EVENT_TYPES = {'ts': str, 'ns': (int, float), 'event_id': str}
 
 
-def well_typed(event):
-    """Whether each of the fields readers sort and count by has its type, where the line has the field."""
+def valid_sid(sid):
+    """Whether this can name a session, and so its ledger file."""
+    return isinstance(sid, str) and SID_RE.fullmatch(sid) is not None and not sid.startswith('.')
+
+
+def well_formed(event):
+    """Whether the line has a valid sid, and each field of EVENT_TYPES it holds has its type."""
     given = ((event[k], t) for k, t in EVENT_TYPES.items() if k in event)
     # NaN is the one value not equal to itself, and as a sort key it leaves the lines around it out of order
-    return all(isinstance(v, t) and not isinstance(v, bool) and v == v for v, t in given)
+    return valid_sid(event.get('sid')) and all(isinstance(v, t) and not isinstance(v, bool) and v == v for v, t in given)
 
 
 def ledger_event(line):
-    """The event on one ledger line, or None when it is not a JSON object or a field of EVENT_TYPES has another type."""
+    """The event on one ledger line, or None when it is not a JSON object that is well_formed."""
     try:
         e = json.loads(line)
-        return clean(e) if isinstance(e, dict) and well_typed(e) else None
+        return clean(e) if isinstance(e, dict) and well_formed(e) else None
     except (ValueError, RecursionError):
         return None
 
@@ -572,12 +618,27 @@ def session_ledger(ws, sid):
     return [e for e in events if e.get('sid') == sid], bad
 
 
+def ledger_kind(events):
+    """The kind one ledger was opened with, from all its events in time order: its first start's, or with no start its first
+    line's that is not a spawn, whose kind is the helper's. None when neither says."""
+    said = [(e.get('ev'), e['kind']) for e in events if e.get('kind') and e.get('ev') != 'spawn']
+    return next((kind for ev, kind in said if ev == 'start'), said[0][1] if said else None)
+
+
+def ledger_kinds(events):
+    """{sid: ledger_kind} of the events of many ledgers, which must not be cut to a window first."""
+    by_sid = {}
+    for e in events:
+        by_sid.setdefault(e.get('sid'), []).append(e)
+    return {sid: ledger_kind(es) for sid, es in by_sid.items()}
+
+
 def session_events(ws, sid):
     return session_ledger(ws, sid)[0]
 
 
 def append(ws, sid, event, ts=None):
-    if not SID_RE.fullmatch(str(sid)) or str(sid).startswith('.'):
+    if not valid_sid(sid):
         raise SystemExit(f'a sid is a file name: letters, digits, _ . - only, got {sid!r}')
     meta = {'ts': ts or datetime.now(timezone.utc).strftime(TS), 'ns': time.time_ns(), 'event_id': uuid.uuid4().hex, 'sid': sid}
     # meta is spread twice: first for key order, last so no caller sets when or which session
@@ -587,13 +648,29 @@ def append(ws, sid, event, ts=None):
         raise SystemExit(why)
     path = Path(ws) / 'telemetry' / 'events' / f'{sid}.jsonl'
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open('a', encoding='utf-8') as fh:
-        fh.write(json.dumps(event, ensure_ascii=False) + '\n')
+    line = (json.dumps(event, ensure_ascii=False) + '\n').encode('utf-8')
+    with path.open('ab', buffering=0) as fh:
+        done = fh.write(line)
+        if done != len(line):
+            end = fh.tell()
+            # a line another session added since then stays
+            if fh.seek(0, os.SEEK_END) == end:
+                fh.truncate(end - done)
+            raise OSError(f'{path.name} took only part of a line: is the disk full?')
     return event
+
+
+# the checks already logged for a call the gate reads twice, or None
+LOGGED = None
 
 
 def hook_log(ws, row):
     """One line per hook decision, so a check's hit rate can be read before, and after, it is allowed to block."""
+    if LOGGED is not None:
+        check = (str(ws), row.get('hook'), row.get('skipped'))
+        if check in LOGGED:
+            return
+        LOGGED.add(check)
     try:
         state_dir(ws).mkdir(parents=True, exist_ok=True)
         with (state_dir(ws) / 'hook-log.jsonl').open('a', encoding='utf-8') as fh:

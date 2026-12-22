@@ -36,12 +36,20 @@ Where things are written, in what shape, and what is checked.
 ## The ledger
 
 One file per session, `telemetry/events/<sid>.jsonl`, appended and never rewritten, written only by `event.py` and the
-hooks. The fields and their lists are in `schemas/event.schema.json`. A line that is not a JSON object, or whose `ts` or
-`event_id` is not text or `ns` not a number, is left out when the ledger is loaded, and the health check fails on it by
-file and line until a person removes it.
+hooks. The fields and their lists are in `schemas/event.schema.json`. A session name (`sid`) is 1 to 80 letters,
+digits, `_`, `.` or `-`, and does not start with `.`. A line that is not a JSON object, that has no valid `sid`, or whose
+`ts` or `event_id` is not text or `ns` not a number, is left out when the ledger is loaded, and the health check fails on
+it by file and line until a person removes it.
 
 - `event.py open` starts a ledger or picks up the one left open; `close --park` writes a block and no end;
-  `close --outcome` ends it. A `done` end needs `--goal-met`.
+  `close --outcome` ends it. A `done` end needs `--goal-met`, and a review's names what it read: `--refs <review>,<head>`.
+  No other session closes with `--refs`: a helper's review is one `spawn` line, kind `review`, in the ledger of the session
+  that started it, with `--worker`, `--outcome done` and the same `--refs`.
+- `run.py state` and `run.py confirm` write one `spawn` line, kind `run`, per worker session and item of a run in the run's
+  ledger, marked `dispatched`, which `event.py` has no flag for, with the item as its subject and the model and effort
+  most of its replies used, read from the worker's transcript once it has ended or its item is confirmed. Others it used are in the note, and what the transcript does not say is `unknown`. A
+  run's `start` and `end` carry the controller's own model and effort at that moment. When the line cannot be written,
+  the command says why in one line, answers as it would have, and the next `state` tries again.
 - The prompt hook writes one `touch` per prompt, `cause: untagged`, with `prompt_origin` (`human`, `loop`, `peer`,
   `notification`). At close the session emits one tagged touch per prompt from a person that changed the work.
 - `--fp <system>:<failure-class>` and `--prior found|missed|none` type a failure so a repeat is found by its class.
@@ -67,7 +75,14 @@ and on a refused file type git would take. The session that sees a warning fixes
 ## Sharing
 
 - **storage: git.** Commit only your own paths, by name; then `scripts/sync.py <workspace>` sends them through a
-  throwaway worktree and moves the branch to origin's. In a dispatched worker the script says one line and does nothing:
+  throwaway worktree and moves the branch to origin's. It names each commit it skips, and when it cannot replay one it
+  stops with an error and keeps the local commits: fix what it names and run it again, with `--continue` when it says so.
+  `--continue` keeps what a person did in the folder a stopped sync named, and stops when some of it is in no commit.
+  `--abort` discards it. The sync resets or removes only a folder that is provably its own replay; any other it leaves
+  alone, and says what to type. The sync at a session start sets
+  such a commit aside, names it and shares the rest. When a waiting replay's folder is no longer provably its own, it leaves
+  that folder alone and replays in a new one. The next session start names the folder, and says when the last sync failed. An append-only ledger keeps each line once. In any other file, text
+  a colleague shared in another place or order is sent again, with no warning: look for a second copy. In a dispatched worker the script says one line and does nothing:
   the controller shares a worker's commits. Never pull, stash or rebase in a shared checkout. The stop
   hook holds a turn that leaves a file it wrote with a file tool, its session ledger or a file one of its shell
   commands wrote uncommitted or unshared; the start hook syncs in the

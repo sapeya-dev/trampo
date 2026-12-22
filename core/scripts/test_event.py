@@ -59,6 +59,51 @@ class Emit(Case):
         self.assertEqual(e['core_version'], testenv.VERSION)
         self.assertTrue(e['event_id'] and e['ts'].endswith('Z'))
 
+    def test_a_session_records_which_sitting_and_which_items_worker_wrote_it_and_a_close_what_it_read(self):
+        tree = Path(self.tmp.name) / 'tree'
+        tree.mkdir()
+        bound = [{'worktree': str(tree), 'item': 'W-2'}]
+        for n, (env, cwd, item) in enumerate((({}, self.ws, ''), ({'TRAMPO_WORKER': 'W-1'}, self.ws, 'W-1'), ({}, str(tree), 'W-2'))):
+            with mock.patch.dict(os.environ, env), mock.patch.object(common, 'bindings', return_value=bound), contextlib.chdir(cwd):
+                self.run_cmd('open', '--kind', 'review', '--subject', f'R-{n}', '--session', f's{n}')
+                self.run_cmd('close', '--session', f's{n}', '--outcome', 'done', '--goal-met', 'read whole', '--refs', f'R-{n},abc1234')
+            start, end = [e for e in common.load_events(self.ws)[0] if e['sid'].startswith(f'R-{n}-')]
+            self.assertEqual([(e['sitting'], e['bound']) for e in (start, end)], [(f's{n}', item)] * 2)
+            self.assertEqual(end['refs'], [f'R-{n}', 'abc1234'])
+
+    def test_an_items_worker_is_known_by_its_variable_and_else_by_its_checkout_or_record_folder(self):
+        tree, own, link = Path(self.tmp.name) / 'tree', Path(self.ws) / 'sessions' / 'W-2', Path(self.tmp.name) / 'link'
+        for folder in (tree, own / 'evidence', own.parent / 'W-3', own.parent / 'W-20'):
+            folder.mkdir(parents=True)
+        link.symlink_to(self.ws)
+        bound = [{'worktree': str(tree), 'workspace': str(self.ws), 'item': 'W-2'}]
+        worker = {'TRAMPO_WORKER': 'W-2'}
+        for env, cwd, item in ((worker, own, 'W-2'), (worker, tree, 'W-2'), (worker, self.ws, 'W-2'), ({}, own, 'W-2'), ({}, own / 'evidence', 'W-2'),
+                               ({}, link / 'sessions' / 'W-2', 'W-2'), ({}, tree, 'W-2'), ({}, self.ws, ''), ({}, own.parent / 'W-3', ''),
+                               ({}, own.parent / 'W-20', '')):
+            with self.subTest(env=env, cwd=str(cwd)[-20:]), mock.patch.dict(os.environ, env), \
+                    mock.patch.object(common, 'bindings', return_value=bound), contextlib.chdir(cwd):
+                self.assertEqual(event.bound_item(), item)
+
+    def test_a_session_that_cannot_tell_whose_worker_writes_still_opens_and_leaves_the_field_out(self):
+        gone = Path(self.tmp.name) / 'gone'
+        gone.mkdir()
+        with contextlib.chdir(gone):
+            gone.rmdir()
+            self.run_cmd('open', '--kind', 'adhoc', '--subject', 'gone', '--session', 'g1')
+            os.chdir(self.ws)
+        with mock.patch.object(common, 'binding_files', side_effect=PermissionError('bound')):
+            self.run_cmd('open', '--kind', 'adhoc', '--subject', 'shut', '--session', 'g2')
+        starts = [e for e in common.load_events(self.ws)[0] if e['ev'] == 'start']
+        self.assertEqual([(e['subject'], 'bound' in e) for e in starts], [('gone', False), ('shut', False)])
+
+    def test_only_a_review_session_closes_with_refs(self):
+        self.run_cmd('open', '--kind', 'run', '--subject', 'export', '--session', 'c1')
+        with self.assertRaises(SystemExit) as cm:
+            self.run_cmd('close', '--session', 'c1', '--outcome', 'done', '--goal-met', 'read whole', '--refs', 'R-1,abc1234')
+        self.assertIn('--ev spawn --kind review', str(cm.exception.code))
+        self.assertEqual([e['ev'] for e in common.load_events(self.ws)[0]], ['start'])
+
     def test_an_end_needs_a_start_and_an_outcome_from_the_list(self):
         self.assertIn('no start', self.refused('--ev', 'end', '--outcome', 'abandoned'))
         self.emit('--ev', 'start')
@@ -108,6 +153,23 @@ class Emit(Case):
         self.emit('--ev', 'usage', '--usage', '{"turns": 4, "cost_usd": null}')
         self.assertEqual(self.events()[-1]['usage']['turns'], 4)
 
+    def test_a_runs_start_and_end_say_what_the_controller_ran_on_then(self):
+        f = Path(self.ws) / 'transcript.jsonl'
+        line = lambda i, model, effort: json.dumps({'type': 'assistant', 'effort': effort, 'message': {'id': f'm{i}', 'model': model}}) + '\n'
+        f.write_text(line(1, 'claude-sonnet-5-6', 'high'))
+        common.pin_transcript('c1', str(f))
+        given = dict(sid='lead', subject='export', session='c1')
+        start = event.emit(self.ws, event.emit_args(kind='run', ev='start', **given))
+        f.write_text(f.read_text() + line(2, 'claude-opus-5-6', 'medium'))
+        end = event.emit(self.ws, event.emit_args(kind='run', ev='end', outcome='abandoned', **given))
+        self.assertEqual([(e['model'], e['effort']) for e in (start, end)], [('claude-sonnet-5-6', 'high'), ('claude-opus-5-6', 'medium')])
+        f.write_text('[' * 200000 + '\n' + line(3, 'claude-opus-5-6', 'low'))
+        nested = event.emit(self.ws, event.emit_args(kind='run', ev='start', sid='deep', subject='deep', session='c1'))
+        self.assertEqual(nested['effort'], 'low')
+        blind = event.emit(self.ws, event.emit_args(kind='run', ev='start', sid='other', subject='other', session='c9'))
+        self.assertEqual((blind['model'], blind['effort']), ('unknown', 'unknown'))
+        self.assertNotIn('model', event.emit(self.ws, event.emit_args(kind='card', ev='start', sid='w', subject='W-1', session='c1')))
+
     def test_lines_only_a_hook_or_the_journal_writes_are_never_emitted_by_hand(self):
         self.emit('--ev', 'start')
         for ev in ('approve', 'write', 'remove'):
@@ -147,6 +209,15 @@ class OpenClose(Case):
             new = self.open('billing-export', 'adhoc', 'c2').split()[1]
         self.assertNotEqual(new, sid)
         self.assertEqual(self.events(new)[0]['note'], f'resumes {sid}')
+
+    def test_a_line_with_no_valid_session_name_neither_stops_an_open_or_a_close_nor_hides_the_session_left_open(self):
+        for n, odd in enumerate(({}, {'sid': None}, {'sid': 7}, {'sid': ['x']}, {'sid': ''}, {'sid': 'a b'})):
+            with self.subTest(odd=odd):
+                sid = self.open(f'export-{n}', 'adhoc', f'first-{n}').split()[1]
+                line = {'ts': '2099-01-05T09:00:00Z', 'subject': f'export-{n}', 'ev': 'start', **odd}
+                (Path(self.ws) / 'telemetry/events/odd.jsonl').write_text(json.dumps(line) + '\n')
+                self.assertEqual(self.open(f'export-{n}', 'adhoc', f'second-{n}').split()[:2], ['resumed', sid])
+                self.assertIn(f'closed {sid} (done)', self.run_cmd('close', '--session', f'second-{n}', '--outcome', 'done', '--goal-met', 'x'))
 
     def test_open_refuses_to_file_one_assistant_session_under_two_subjects(self):
         self.open()
@@ -1487,6 +1558,25 @@ class Report(Case):
         self.assertIn('  run billing asks to the owner by kind: access 1, concept 2, unkinded 1', out)
         self.assertIn('  run exports asks to the owner by kind: merge 1', out)
         self.assertEqual(out.count('asks to the owner by kind'), 2)
+
+    def test_a_ledger_has_the_kind_it_was_opened_with_in_each_state_it_can_be_in(self):
+        start, spawn, touch = ({'ev': ev, 'kind': kind} for ev, kind in (('start', 'run'), ('spawn', 'review'), ('touch', 'run')))
+        for state, events, want in (
+                ('the start first', [start, spawn, touch], 'run'), ('no start', [touch, spawn], 'run'), ('no start, a spawn first', [spawn, touch], 'run'),
+                ('a spawn before the start', [spawn, start], 'run'), ('only spawns', [spawn, spawn], None), ('nothing', [], None),
+                ('parked and resumed', [start, {'ev': 'block', 'kind': 'run'}, spawn, touch], 'run'),
+                ('two starts', [start, {'ev': 'start', 'kind': 'card'}], 'run'), ('a start with no kind', [{'ev': 'start'}, spawn, touch], 'run')):
+            with self.subTest(state):
+                self.assertEqual(common.ledger_kind(events), want)
+
+    def test_a_run_that_started_before_the_window_and_spawned_a_reviewer_in_it_keeps_its_asks(self):
+        common.append(self.ws, 'r1', {'ev': 'start', 'kind': 'run', 'subject': 'billing'}, ts='2026-01-05T09:00:00Z')
+        common.append(self.ws, 'r1', {'ev': 'spawn', 'kind': 'review', 'worker': 'h1'}, ts='2026-02-05T09:00:00Z')
+        common.append(self.ws, 'r1', {'ev': 'block', 'kind': 'run', 'cause': 'criteria', 'ask_kind': 'concept'}, ts='2026-02-05T10:00:00Z')
+        out = self.run_cmd('report', '--since', '2026-02-01')
+        self.assertIn('run: sessions 1', out)
+        self.assertIn('asks to the owner by kind: concept 1', out)
+        self.assertNotIn('review: sessions', out)
 
     def test_a_run_with_no_ask_prints_no_asks_line(self):
         self.emit('--ev', 'start', '--subject', 'billing', sid='r1', kind='run')

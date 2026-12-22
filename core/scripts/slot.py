@@ -135,8 +135,8 @@ def team_slot(ws, name, agreed=False):
         if why:
             return None, [why]
         head = common.parse_yaml(approval.approved_text(ws, rel) if agreed else f.read_text(encoding='utf-8', errors='replace'))
-    except OSError as e:
-        return None, [f'{rel} cannot be read here: {e.strerror}']
+    except (OSError, ValueError) as e:
+        return None, [f'{rel} cannot be read here: {getattr(e, "strerror", None) or type(e).__name__}']
     table = {k: head[k] if isinstance(head.get(k), dict) else {} for k in ('reads', 'writes')}
     reads = {verb: [x.strip() for x in str(fields or '').split(',') if x.strip()] for verb, fields in table['reads'].items()}
     classes = {c.casefold(): c for c in approval.STRONG_CLASSES}
@@ -406,8 +406,10 @@ def merge_check(ws, args):
         return f'merge of {review}: {unnamed}. Nothing was merged', None, None
     given = event.merge_yes(ws, review)
     if given is None:
+        again = (f'. A yes for it is on record and used, and the same words are the same yes, whoever types them: the approver types it '
+                 f'in other words, for example "Yes, merge {review} at <the full head commit>"') if event.approvals_of(ws, event.MERGE_GATE, review) else ''
         return (f"merge needs an approver's yes naming the review request {review} that no merge has used yet: they type it in a "
-                'session and the gate hook records it, with the head commit they saw, when the merge command is run. Nothing was merged'), None, None
+                f'session and the gate hook records it, with the head commit they saw, when the merge command is run{again}. Nothing was merged'), None, None
     head = head_of(ws, review)
     if head is None:
         return (f'the head commit of {review} could not be read from the code-host slot (status), and a yes binds to the head the '

@@ -2,8 +2,9 @@
 
 One session drives one work item (a card) from intake to done. The main thread reads, decides, records and gates; it
 does not implement. Implementation, QA and review run in helpers picked per task, each briefed to do the work itself
-and to seed its own task list. The goal is not "did the card ship" but "why did a person have to speak after intake":
-a card that ships and teaches nothing is a failed run. The team edits this file directly.
+and to seed its own task list (without a task tool, in `sessions/<card>/tasks-<helper>.md`, given by its
+full path, a different name for each helper). The goal is not "did the card ship" but "why did a person have to speak
+after intake": a card that ships and teaches nothing is a failed run. The team edits this file directly.
 
 **Record:** `sessions/<card>/session.md` from the mode's template; every other file for the card (goal, plan, QA
 reports, evidence) sits beside it. A file derived from production (an export, a capture, a log with personal data)
@@ -13,7 +14,7 @@ prints, its key, version and sha256. **Ledger kind:** `card`.
 **As a worker** started by a run's controller or an agent's tick, the session writes no outward state: no claim,
 comment, move, push, review request, deploy or question to a person. Each step below that acts outward becomes a file
 in the record, and the controller or the tick does the act: a line `Commit: <id>` in `sessions/<item>/report.md` (the
-push and the review), the proof comment in `sessions/<item>/proof.md`, one question in `sessions/<item>/ask.md` (the question on one line, `Risk:`, `Flagged:`, two or three lettered answers and `Recommended:`, each line at most 200 characters and no path, hash or state key in it). An agent's worker ends with `agent.py --ws . handover <agent> <item>`. The deploy to the test
+push and the review), the proof comment in `sessions/<item>/proof.md` (its last line is `Status: final` once nothing in it will change and not before: a proof without that line is not posted, and one written before the newest commit does not count, so check that commit and write it anew, with a line naming it as checked again when nothing else changes), one question in `sessions/<item>/ask.md` (the question on one line, `Risk:`, `Flagged:`, two or three lettered answers and `Recommended:`, each line at most 200 characters and no path, hash or state key in it). An agent's worker ends with `agent.py --ws . handover <agent> <item>`. The deploy to the test
 environment is theirs too, under that environment's lock; `sessions/<item>/outward.md` says what they did, so read it
 when you start again. Before the first edit, the work area the item changes goes in `sessions/<item>/area.md` (its first
 line the repository or folder, each later line a path in it, none for all of it), handed over the same way: edit there

@@ -2,7 +2,8 @@
 
 The rules every workspace starts from. They are a real team's working practice made reusable; the working text an
 assistant reads at every turn ships as `seeds/AGENTS.md` and is copied into the workspace by setup. A team's own
-`constitution.md` can add to a rule here and never remove one. Each rule says what checks it: a hook, a script, or
+`constitution.md` can add to a rule here and never remove one; the workspace's `CLAUDE.md` imports it after `AGENTS.md`,
+and the health check warns when nothing brings it into a session. Each rule says what checks it: a hook, a script, or
 nothing but the text (prose).
 
 1. **The workspace is the memory.** Durable facts live in `memory/`, one file per category, routed by `memory.md` and

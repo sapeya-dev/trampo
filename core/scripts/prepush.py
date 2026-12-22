@@ -13,6 +13,10 @@ and the approver is one the team's copy named before this push. A memory entry t
 date and re-check line. A person who must push past it uses git's own switch; the assistant's sessions are stopped
 from that by the gate hook, and docs/decisions.md says what stands behind both.
 """
+import ast
+import functools
+import itertools
+import operator
 import os
 import re
 import json
@@ -31,25 +35,70 @@ ZERO = re.compile(r'0{40,64}')
 SHA = re.compile(r'[0-9a-f]{40,64}')
 TRAILER = approval.TRAILER
 MARK = 'trampo pre-push'
+# isolated, so nothing on the pusher's Python path runs; that drops PYTHONUTF8 too, so UTF-8 is asked for
+SHEBANG = f'#!{sys.executable} -IBXutf8'
 # The runtime's transcript folder, written into the installed hook. The process that runs the hook never chooses it:
 # its environment is the pushing session's to set.
 TRANSCRIPTS = None
+
+
+# what git hands its hooks about the place a push was run from: a path given to git is read from there
+PLACES = ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_IMPLICIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_PREFIX')
 
 
 class CannotTell(Exception):
     pass
 
 
+def own_env(ws):
+    """The environment for a git call on the workspace's repository from its top, wherever and however the push was run."""
+    env = {k: v for k, v in os.environ.items() if k not in PLACES and not k.endswith('_PATHSPECS')}
+    dot = Path(os.path.abspath(ws)) / '.git'
+    if dot.exists():
+        env.update(GIT_DIR=str(dot), GIT_WORK_TREE=str(dot.parent))
+    return {**env, 'GIT_GRAFT_FILE': os.devnull}
+
+
+def call(ws, *args, **how):
+    """One git call whose answer rests on the objects alone: no replace ref, graft, commit graph or pathspec setting counts."""
+    # a name handed to git stays as it is: on some machines git joins a letter and its accent first
+    return subprocess.run([*common.GIT, '-c', 'core.commitGraph=false', '-c', 'core.precomposeUnicode=false', '-C', str(ws), *args],
+                          capture_output=True, timeout=60, env=own_env(ws), **how)
+
+
 def git(ws, *args):
-    r = subprocess.run([*common.GIT, '-C', str(ws), *args], capture_output=True, text=True, timeout=60)
+    r = call(ws, *args)
     if r.returncode != 0:
-        raise CannotTell(f'git {" ".join(args[:2])} failed: {r.stderr.strip()[:200]}')
-    return r.stdout
+        raise CannotTell(f'git {" ".join(args[:2])} failed: {os.fsdecode(r.stderr).strip()[:200]}')
+    return r.stdout.decode('utf-8', 'surrogateescape')
+
+
+def message_text(raw):
+    """A commit message as text, the same on every machine: the commit's own encoding header and git's settings are not read."""
+    try:
+        text = raw.decode('utf-8')
+    except UnicodeDecodeError:
+        text = raw.decode('latin-1')
+    return text.replace('\r\n', '\n').replace('\r', '\n')
+
+
+def messages(ws, *span):
+    """{commit: its whole message} for the commits `git rev-list` gives for this span, oldest first."""
+    commits = git(ws, 'rev-list', '--reverse', '--topo-order', *span).split()
+    held, out, at = call(ws, 'cat-file', '--batch', input='\n'.join(commits).encode()).stdout, {}, 0
+    for commit in commits:
+        body = held.find(b'\n', at) + 1
+        head = held[at:body].split()
+        if len(head) != 3 or not head[2].isdigit():
+            raise CannotTell(f'commit {commit[:10]} could not be read')
+        at = body + int(head[2]) + 1
+        out[commit] = message_text(held[body:at - 1].partition(b'\n\n')[2])
+    return out
 
 
 def at(ws, commit, rel):
     """The file as that commit holds it, or '' when it does not hold it."""
-    r = subprocess.run([*common.GIT, '-C', str(ws), 'show', f'{commit}:{rel}'], capture_output=True, text=True, timeout=60)
+    r = call(ws, 'show', f'{commit}:{rel}', encoding='utf-8')
     return r.stdout if r.returncode == 0 else ''
 
 
@@ -58,7 +107,8 @@ def records_check(ws, old, new):
     the check reaches a checkout it is refusing, and a push cannot swap the check it is judged by. A team branch that holds
     none yet is judged by the copy that ships with the core."""
     source = at(ws, old, records_check_path) or (Path(__file__).resolve().parent / 'records_check.py').read_text(encoding='utf-8')
-    r = subprocess.run([sys.executable, '-B', '-', str(ws), old, new], input=source, capture_output=True, text=True, timeout=120)
+    r = subprocess.run([sys.executable, '-I', '-B', '-X', 'utf8', '-', str(ws), old, new], input=source, capture_output=True,
+                       encoding='utf-8', timeout=120, env=own_env(ws))
     if r.returncode not in (0, REFUSED):
         raise CannotTell(f'the records check could not run: {(r.stderr or r.stdout).strip()[-200:]}')
     return r.stdout.splitlines() if r.returncode else []
@@ -67,8 +117,8 @@ def records_check(ws, old, new):
 def records(ws, tip):
     """The approve lines in the pushed ledger, by id. Only the gate hook writes one, and each ties to a typed message."""
     found = {}
-    for name in git(ws, 'ls-tree', '-r', '--name-only', tip, '--', 'telemetry/events').split():
-        for line in at(ws, tip, name).splitlines():
+    for name in filter(None, git(ws, 'ls-tree', '-r', '-z', '--name-only', tip, '--', 'telemetry/events').split('\0')):
+        for line in git(ws, 'cat-file', 'blob', f'{tip}:{name}').splitlines():
             try:
                 e = json.loads(line)
             except ValueError:
@@ -92,44 +142,53 @@ def unproven(ws, ref, e, approvers, standing):
     return approval.proof_problem(ws, e, approvers, transcripts=TRANSCRIPTS)
 
 
-def cited(text):
-    """Every word of the Approved-by lines in these commit messages: the references among them are spent."""
-    return {word for line in TRAILER.findall(text) for word in line.split()}
+def cited(texts, ledger):
+    """The ids an Approved-by line of these messages holds in any shape, so nothing `signed` ever took is left unspent."""
+    lines = '\n'.join(line for text in texts for line in TRAILER.findall(text))
+    return {ref for ref in ledger if ref in lines}
 
 
-def not_covered(ws, message, path, approvers, ledger, standing, spent):
+def used(texts, ledger):
+    """The ids these messages cite and the yes behind each, so a copy under another id is spent with it."""
+    refs = cited(texts, ledger)
+    return refs | {approval.yes_of(ledger[ref]) for ref in refs}
+
+
+def not_covered(ws, message, path, approvers, ledger, standing, spent, landed=False):
     """Why this commit message does not carry a recorded yes for a change to this control path, or None. Each
     "Approved-by: <approver> <reference>" line names an approver of the team's copy and the id of the approve line the
     gate hook wrote when that approver typed their yes: a name and a reference a session typed itself are not enough.
-    A record stands for one commit: one another commit already cites is spent."""
-    label = approval.control_label(path)
+    A yes stands for one commit: one another commit already cites is spent, and so is a copy of its record."""
+    label = control_label(path)
+    if not label:
+        return ('no yes names what stands in place of a folder: an approver types "Yes, I approve commit <commit>" and '
+                'prepush.py adopt <workspace> <commit> is run')
     lines = TRAILER.findall(message)
     if not lines:
         return 'carries no "Approved-by: <approver> <reference>" line'
     why = None
     for line in lines:
-        named = next((a for a in approvers if line.casefold().startswith(a.casefold())), None)
-        ref = line[len(named):].split() if named else []
+        named, ref = approval.signed(line, approvers, landed) or (None, '')
         if not named:
-            why = f'its line "{shown(line, 60)}" names no approver of the team\'s copy ({", ".join(approvers) or "nobody yet"})'
-        elif not ref:
-            why = f'its "Approved-by: {named}" line carries no reference (the id of the approve line: event.py approvals)'
-        elif ref[0] not in ledger:
-            why = (f'there is no approve record {shown(ref[0], 40)} in the pushed ledger (commit the session ledger '
+            why = (f'its line "Approved-by: {shown(line, 60)}" is not an approver of the team\'s copy ({", ".join(approvers) or "nobody yet"}), '
+                   'a space and the id of the approve line, with nothing after it (event.py approvals lists the ids)')
+        elif ref not in ledger:
+            why = (f'there is no approve record {shown(ref, 40)} in the pushed ledger (commit the session ledger '
                    'telemetry/events/<sid>.jsonl that holds it)')
-        elif ref[0] in spent:
-            why = (f'approve record {ref[0][:10]} already stood for another commit: one yes covers one commit, so the '
-                   'approver is asked again for this change')
+        elif ref in spent or approval.yes_of(ledger[ref]) in spent:
+            why = (f'the yes in approve record {ref[:10]} already stood for another commit: one yes covers one commit. Either the approver '
+                   'types "Yes, I approve commit <commit>" and prepush.py adopt <workspace> <commit> is run, or they type a new yes '
+                   f'for {label}, the edit is made again under it and the commit is amended to cite that record')
         else:
-            e = ledger[ref[0]]
+            e = ledger[ref]
             if not same_name(e.get('by'), named):
-                why = f"approve record {ref[0][:10]} is {shown(e.get('by'), 40)}'s, not {named}'s"
+                why = f"approve record {ref[:10]} is {shown(e.get('by'), 40)}'s, not {named}'s"
             elif e.get('gate') != 'control file':
-                why = f"approve record {ref[0][:10]} is for {shown(e.get('gate'), 40)}, not for a control file"
+                why = f"approve record {ref[:10]} is for {shown(e.get('gate'), 40)}, not for a control file"
             elif e.get('key') != label:
-                why = f"approve record {ref[0][:10]} is for {shown(e.get('key'), 40)}, not {label}"
+                why = f"approve record {ref[:10]} is for {shown(e.get('key'), 40)}, not {label}"
             else:
-                why = unproven(ws, ref[0], e, approvers, standing)
+                why = unproven(ws, ref, e, approvers, standing)
                 if why is None:
                     return None
     return why
@@ -154,13 +213,254 @@ def same_name(a, b):
     return common.same(a or '', b or '')
 
 
-def control_changes(ws, commit):
-    """Control paths this commit changes. A merge is judged on the paths it changes from every parent: what it takes from
-    one parent is that parent's own change, judged on the parent's commits."""
-    parents = git(ws, 'rev-list', '--parents', '-n', '1', commit).split()[1:]
-    flags = ['-c'] if len(parents) > 1 else []
-    names = git(ws, 'diff-tree', '--no-commit-id', '--name-only', '-r', *flags, commit).splitlines()
-    return [p for p in names if approval.is_control(p)]
+def control_label(path):
+    """The name a yes carries for a changed path: '' in place of a folder no yes names, None when ordinary."""
+    here = path.casefold() + '/'
+    if here[:-1] in approval.CONTROL_DIRS:
+        return here
+    held = (*approval.CONTROL_FILES, *(f'{folder}/' for folder in (*approval.CONTROL_DIRS, *approval.SKILL_DIRS)))
+    return '' if any(name.casefold().startswith(here) for name in held) else approval.control_label(path)
+
+
+def control_paths(paths):
+    return {path for path in paths if control_label(path) is not None}
+
+
+LISTED = ('-r', '-z', '--no-renames', '--no-relative', '--ignore-submodules=none')
+
+
+def changed(ws, old, new):
+    """Every path whose text, mode or kind differs between two commits or trees, a rename under both names."""
+    names = git(ws, 'diff-tree', '--name-only', *LISTED, old, new)
+    return set(names.split('\0')) - {''}
+
+
+def empty_tree(ws):
+    return git(ws, 'hash-object', '-t', 'tree', os.devnull).strip()
+
+
+def parents_of(ws, commit):
+    """The parents git itself reads: the lines right after the tree, never one an author's name spells."""
+    lines = git(ws, 'cat-file', 'commit', commit).split('\n')[1:]
+    return [line[len('parent '):] for line in itertools.takewhile(lambda line: line.startswith('parent '), lines)]
+
+
+class Versions:
+    """The history the merges of a push are judged by: every commit up to `tip`, and each control file read in it."""
+
+    def __init__(self, ws, tip, team=None, landed=False, said=lambda commit, path: False):
+        self.ws, self.tip, self.team, self.landed, self.said = ws, tip, team, landed, said
+        self.commits, self.files, self.empty, self.pushed = {}, {}, '', []
+
+    def load(self):
+        """Every commit with its tree and parents, parents first and the team's own history before the rest."""
+        self.empty = empty_tree(self.ws)
+        for span in ([self.team], [self.tip, f'^{self.team}']) if self.team else ([self.tip],):
+            for line in git(self.ws, 'rev-list', '--topo-order', '--reverse', '--encoding=UTF-8', '--format=%H %T %P', *span, '--').splitlines():
+                if not line.startswith('commit '):
+                    commit, tree, *parents = line.split()
+                    self.commits[commit] = tree, parents
+                    if span[0] == self.tip:
+                        self.pushed.append(commit)
+
+    def before(self, parents):
+        return self.commits[parents[0]][0] if parents else self.empty
+
+    def read(self, paths):
+        """{path: its FileHistory}, with one reading of git for all the paths not read yet."""
+        new = sorted(set(paths) - self.files.keys())
+        if new:
+            if not self.commits:
+                self.load()
+            self.files.update({path: FileHistory(self, path, steps) for path, steps in self.steps(new).items()})
+        return {path: self.files[path] for path in paths}
+
+    def steps(self, paths):
+        """{path: {(tree before, tree after): the file's mode and object after}}, each commit against its first parent."""
+        pairs = {(self.before(parents), tree) for tree, parents in self.commits.values()}
+        asked, pair = {f'{old} {new}': (old, new) for old, new in pairs if old != new}, None
+        r = call(self.ws, '--literal-pathspecs', 'diff-tree', '--stdin', '--raw', '--no-abbrev', *LISTED, '--', *paths,
+                 input=''.join(f'{line}\n' for line in asked).encode())
+        if r.returncode:
+            raise CannotTell(f'git diff-tree failed: {os.fsdecode(r.stderr).strip()[:200]}')
+        out, parts = {path: {} for path in paths}, iter(r.stdout.decode('utf-8', 'surrogateescape').split('\0'))
+        for part in parts:
+            while part.partition('\n')[0] in asked:
+                head, _, part = part.partition('\n')
+                pair = asked[head]
+            if part:
+                _, mode, _, blob, _ = part.split()
+                path = next(parts)
+                if path in out:
+                    out[path][pair] = None if mode == '000000' else (mode, blob)
+        return out
+
+    @functools.lru_cache(maxsize=None)
+    def bases(self, a, b):
+        r = call(self.ws, 'merge-base', '--all', a, b)
+        if r.returncode > 1:
+            raise CannotTell(f'git merge-base failed: {os.fsdecode(r.stderr).strip()[:200]}')
+        return r.stdout.decode().split()
+
+    def parents(self, commit):
+        return self.commits[commit][1] if commit in self.commits else parents_of(self.ws, commit)
+
+    def holds_team(self):
+        return self.bases(self.team, self.tip) == [self.team]
+
+    def overtook(self, commit, path):
+        return path in self.files and commit in self.files[path].overtaken
+
+    def asked(self, commit, paths):
+        return {path for path, file in self.read(paths).items() if commit in file.asks}
+
+
+class FileHistory:
+    """One control file: its text at each commit, the commits that wrote that text, and the merges that need a yes for it."""
+
+    def __init__(self, history, path, steps, named=()):
+        self.history, self.path, self.steps, self.named, self.asks, self.overtaken = history, path, steps, named, set(), set()
+        self.text, self.wrote, self.held, self.bits = {}, {}, {}, {}
+        for commit, (tree, parents) in history.commits.items():
+            self.text[commit] = steps.get((history.before(parents), tree), self.text[parents[0]] if parents else None)
+        for commit, (_, parents) in history.commits.items():
+            self.held[commit] = functools.reduce(operator.or_, (self.held[p] for p in parents), 0)
+            kept = [p for p in parents if self.text[p] == self.text[commit]]
+            left = [p for p in parents if p not in kept]
+            by = set().union(*(self.wrote[p] for p in kept))
+            by = {one for one in by if not any(one != other and self.holds(other, [one]) for other in by)}
+            decides, asks = self.ruling(commit, by, kept, left) if kept else (bool(left) or self.text[commit] is not None, False)
+            if asks:
+                self.asks.add(commit)
+                if any(self.gives_way(by, p) for p in left):
+                    self.overtaken.add(commit)
+            if decides:
+                by, self.bits[commit] = {commit}, 1 << len(self.bits)
+                self.held[commit] |= self.bits[commit]
+            self.wrote[commit] = by
+
+    def holds(self, commit, writers):
+        """Whether the commit has all these writers of a text in its history."""
+        return all(self.held[commit] & self.bits[one] for one in writers)
+
+    def after(self, by, older):
+        return any(self.holds(one, older) for one in by)
+
+    def ruling(self, commit, by, kept, left):
+        """(whether a merge that keeps a parent's text is a decision of its own, whether it needs a yes)."""
+        if all(self.after(by, self.wrote[p]) for p in left):
+            return False, False
+        if self.history.landed:
+            undone = any(self.holds(p, by) for p in left)
+            return undone, undone
+        if not self.history.team or self.said(commit):
+            return True, True
+        if all(self.free(by, kept, p) for p in left):
+            return False, False
+        return True, self.text[commit] != self.text[self.history.team]
+
+    def free(self, by, kept, p):
+        """Whether the kept text may replace the one of parent `p` unasked: a later one, the team's, or git's own answer."""
+        team = self.history.team
+        if self.after(by, self.wrote[p]):
+            return True
+        if self.gives_way(by, p):
+            return False
+        teams = [one for one in by if team not in self.held or self.holds(team, [one])]
+        return any(not self.holds(p, [one]) for one in teams) or any(self.unchanged(p, other) for other in kept)
+
+    def gives_way(self, by, p):
+        """Whether parent `p` reads as the team does now, by a change the writers `by` did not have in their history."""
+        team = self.history.team
+        now = self.wrote.get(team)
+        return bool(team) and self.text[p] == self.text[team] and (now is None or self.holds(p, now) and not self.after(by, now))
+
+    def unchanged(self, p, other):
+        """Whether `p` reads as it did where the two split, which is when git takes the other side."""
+        bases = self.history.bases(p, other)
+        return bool(bases) and all(self.text[base] == self.text[p] for base in bases)
+
+    def said(self, commit):
+        return commit in self.named or self.history.said(commit, self.path)
+
+    def follows(self, commit=None):
+        """Whether the text at this commit, or at the pushed one, was written after the team's last change to the file, by a commit of the push."""
+        team = self.history.team
+        return self.after([one for one in self.wrote[commit or self.history.tip] if not self.holds(team, [one])], self.wrote[team])
+
+    def waiting(self):
+        """The merges of the push that stand in the way of the pushed text, oldest first."""
+        now, fine = self.wrote[self.history.team], self.follows()
+        return [one for one in self.history.pushed if len(self.history.commits[one][1]) > 1 and (
+            one in self.asks and not self.said(one)
+            or not fine and self.holds(one, now) and not now <= self.wrote[one] and not self.follows(one))]
+
+    def with_yes(self, named):
+        return FileHistory(self.history, self.path, self.steps, named)
+
+    def to_approve(self):
+        """Merges whose yes by name lets the pushed text stand, oldest first: few, though not always the fewest."""
+        named, left = [], self.waiting()
+        while left:
+            named.append(left[0])
+            left = [one for one in self.with_yes(named).waiting() if one not in named]
+        for one in named[:-1]:
+            fewer = [other for other in named if other != one]
+            named = named if self.with_yes(fewer).waiting() else fewer
+        return named
+
+
+def control_changes(ws, commit, versions=None):
+    """Control paths the commit answers for, a merge by the rule `Versions` holds."""
+    parents = parents_of(ws, commit)
+    if len(parents) < 2:
+        return sorted(control_paths(changed(ws, *(parents or [empty_tree(ws)]), commit)))
+    differs = [control_paths(changed(ws, p, commit)) for p in parents]
+    own = set.intersection(*differs)
+    return sorted(own | (versions or Versions(ws, commit)).asked(commit, set.union(*differs) - own))
+
+
+def judged(ws, old, new, texts, known):
+    """The history a push is judged by, with the yeses its messages and its ledger hold."""
+    def said(commit, path):
+        """Whether the commit names a yes for this file, or a record approves it by its own name."""
+        refs = cited([texts[commit]], known)
+        return any(known[ref].get('key') == control_label(path) for ref in refs) or any(
+            e.get('gate') == ADOPTED and e.get('commit') == commit for e in known.values())
+
+    return Versions(ws, new, team=old, said=said)
+
+
+def needs_yes(ws, commit):
+    """Whether the push check asks a yes for this commit, alone or against the team branch as last fetched."""
+    if control_changes(ws, commit):
+        return True
+    team, parents = call(ws, 'rev-parse', '--verify', '--quiet', f'{common.team_ref(ws)}^{{commit}}').stdout.decode().strip(), parents_of(ws, commit)
+    if not team or len(parents) < 2 or call(ws, 'merge-base', '--is-ancestor', commit, team).returncode == 0:
+        return False
+    versions = judged(ws, team, commit, messages(ws, commit, team), {**records(ws, team), **records(ws, 'HEAD')})
+    files = versions.read(set().union(*(control_paths(changed(ws, p, commit)) for p in parents)))
+    return bool(control_changes(ws, commit, versions)) or any(commit in file.to_approve() for file in files.values() if not file.follows())
+
+
+def way_out(versions, path, commit=None, why=''):
+    """The refusal of a file, in one commit (`why` empty when the team overtook it) or in the whole push, with what a person does next."""
+    name = shown(path, 80)
+    merges = [commit] if commit else versions.files[path].to_approve() if versions.holds_team() else []
+    if not merges:
+        return f"this push leaves {name}, a control file, without the team's own change to it: merge the team branch into this one, then push again"
+    kind = 'merge commit' if len(versions.parents(merges[0])) > 1 else 'commit'
+    yes = ', and "'.join(f'Yes, I approve commit {one[:10]}" in a session and prepush.py adopt <workspace> {one[:10]} is run' for one in merges)
+    said = f'{kind} {commit[:10]} changes {name}, a control file, and ' if commit else (
+        f"this push leaves {name}, a control file, without the team's own change to it. "
+        f'The version came in with {kind} '
+        f'{" and ".join(one[:10] for one in merges)}, and ')
+    if why:
+        why = why.replace('<commit>', commit[:10])
+        return said + why + ('' if 'prepush.py adopt' in why else f'. To keep this {kind.split()[0]} as it is, an approver types "{yes}')
+    return (f'{said}the team changed {name} after the yes for the version this merge keeps, or where its branch had not seen it. To let '
+            f'this version stand, an approver types "{yes}. {"That yes covers this one commit" if len(merges) == 1 else "Each yes covers one commit"}: '
+            'commit the session ledger that holds it and push again')
 
 
 def problems(ws, old, new):
@@ -170,7 +470,7 @@ def problems(ws, old, new):
     if mode == 'off':
         return []
     approvers, out = common.listed(cfg, 'approvers'), []
-    ledger, before, covered = records(ws, new), records(ws, old), set()
+    ledger, before, covered, refused = records(ws, new), records(ws, old), set(), set()
     # A record the team's copy already holds, unchanged, passed this check on the machine that had its transcript.
     # Every other typed one is read against its transcript here, cited or not: a record pushed first and cited later
     # would otherwise reach the team's copy unread. A bridge record needs no transcript and is read when cited.
@@ -179,26 +479,38 @@ def problems(ws, old, new):
         if ref not in standing and e.get('gate') in ('control file', ADOPTED) and e.get('via') == 'typed':
             why = unproven(ws, ref, e, approvers, standing)
             if why:
-                out.append(f'approve record {ref[:10]} is new to the team\'s copy and {why}. It is pushed from the machine where '
-                           'the yes was typed')
-    spent = cited(git(ws, 'log', '-i', '--grep=^Approved-by:', '--format=%B', old))
-    for commit in git(ws, 'rev-list', '--reverse', f'{old}..{new}').split():
-        merge = len(git(ws, 'rev-list', '--parents', '-n', '1', commit).split()) > 2
-        message = git(ws, 'log', '-1', '--format=%B', commit)
-        for path in control_changes(ws, commit):
+                then = ('It is pushed from the machine where the yes was typed' if approval.ELSEWHERE in why else
+                        'A person takes its line out of the ledger, and the approver types the yes again')
+                out.append(f'approve record {ref[:10]} is new to the team\'s copy and {why}. {then}')
+    if git(ws, 'rev-parse', '--is-shallow-repository').strip() != 'false':
+        out.append('this clone holds only part of the history, and which yes was already used is read from all of it: run '
+                   'git fetch --unshallow origin, then push again')
+    new, shared, pushed = git(ws, 'rev-parse', '--verify', f'{new}^{{commit}}').strip(), messages(ws, old), messages(ws, f'{old}..{new}')
+    spent, known = used(shared.values(), {**ledger, **before}), {**before, **ledger}
+    versions = judged(ws, old, new, {**shared, **pushed}, known)
+    out += [f'this push removes or changes approve record {ref[:10]}, which a commit on the team branch cites: a used yes stays '
+            'in the ledger as it was, so put its line back' for ref, e in before.items() if ref in spent and ledger.get(ref) != e]
+    for commit, message in pushed.items():
+        for path in control_changes(ws, commit, versions):
             why = not_covered(ws, message, path, approvers, ledger, standing, spent)
             if why and adopted(ws, commit, approvers, ledger, standing):
                 why = None
             if why:
-                out.append(f'{"merge commit" if merge else "commit"} {commit[:10]} changes {shown(path, 80)}, a control file, and {why}')
+                overtaken = versions.overtook(commit, path) and not TRAILER.search(message)
+                refused.add(path)
+                out.append(way_out(versions, path, commit, '' if overtaken else why))
             else:
                 covered.add(path)
-        spent |= cited(message)
-    for path in git(ws, 'diff', '--name-only', old, new).splitlines():
-        if approval.is_control(path) and path not in covered and not any(path in o for o in out):
+        spent |= used([message], ledger)
+    differs = changed(ws, old, new)
+    left = sorted(control_paths(differs - refused))
+    for path, file in versions.read(left).items():
+        if not file.follows():
+            out.append(way_out(versions, path))
+        elif path not in covered:
             out.append(f'this push changes {shown(path, 80)}, a control file, and no commit in it carries a recorded yes for it')
-    for rel in git(ws, 'diff', '--name-only', old, new, '--', 'memory').splitlines():
-        if not rel.endswith('.md'):
+    for rel in sorted(differs):
+        if not rel.startswith('memory/') or not rel.endswith('.md'):
             continue
         before = set(doctor.unstamped_claims(at(ws, old, rel)))
         for head in doctor.unstamped_claims(at(ws, new, rel)):
@@ -335,7 +647,7 @@ def pass_through(home, outside, kept):
         # read again at run time: a stub of ours put out there later would call back here. The marker stops a machine hook
         # that chains to this repository's own hook of the same name from being run again, and again
         mark = chain_mark(name)
-        body = (f'#!{sys.executable} -B\n# {PASS}: installed by prepush.py install; edit nothing here\n'
+        body = (f'{SHEBANG}\n# {PASS}: installed by prepush.py install; edit nothing here\n'
                 'import os\nimport subprocess\nimport sys\n'
                 f'if os.environ.get({mark!r}):\n    sys.exit(0)\n'
                 f'hook = {str(theirs)!r}\n'
@@ -379,7 +691,7 @@ STUBS = {'pre-push': ('run', 'sys.exit(f"push refused: the pre-push check could 
          'prepare-commit-msg': ('message', 'sys.exit(0)')}
 
 
-def install(ws, transcripts=None, kept=None):
+def install(ws, transcripts=None, kept=None, beside=()):
     """Put git's hooks in place. The interpreter, this file's folder and the runtime's transcript folder are written
     in, so no shell, no PATH and no variable of the pushing process sit between git and the check; after the plugin
     or the runtime's config folder moves, the session start step installs them again. The session start step names
@@ -405,34 +717,67 @@ def install(ws, transcripts=None, kept=None):
     else:
         (home / OUTSIDE).unlink(missing_ok=True)
     pass_through(home, outside, kept if kept is not None else [])
+    others = standing(ws, beside)
     for name, (command, on_error) in STUBS.items():
         hook = home / name
         if hook.exists() and MARK not in hook.read_text(encoding='utf-8', errors='replace'):
             hook.rename(hook.with_name(f'{name}.next'))
-        body = (f'#!{sys.executable} -B\n# {MARK}: installed by prepush.py install; edit nothing here\n'
+        body = (f'{SHEBANG}\n# {MARK}: installed by prepush.py install; edit nothing here\n'
                 'import sys\n'
                 f'sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n'
                 f'try:\n    import prepush\nexcept Exception as e:\n    {on_error}\n'
                 f'prepush.TRANSCRIPTS = {str(transcripts or approval.transcripts_dir())!r}\n'
-                f'sys.exit(prepush.main([{command!r}, {str(Path(ws).resolve())!r}, *sys.argv[1:]]))\n')
+                f'sys.exit(prepush.main([{command!r}, {str(Path(ws).resolve())!r}, *sys.argv[1:]]'
+                f'{f", {others!r}" if others and command == "run" else ""}))\n')
         if not hook.exists() or hook.read_text(encoding='utf-8') != body:
             hook.write_text(body, encoding='utf-8')
         hook.chmod(hook.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     return hooks_dir(ws) / 'pre-push'
 
 
+RUNS_FOR = re.compile(r"""^sys\.exit\(prepush\.main\(\['run', ('[^\n]*?'|"[^\n]*?"), \*sys\.argv\[1:\]\](?:, (\[[^\n]*\]))?\)\)$""", re.M)
+
+
+def standing(ws, also):
+    """The folders besides `ws` the push check may ask too: these, and those the hook in place names that are still there."""
+    try:
+        named = RUNS_FOR.search((hooks_dir(ws) / 'pre-push').read_text(encoding='utf-8', errors='replace'))
+        held = [ast.literal_eval(named[1]), *ast.literal_eval(named[2] or '[]')] if named else []
+    except (OSError, ValueError, SyntaxError):
+        held = []
+    found = {common.folder_id(w): str(Path(w).resolve()) for w in [*also, *held] if os.path.isdir(w)}
+    return [w for key, w in found.items() if key != common.folder_id(ws)]
+
+
+def is_asked(folder, lines):
+    """Whether a folder a session started in still counts: a workspace.yaml is there, or only gone from disk and not from the team branch."""
+    try:
+        os.lstat(Path(folder) / 'workspace.yaml')
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        if call(folder, 'rev-parse', '--git-dir').returncode:
+            return False
+    except OSError:
+        return True
+    pushed = [p for p in map(str.split, lines) if p[2:3] == [f'refs/heads/{common.branch_of(folder)}'] and not ZERO.fullmatch(p[-1])]
+    held = [call(folder, 'ls-tree', p[-1], '--', 'workspace.yaml') for p in pushed]
+    return any(r.returncode or r.stdout for r in held)
+
+
 def ours(ws):
     """Whether git is running this hook for the workspace's own repository. With one hooks folder set for the whole
     machine, every repository runs it, and the others are none of its business."""
-    cwd_dot = Path.cwd() / '.git'
-    if cwd_dot.is_dir() and not cwd_dot.is_symlink():
-        here_dir = Path(os.path.realpath(cwd_dot))
-    else:
-        here = subprocess.run(['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'], capture_output=True, text=True)
-        if here.returncode != 0:
-            raise CannotTell('it was not run from inside a repository')
-        here_dir = Path(here.stdout.strip())
-    return here_dir == common_git_dir(ws)
+    own, dot = common_git_dir(ws), Path.cwd() / '.git'
+    # both are asked: git may be told of another folder from inside the workspace, or of the workspace from inside another
+    if dot.is_dir() and not dot.is_symlink() and os.path.samefile(dot, own):
+        return True
+    here = subprocess.run(['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'], capture_output=True, text=True)
+    if here.returncode != 0:
+        # a chained hook may call back from any folder: the push is then judged as the workspace's own
+        if os.environ.get(chain_mark('pre-push')):
+            return True
+        raise CannotTell('it was not run from inside a repository')
+    return os.path.samefile(here.stdout.strip(), own)
 
 
 def then(ws, name, args, text=None):
@@ -441,7 +786,7 @@ def then(ws, name, args, text=None):
     home, outside = hooks_dir(ws), recorded(ws)
     for after in [home / f'{name}.next'] + ([outside / name] if outside else []):
         if after.is_file() and os.access(after, os.X_OK) and not is_stub(after):
-            code = subprocess.run([str(after), *args], input=text, text=True,
+            code = subprocess.run([str(after), *args], input=text, text=True, errors='surrogateescape',
                                   env={**os.environ, chain_mark(name): '1'}).returncode
             if code:
                 return code
@@ -459,13 +804,14 @@ def message(ws, args):
             if dot.is_dir() and not dot.is_symlink():
                 replay = any((dot / n).exists() for n in ('CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge'))
             else:
-                replay = any(Path(git(ws, 'rev-parse', '--git-path', n).strip()).exists()
-                             for n in ('CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge'))
+                paths = subprocess.run(['git', 'rev-parse', *(a for n in ('CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge')
+                                                             for a in ('--git-path', n))], capture_output=True, text=True)
+                replay = any(Path(p).exists() for p in paths.stdout.splitlines())
             body = subprocess.run(['git', 'stripspace', '--strip-comments'], input=Path(args[0]).read_text(encoding='utf-8'),
                                   capture_output=True, text=True).stdout.strip() if not replay else ''
             if not replay and body:
                 sid, kind = here
-                kind = kind or next((e.get('kind') for e in common.session_events(ws, sid) if e.get('kind')), '')
+                kind = kind or common.ledger_kind(common.session_events(ws, sid)) or ''
                 subprocess.run(['git', 'interpret-trailers', '--in-place', '--if-exists', 'doNothing', '--trailer',
                                 f'Session: {sid} {kind}'.strip(), args[0]], capture_output=True)
     except Exception:
@@ -476,7 +822,7 @@ def message(ws, args):
         return 0
 
 
-def main(argv=None):
+def main(argv=None, beside=()):
     argv = sys.argv[1:] if argv is None else argv
     if len(argv) >= 2 and argv[0] == 'install':
         try:
@@ -507,20 +853,25 @@ def main(argv=None):
     if len(argv) < 2 or argv[0] != 'run':
         print(__doc__)
         return 2
-    if os.environ.get(chain_mark('pre-push')):
-        return 0
     ws, remote = argv[1], (argv[2] if len(argv) > 2 else 'origin')
-    try:
-        text = sys.stdin.read()
-        found = run(ws, remote, text.splitlines()) if ours(ws) else []
-    except Exception as e:  # the boundary: unsure is a refusal, with the reason
-        print(f'push refused: the pre-push check could not tell whether this push is in order ({e}). Fix what it names and '
-              'push again', file=sys.stderr)
-        return 1
-    if found:
-        print('push refused, nothing was sent:\n- ' + '\n- '.join(found), file=sys.stderr)
-        return 1
-    return then(ws, 'pre-push', argv[2:], text)
+    marked = os.environ.get(chain_mark('pre-push'))
+    # git always hands over its refs, so only a chained hook that closed its input leaves none
+    text = '' if marked and sys.stdin is None else None
+    for w in (ws, *beside):
+        by = '' if w == ws else (f' (by {w}, where a session started too: if it is no workspace, a person removes its workspace.yaml, '
+                                 'from the team branch too if it is there)')
+        try:
+            text = sys.stdin.read() if text is None else text
+            found = run(w, remote, text.splitlines()) if (w == ws or is_asked(w, text.splitlines())) and ours(w) else []
+        except Exception as e:  # the boundary: unsure is a refusal, with the reason
+            print(f'push refused{by}: the pre-push check could not tell whether this push is in order ({e}). Fix what it names '
+                  'and push again', file=sys.stderr)
+            return 1
+        if found:
+            print(f'push refused, nothing was sent{by}:\n- ' + '\n- '.join(found), file=sys.stderr)
+            return 1
+    # the mark ends the chain and never the check: anyone can set it
+    return 0 if marked else then(ws, 'pre-push', argv[2:], text)
 
 
 if __name__ == '__main__':

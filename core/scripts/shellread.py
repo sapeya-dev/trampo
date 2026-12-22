@@ -6,16 +6,33 @@ its text shows: a script file, a name built at run time, another language. The h
 the forms an assistant reaches for, and the boundary that holds is elsewhere (git's own pre-push hook, the health
 check). The known ways around are tests in test_shellread.py, class Ceilings, and a list in docs/decisions.md.
 """
+import bisect
+import functools
+import os
 import re
 import shlex
+from collections import deque
 
 SEPARATORS = ';&|\n'
 # Two shapes of text that cannot run, and only when nothing in them executes: a heredoc with a quoted delimiter read
 # by cat or tee on a line with no pipe, and the whole segment of a search command
-INERT_HEREDOC = re.compile(r'''^[^\n|`]*?\b(?:cat|tee)\b[^\n|`]*?<<-?\s*(['"])(\w+)\1[^\n|`]*\n[\s\S]*?\n\2(?=\n|$)''', re.M)
+PRINTER = re.compile(r'\b(?:cat|tee)\b')
+QUOTED_OPENER = re.compile(r'''<<-?\s*(['"])(\w+)\1''')
+LINE_LEFT = re.compile(r'[^\n|`]*')
 # a search tool's pre-processor and git grep's pager each run a program of their own
 RUNS_INSIDE = re.compile(r'\$\(|`|--pre\b|--open-files-in-pager|\s-O')
 SEARCH = re.compile(r'^\s*(?:\w+=\S*\s+)*(?:\S*/)?(?:grep|egrep|fgrep|rg|git\s+(?:grep|log))\b')
+
+
+CONTINUED = re.compile(r'(?<!\\)((?:\\\\)*)\\\n')
+# what can make bash keep two lines apart that joined() joins
+CONFUSES = re.compile(r'[\'"#`$]|<<|[^\S \t\n]')
+
+
+def joined(text):
+    """The text with each line that ends in an odd number of backslashes joined to the next. It knows no quotes, comments
+    or heredocs, so it is exact only when CONFUSES finds nothing in it."""
+    return CONTINUED.sub(r'\1', text)
 
 
 def quoted(text, backticks=True):
@@ -129,9 +146,43 @@ def escaped_mask(text):
     return mask
 
 
+def without_inert_heredocs(text):
+    """The text with each heredoc that cat or tee reads as plain data cut to its first line, in linear time."""
+    if '<<' not in text:
+        return text
+    lines, starts, closing = text.split('\n'), [0], {}
+    for n, line in enumerate(lines):
+        starts.append(starts[-1] + len(line) + 1)
+        closing.setdefault(line, []).append(n)
+
+    def closes_at(row):
+        clear = LINE_LEFT.match(text, starts[row]).end()
+        printer = PRINTER.search(text, starts[row], clear)
+        at = text.find('<<', printer.end(), clear) if printer else -1
+        while at >= 0:
+            opener = QUOTED_OPENER.match(text, at)
+            if opener:
+                on = bisect.bisect_right(starts, opener.start(2)) - 1
+                left = clear if on == row else LINE_LEFT.match(text, opener.end()).end()
+                rows = closing.get(opener.group(2), ())
+                n = bisect.bisect_left(rows, on + 2)
+                if left == starts[on + 1] - 1 and n < len(rows):
+                    return rows[n]
+            at = text.find('<<', at + 1, clear)
+        return None
+    out, row = [], 0
+    while row < len(lines):
+        out.append(lines[row])
+        last = closes_at(row)
+        if last is not None and '$(' in '\n'.join(lines[row:last + 1]):
+            out += lines[row + 1:last + 1]
+        row = row + 1 if last is None else last + 1
+    return '\n'.join(out)
+
+
 def live(cmd):
     """The command without the text in it that cannot run. Anything that could still reach a shell stays in."""
-    text = INERT_HEREDOC.sub(lambda m: m.group(0) if '$(' in m.group(0) else m.group(0).split('\n')[0], cmd)
+    text = without_inert_heredocs(cmd)
     return '\n'.join(s for s in segments(text) if not (SEARCH.search(s) and not RUNS_INSIDE.search(s)))
 
 
@@ -145,6 +196,11 @@ TOKEN = r'''["']?[^\s;&|<>"']*'''
 
 
 def words(cmd):
+    """typed_words(), then each command that placed() says a group holds or moved. The order says no folder: placed() does."""
+    return typed_words(cmd) + [toks for _, toks, grouped in placed(cmd) if grouped]
+
+
+def typed_words(cmd):
     """The command as the arguments of each part, with the comments dropped: what a command line says it runs on, as
     opposed to every character in it."""
     out = []
@@ -364,11 +420,11 @@ def joined_outputs_split(cmd):
 
 
 class Split(str):
-    """write_texts output: its downloads are already split, and its unquoted word copies must not be split again."""
+    """write_texts output: its downloads are already spelled out, and its word copies no longer show where a word ends."""
 
 
 def write_rules(cmd, names, raw=False, by_target=False):
-    cmd = cmd if isinstance(cmd, Split) else joined_outputs_split(cmd)
+    cmd = cmd if isinstance(cmd, Split) else joined_outputs_split(cmd) + downloads_spelled_out(cmd)
     name = '(?:' + '|'.join(names if raw else map(re.escape, names)) + ')'
     if not re.search(name, cmd):
         return False, False
@@ -407,7 +463,76 @@ SAYS = re.compile(r'^\s*(?:echo|printf)\b')
 MESSAGE = re.compile(r'''\s(?:-[a-zA-Z]*m|--message)(?:\s+|=)(?:"[^"]*"|'[^']*'|\S+)''')
 COMMIT = re.compile(r'^\s*git\s+(?:commit|tag)\b')
 
-HEREDOC = re.compile(r"""^([^\n]*)<<-?\s*(['"]?)(\w+)\2([^\n]*)\n[\s\S]*?\n[ \t]*\3[ \t]*(?=\n|$)""", re.M)
+class Found:
+    """A match of the heredoc pattern: the groups are the line before the opener, its quote, its delimiter, the rest."""
+
+    def __init__(self, text, start, end, *groups):
+        self.text, self.groups, self.span = text, groups, (start, end)
+
+    def group(self, n=0):
+        return self.groups[n - 1] if n else self.text[self.span[0]:self.span[1]]
+
+    def start(self):
+        return self.span[0]
+
+    def end(self):
+        return self.span[1]
+
+
+class HeredocPattern:
+    """^([^\\n]*)<<-?\\s*(['"]?)(\\w+)\\2([^\\n]*)\\n[\\s\\S]*?\\n[ \\t]*\\3[ \\t]*(?=\\n|$) as re.M reads it, in linear time."""
+    TAIL = re.compile(r'''<<-?\s*(?:(['"])(\w+)\1|(\w+))''')
+
+    @staticmethod
+    @functools.lru_cache(maxsize=8)
+    def found(text):
+        if '<<' not in text:
+            return ()
+        starts, closing = [0], {}
+        for n, line in enumerate(text.split('\n')):
+            starts.append(starts[-1] + len(line) + 1)
+            closing.setdefault(line.strip(' \t'), []).append(n)
+        lengths = sorted({len(w) for w in closing if w}, reverse=True)
+
+        def match(row):
+            start, stop = starts[row], starts[row + 1] - 1
+            at = text.rfind('<<', start, stop)
+            while at >= 0:
+                tail = HeredocPattern.TAIL.match(text, at)
+                if tail:
+                    word = tail.group(2) or tail.group(3)
+                    begin = tail.start(3) if tail.group(3) else tail.start(2)
+                    opened = bisect.bisect_right(starts, begin) - 1
+                    for size in [len(word)] if tail.group(2) else [n for n in lengths if n <= len(word)]:
+                        rows = closing.get(word[:size], ())
+                        n = bisect.bisect_left(rows, opened + 2)
+                        if n < len(rows):
+                            after = tail.end() if tail.group(2) else begin + size
+                            return rows[n], Found(text, start, starts[rows[n] + 1] - 1, text[start:at], tail.group(1) or '',
+                                                  word[:size], text[after:starts[opened + 1] - 1])
+                at = text.rfind('<<', start, at + 1)
+            return None
+        out, row = [], 0
+        while row < len(starts) - 1:
+            hit = match(row)
+            row = row + 1
+            if hit:
+                out.append(hit[1])
+                row = hit[0] + 1
+        return tuple(out)
+
+    def finditer(self, text):
+        return iter(self.found(text))
+
+    def sub(self, new, text):
+        out, at = [], 0
+        for m in self.found(text):
+            out += [text[at:m.start()], new(m)]
+            at = m.end()
+        return ''.join([*out, text[at:]])
+
+
+HEREDOC = HeredocPattern()
 QUOTED = re.compile(r""""[^"]*"|'[^']*'""")
 # The few programs whose text is only recorded or printed: the event script's notes, a commit or tag message, and a
 # part that reads or prints with its output going nowhere but the screen. Every other program is tested on all its words.
@@ -421,18 +546,22 @@ HANDS_ON = re.compile(r'(?<![\w./-])(?:(?:ba|z|da|k)?sh|eval|xargs|ssh)(?![\w.-]
 ONLY_READS = re.compile(r'^\s*(?:\S*/)?(?:cat|head|tail|less|more|ls|wc|file|stat|diff|cmp|echo|printf|'
                         r'grep|egrep|fgrep|rg|git\s+(?:show|diff|status|blame|ls-files|grep|log))(?=\s|$)')
 # what one part prints, another part of the same line may run
-PIPED_TO_A_RUNNER = re.compile(r'\|\s*(?:\w+\s+)?(?:\S*/)?(?:(?:ba|z|da|k)?sh|xargs|python[\d.]*|node|ruby|perl)\b')
+PIPED_TO_A_RUNNER = re.compile(r'\|\s*(?:\w+\s+)?(?:[^\s|]*/)?(?:(?:ba|z|da|k)?sh|xargs|python[\d.]*|node|ruby|perl)\b')
+
+
+def only_kept(before, rest):
+    """Whether a heredoc's body is only stored, printed or recorded, by its opener's line before and after the opener."""
+    line = before + rest
+    return bool(KEEPS_ITS_INPUT.search(segments(before)[-1] + rest)) and not re.search(r'\||\$\(|`', line) and not HANDS_ON.search(line)
 
 
 def run(cmd):
-    """What the command runs, as (text, words) for each part: the text is what a gate pattern is tested against, the
-    words are every argument of that part. Left out of the text: a part that only reads or prints and sends its output
-    to no file, a commit or tag message, the quoted notes handed to the event script, and a heredoc body one of those
-    keeps. A part that redirects its output is tested whole, the file it writes included."""
+    """What the command runs, as (text, words) for each part: the text a gate pattern is tested against, and every argument
+    with its redirects dropped. Left out of the text: a part that only reads or prints and sends its output to no file, a
+    commit or tag message, the quoted notes handed to the event script, and a heredoc body one of those keeps. A part that
+    redirects its output is tested whole, the file it writes included."""
     def said(m):
-        opener = m.group(1) + m.group(4)
-        fed = segments(m.group(1))[-1] + m.group(4)
-        return opener if KEEPS_ITS_INPUT.search(fed) and not re.search(r'\||\$\(|`', opener) and not HANDS_ON.search(opener) else m.group(0)
+        return m.group(1) + m.group(4) if only_kept(m.group(1), m.group(4)) else m.group(0)
 
     fed, out = bool(PIPED_TO_A_RUNNER.search(cmd)), []
     for seg in segments(HEREDOC.sub(said, cmd)):
@@ -442,9 +571,9 @@ def run(cmd):
         text = MESSAGE.sub(' ', seg) if COMMIT.search(seg) else seg
         if not fed and RECORDS.search(seg) and not HANDS_ON.search(QUOTED.sub('', seg)):
             text = QUOTED.sub(lambda q: q.group(0) if re.search(r'\$\(|`', q.group(0)) or not re.search(r'\s', q.group(0)) else ' ', text)
-        toks, full = words(text), words(seg)
-        if toks and full:
-            out.append((' '.join(toks[0]), full[0]))
+        toks = typed_words(text)
+        if toks:
+            out.append((' '.join(toks[0]), [w for command in commands(seg) for w in command]))
     return out
 
 
@@ -461,7 +590,7 @@ def heredoc_data(cmd):
     piped = bool(PIPED_TO_A_RUNNER.search(bare))
     inert = not UNMODELLED.search(bare) and not piped and not RUNS_TEXT.search(bare) and all(INERT_PART.search(s) for s in segments(bare))
     # a commit runs git's hooks, so its message is data only on a line that writes no file a hook could be
-    message_only = (not piped and not RUNS_TEXT.search(bare) and len(HEREDOC.findall(cmd)) == 1
+    message_only = (not piped and not RUNS_TEXT.search(bare) and len(HEREDOC.found(cmd)) == 1
                     and all(INERT_PART.search(s) or COMMIT.search(s) for s in segments(bare))
                     and not any(WRITES_FILE.search(UNQUOTED(s)) or re.match(r'\s*tee\b', s) for s in segments(bare)))
     # an opener inside a string an earlier line opened is no heredoc, so that string's substitutions run
@@ -478,12 +607,543 @@ def heredoc_data(cmd):
     return data
 
 
+ANSI_C = re.compile(r"\$'((?:[^'\\]|\\.)*)'?", re.S)
+SHORT_CODE = re.compile(r'\\(?:([xu])([\da-fA-F]{1,4})|.)', re.S)
+BARE_RUN = re.compile(r'''[^\s;&|<>()'"`$\\#]+''')
+PLAIN_WORDS = re.compile(r'''(?:[^\s;&|<>()'"`$\\#]+[ \t]+)+''')
+DOUBLE_RUN = re.compile(r'[^"`$\\]+')
+PLAIN_PARAMETER = re.compile(r'''\$\{[^{}'"`$\\\n]*\}''')
+REDIRECT = re.compile(r'&>>?|<<<|[<>]+[|&]?')
+DESCRIPTOR = re.compile(r'\d+|\{\w+\}')
+HEREDOC_OPENER = re.compile(r'''<<(?![<>])(-?)[ \t]*((?:\\.|\$'(?:[^'\\]|\\.)*'|'[^']*'|\$?"(?:[^"\\]|\\.)*"|[^\s;&|<>()'"\\`])+)''', re.S)
+QUOTED_PIECE = re.compile(r'''\\\n|\\(.)|\$'((?:[^'\\]|\\.)*)'|'([^']*)'|\$?"((?:[^"\\]|\\.)*)"''', re.S)
+STDOUT_TO = re.compile(r'&>>?|>[>|&]?')
+
+
+def ansi_c(text):
+    """What the inside of a $'...' string stands for."""
+    text = SHORT_CODE.sub(lambda m: f'\\{m[1]}{m[2].zfill(2 if m[1] == "x" else 4)}' if m[1] else m[0], text)
+    try:
+        return text.encode('latin-1', 'backslashreplace').decode('unicode_escape')
+    except UnicodeDecodeError:
+        return text
+
+
+def unquoted_word(raw):
+    """One word as the shell reads it once its quotes and backslashes are gone."""
+    def plain(m):
+        if m.group(2) is not None:
+            return ansi_c(m.group(2))
+        return m.group(1) or m.group(3) or re.sub(r'\\([$`"\\\n])', r'\1', m.group(4) or '')
+    return QUOTED_PIECE.sub(plain, raw)
+
+
+# the shell's own words in front of a command, and what each adds to the number of groups open after it
+GROUPING = {'{': 1, 'if': 1, 'while': 1, 'until': 1, '}': -1, 'fi': -1, 'done': -1, 'esac': -1, '!': 0, 'then': 0, 'elif': 0, 'else': 0,
+            'do': 0, 'time': 0, 'coproc': 0, 'function': 0}
+HEADERS = ('for', 'select', 'case')
+OPERATOR = re.compile(r';;&?|;&|&&|\|[|&]?|[;&\n]')
+
+
+class Command(list):
+    """Its words, whether it writes a file, how many words stand before the end of its last ( ), and how many take() took."""
+    writes, body, taken = False, 0, 0
+
+
+class Opened:
+    """A bracket, a substitution or a heredoc body that opens after `count` words of `toks`; bash runs what it holds or not."""
+
+    def __init__(self, opener, runs, function, toks):
+        self.opener, self.runs, self.function, self.toks, self.count, self.body = opener, runs, function, toks, len(toks), toks.body
+
+
+class Closed:
+    def __init__(self, opener):
+        self.opener = opener
+
+
+class Level:
+    """The folder in a group: now, where its line, its pipeline and its branch began, and where earlier branches ended."""
+
+    def __init__(self, here, function=False, body=False, case=False):
+        self.function, self.body, self.case, self.start, self.ends = function, body, case, here, []
+        self.moved = False
+        self.begin(here)
+
+    def begin(self, here):
+        self.here = self.line = self.pipe = self.base = here
+        self.piped, self.failed, self.empty = False, [], False
+
+    def branch(self):
+        self.ends.append(self.here)
+        self.begin(self.base)
+        self.empty = True
+
+    def operator(self, op):
+        if op.startswith((';;', ';&')):
+            return self.branch()
+        if op in ('|', '|&'):
+            self.here, self.piped = self.pipe, True
+            return None
+        here = self.line if op == '&' else self.pipe if self.piped else self.here
+        # what stands after || may not have run
+        self.pipe = self.here = None if self.failed and here != self.failed[0] else here
+        self.piped, self.failed = False, [self.here] if op == '||' else []
+        self.line = self.line if op in ('&&', '||') else self.here
+        return None
+
+    def end(self):
+        """The folder after the group, or None when its branches end in different ones or a function's body moves."""
+        ends = {*self.ends, *([] if self.empty else [self.here])}
+        return ends.pop() if len(ends) == 1 and (not self.body or ends == {self.start}) else None
+
+
+class Expanded(str):
+    """A heredoc body the shell expands: its quotes are plain text and only its substitutions run."""
+
+
+class Opener:
+    """What a heredoc's opener says: the line's text before it, its first quote or '', its delimiter, the line's rest."""
+
+    def __init__(self, text, start, end, delimiter):
+        self.text, self.start, self.end, self.delimiter = text, start, end, delimiter
+        self.quote = next((c for c in text[start:end] if c in '\'"\\'), '')
+
+    @property
+    def before(self):
+        return self.text[self.text.rfind('\n', 0, self.start) + 1:self.start]
+
+    @property
+    def rest(self):
+        end = self.text.find('\n', self.end)
+        return self.text[self.end:end if end >= 0 else len(self.text)]
+
+
+class Endings:
+    """Where each line of a text starts, by what the line says, so a heredoc's end is found without reading on for it."""
+
+    def __init__(self, text):
+        self.text, self.held = text, {}
+
+    def after(self, at, delimiter, tabs, expanded):
+        """(start, end) of the first line from `at` on that ends a heredoc with this delimiter, or None."""
+        if (tabs, expanded) not in self.held:
+            self.held[tabs, expanded] = self.lines(tabs, expanded)
+        found = self.held[tabs, expanded].get(delimiter, ())
+        n = bisect.bisect_left(found, (at,))
+        return found[n] if n < len(found) else None
+
+    def lines(self, tabs, expanded):
+        out, at, continued = {}, 0, False
+        for line in self.text.split('\n'):
+            if not continued:
+                out.setdefault(line.lstrip('\t') if tabs else line, []).append((at, at + len(line)))
+            continued = expanded and (len(line) - len(line.rstrip('\\'))) % 2 == 1
+            at += len(line) + 1
+        return out
+
+
+def read_shell(text):
+    """(commands, heredocs as (opener, body start, body end, closing line's end), commands with what stands between), by bash's rules."""
+    out, heredocs, steps, outer, waiting, endings = [], [], [], [], deque(), Endings(text)
+    toks, word, start, to_file, sums = Command(), None, 0, None, False
+    in_body = in_double = isinstance(text, Expanded)
+    limit, i = len(text), 0
+
+    def add(piece):
+        nonlocal word, start
+        if word is None:
+            word, start = [], i
+        word.append(piece)
+
+    def end_word():
+        nonlocal word, to_file
+        if word is not None:
+            said = ''.join(word)
+            if to_file is None:
+                toks.append(said)
+            elif to_file and said != '/dev/null' and not (to_file == '>&' and re.fullmatch(r'\d+-?|-', said)):
+                toks.writes = True
+            word, to_file = None, None
+
+    def end_command():
+        nonlocal toks, to_file
+        end_word()
+        if toks:
+            out.append(toks)
+            steps.append(toks)
+        toks, to_file = Command(), None
+
+    def enter(opener, summing=False, body=False, runs=True, function=False):
+        nonlocal toks, word, to_file, sums, in_body, in_double, waiting
+        steps.append(Opened(opener, runs, function, toks))
+        outer.append((opener, toks, word, start, to_file, sums, in_body, in_double, waiting, limit))
+        toks, word, to_file, sums, in_body, in_double = Command(), None, None, summing, body, body
+        waiting = deque() if body else waiting
+
+    def leave():
+        nonlocal toks, word, start, to_file, sums, in_body, in_double, waiting, limit
+        if not in_body:
+            end_command()
+        opener, toks, word, start, to_file, sums, in_body, in_double, waiting, limit = outer.pop()
+        steps.append(Closed(opener))
+        return opener
+
+    while True:
+        if i >= limit:
+            after_body = None
+            while outer and after_body is None:
+                opener = leave()
+                after_body = opener if isinstance(opener, int) else None
+            if after_body is None:
+                break
+            i = after_body
+            continue
+        ch, two = text[i], text[i:i + 2]
+        if ch == '\\':
+            if two != '\\\n':
+                add(two if in_double and two[1:] not in ('"', '`', '$', '\\') else two[1:])
+            i += 2
+        elif ch == '"' and not in_body:
+            add('')
+            in_double, i = not in_double, i + 1
+        elif ch == '`':
+            if outer and outer[-1][0] == '`':
+                leave()
+            else:
+                add('$()')
+                enter('`')
+            i += 1
+        elif two == '$(':
+            add('$()')
+            enter('(', summing=text[i + 2:i + 3] == '(')
+            i += 2
+        elif in_double:
+            run = DOUBLE_RUN.match(text, i, limit)
+            add(run.group(0) if run else ch)
+            i = run.end() if run else i + 1
+        elif two == "$'":
+            run = ANSI_C.match(text, i, limit)
+            add(ansi_c(run.group(1)))
+            i = run.end()
+        elif ch == "'":
+            end = text.find("'", i + 1, limit)
+            end = limit if end < 0 else end
+            add(text[i + 1:end])
+            i = end + 1
+        elif ch in '<>' or two == '&>':
+            joined = text[start:i] if word is not None else ''
+            if two in ('<(', '>('):
+                add('$()')
+                enter('(')
+                i += 2
+                continue
+            opener = None if sums or '[' in joined else HEREDOC_OPENER.match(text, i, limit)
+            run = opener or REDIRECT.match(text, i, limit)
+            described = DESCRIPTOR.fullmatch(joined) if two != '&>' else None
+            if described:
+                word = None
+            end_word()
+            if opener:
+                waiting.append((Opener(text, start if described else i, run.end(), unquoted_word(opener.group(2))), bool(opener.group(1))))
+            else:
+                stdout = STDOUT_TO.fullmatch(run.group(0)) and (not described or joined == '1')
+                to_file = run.group(0) if stdout else ''
+            i = run.end()
+        elif ch == '(':
+            starts = word is None and (len(toks) == toks.body or toks[-1] in GROUPING or toks[-2:-1] == ['coproc'] or toks[-2:] == ['time', '-p'])
+            end_word()
+            to_file = None
+            enter('(', summing=sums or two == '((', runs=starts, function=toks.body > 0)
+            i += 1
+        elif ch == ')':
+            if outer and outer[-1][0] == '(':
+                leave()
+                toks.body = len(toks) if word is None else toks.body
+            else:
+                end_command()
+                steps.append(Closed('('))
+            i += 1
+        elif ch == '\n' and waiting and not sums:
+            end_command()
+            opener, tabs = waiting.popleft()
+            closing = endings.after(i + 1, opener.delimiter, tabs, not opener.quote)
+            if closing and closing[0] < limit:
+                if limit == len(text):
+                    heredocs.append((opener, i + 1, *closing))
+                if opener.quote:
+                    i = closing[1]
+                else:
+                    enter(closing[1], body=True)
+                    i, limit = i + 1, closing[0]
+        elif ch in SEPARATORS:
+            end_command()
+            steps.append(OPERATOR.match(text, i, limit).group(0))
+            i += len(steps[-1])
+        elif ch.isspace():
+            end_word()
+            i += 1
+        elif word is None and to_file is None and (run := PLAIN_WORDS.match(text, i, limit)):
+            toks += run.group(0).split()
+            i = run.end()
+        elif ch == '#' and word is None:
+            end = text.find('\n', i, limit)
+            i = limit if end < 0 else end
+        else:
+            run = PLAIN_PARAMETER.match(text, i, limit) or BARE_RUN.match(text, i, limit)
+            if two != '$"':
+                add(run.group(0) if run else ch)
+            i = run.end() if run else i + 1
+    if not in_body:
+        end_command()
+    return out, heredocs, steps
+
+
+def commands(text):
+    """The words of each command as bash quotes them, substitutions included, without comments and redirect files."""
+    return read_shell(text)[0]
+
+
+LONGEST_PATH = 4096
+
+
+def moved_to(here, args):
+    """The folder `cd` leads to, spelled as typed."""
+    to = os.path.expanduser(next((a for a in args if not re.fullmatch(r'-[LPe@]+|--', a)), '~'))
+    known = os.path.isabs(to) or here is not None and len(here) < LONGEST_PATH
+    return os.path.join(here or '', to) if known else None
+
+
+def take(toks, count, levels, header):
+    """Takes the shell's own words off the first `count` words of a command, opening and closing the groups they name."""
+    while toks.taken < count and (toks.taken < header or toks[toks.taken] in GROUPING):
+        at, level = toks.taken, levels[-1]
+        word = toks[at]
+        change = GROUPING.get(word, word in HEADERS)
+        if change > 0:
+            body = at > 0 and word == '{' and (at == header or toks[at - 2:at - 1] == ['function'])
+            level.empty = False
+            levels.append(Level(level.here, level.function or body, body, word == 'case'))
+        elif change < 0 and len(levels) > 1:
+            around, ended = levels[-2], levels.pop().end()
+            around.here, around.moved = ended, around.moved or ended != around.here
+        elif word == 'then':
+            level.begin(level.here)
+        elif word in ('elif', 'else'):
+            level.branch()
+            level.empty = False
+        elif word == 'coproc':
+            level.piped = True
+        named = word == 'function' or word == 'coproc' and toks[at + 2:at + 3] == ['{'] or toks[at:at + 2] == ['time', '-p']
+        toks.taken += 2 if named else 1
+
+
+@functools.lru_cache(maxsize=8)
+def placed(text, cwd=''):
+    """(folder or None when the text can't tell it, words, in a group or after one that moved) of each command that bash runs."""
+    out, bodies, inside = [], [], [(None, True, [Level(cwd)])]
+    for step in read_shell(text)[2]:
+        opener, runs, levels = inside[-1]
+        if isinstance(step, str):
+            levels[-1].operator(step)
+        elif isinstance(step, Opened):
+            take(step.toks, step.count, levels, step.body)
+            inside.append((step.opener, step.runs, [Level(levels[-1].here, levels[-1].function or step.function)]))
+        elif isinstance(step, Closed):
+            # the ) after a pattern of a case closes nothing
+            if step.opener == opener and not (opener == '(' and levels[-1].case):
+                inside.pop()
+            elif step.opener != '(' and step.opener in (o for o, _, _ in inside):
+                while inside.pop()[0] != step.opener:
+                    pass
+        else:
+            take(step, len(step), levels, step.body)
+            rest, level = step[step.taken:], levels[-1]
+            level.empty = level.empty and not rest
+            if rest and rest[0] in HEADERS:
+                levels.append(Level(level.here, level.function, case=rest[0] == 'case'))
+            elif rest and runs:
+                out.append([level.here, rest, bool(opener or step.taken or len(levels) > 1 or level.moved)])
+                bodies += [out[-1]] if level.function else []
+                said = unwrapped(rest)
+                if said[:1] in (['cd'], ['pushd'], ['popd']):
+                    # a function runs where it is called, which a later cd may move
+                    for entry in [] if level.function else bodies:
+                        entry[0] = None
+                    bodies = bodies if level.function else []
+                    level.here = moved_to(level.here, said[1:]) if said[0] != 'popd' else None
+    return out
+
+
+def placed_within(text, cwd, depth=0):
+    """(folder, words) of each command of the text and of the texts it hands to a shell, eval, trap or a heredoc."""
+    out = [(folder, toks) for folder, toks, _ in placed(text, cwd)]
+    if depth == RUN_TEXT_DEPTH:
+        return out
+    inner = [(folder, t) for folder, toks in out for t in texts_to_run(toks)]
+    bodies = split_heredocs(text, carried)[1] if '<<' in text else []
+    # the text doesn't say which command reads a heredoc: the last one's folder stands for it
+    inner += [(out[-1][0] if out else cwd, b) for b in bodies if '<<' in b or not isinstance(b, Expanded)]
+    return out + [found for folder, t in inner for found in placed_within(t, folder, depth + 1)]
+
+
+TO_GIT = re.compile(r'^git\s+(?:commit|tag|add)\b')
+
+
+def runs_no_text(line):
+    """Whether no command of the line can run a text it is given: each only prints, or commits on a line that writes no file."""
+    found = commands(line)
+    said = [' '.join(c) for c in found if not all(re.match(r'\w+=', w) for w in c)]
+    commits = [s for s in said if TO_GIT.search(s)]
+    writes = any(c.writes for c in found) or any(re.match(r'\s*tee\b', s) for s in said)
+    return all(ONLY_READS.search(s) or INERT_PART.search(s) for s in said if s not in commits) and not (commits and writes)
+
+
+def split_heredocs(cmd, data=None):
+    """(cmd without its heredocs, the bodies it may run, each Expanded for its substitutions and plain unless data(opener))."""
+    found, spans = read_shell(cmd)[1], []
+    for opener, start, end, closed in found:
+        spans += [(opener.start, opener.end), (start, closed)]
+    line, at = [], 0
+    for start, end in sorted(spans):
+        line.append(cmd[at:start])
+        at = end
+    line = ''.join([*line, cmd[at:]])
+    inert = data is None and bool(found) and runs_no_text(line)
+    bodies = []
+    for opener, start, end, closed in found:
+        body = cmd[start:end]
+        bodies += [] if opener.quote else [Expanded(body)]
+        bodies += [] if (data(opener) if data else inert) else [body]
+    return line, bodies
+
+
+DOWNLOAD_PROGRAM = re.compile(r'(?:\S*/)?(curl|wget)')
+BEFORE_PROGRAM = re.compile(r'(?s)\w+=.*|-.*|\d+[smhd]?|\{\}|[{!]|if|then|elif|else|while|until|do|(?:\S*/)?(?:sudo|doas|xargs|builtin|coproc|stdbuf|'
+                            r'ionice|' + '|'.join(WRAPPERS) + ')')
+# short options that take the rest of their word, or the next word, as their value
+VALUED = {'curl': 'AbCdeEFHKmPQrtTuUwxXyYz', 'wget': 'ABDeiIlPQRtTUwX'}
+OUTPUT_LETTERS = {'curl': 'oDc', 'wget': 'oOa'}
+OUTPUT = {p: re.compile(rf'(?s)-[^-{VALUED[p]}{o}]*[{o}](.*)') for p, o in OUTPUT_LETTERS.items()}
+TAKES_NEXT = {p: re.compile(rf'-[^-{VALUED[p]}{o}]*[{VALUED[p]}]') for p, o in OUTPUT_LETTERS.items()}
+LONG_OUTPUT = re.compile(r'(?s)--(?:outp(?!ut-dir)[a-z-]*|dump-header|cookie-jar|append-output)(?:=(.*))?')
+RUN_TEXT_DEPTH = 3
+RUNS_WITH_C = re.compile(rf'(?:\S*/)?(?:{SHELL.pattern}|su)')
+
+
+def program_at(toks):
+    """The index of the word that names the program a command runs."""
+    at = 0
+    while at < len(toks) and BEFORE_PROGRAM.fullmatch(toks[at]):
+        at += 2 if toks[at] in ('-u', '-g', '-I') else 1
+    return at
+
+
+def mentions(toks, end):
+    """Whether the words before `end` belong to a program that only prints, searches or records the words after it."""
+    lead = ' '.join(toks[program_at(toks):end])
+    return bool(ONLY_READS.search(lead) or COMMIT.search(lead))
+
+
+def texts_to_run(toks):
+    """Each text the command hands to eval, to trap or to the -c of a shell or su, whatever starts that shell."""
+    at = program_at(toks)
+    if toks[at:at + 1] == ['eval']:
+        return [' '.join(toks[at + 1:])]
+    if toks[at:at + 1] == ['trap']:
+        return toks[at + 1:at + 2]
+    out, shell, runs = [], False, False
+    first = next((n for n, tok in enumerate(toks) if RUNS_WITH_C.fullmatch(tok)), None)
+    if first is None or mentions(toks, first):
+        return out
+    for tok in toks[first:]:
+        if runs and not tok.startswith('-'):
+            out.append(tok)
+            shell, runs = False, False
+        elif RUNS_WITH_C.fullmatch(tok):
+            shell = True
+        elif shell and re.fullmatch(r'-[a-zA-Z]*c[a-zA-Z]*', tok):
+            runs = True
+    return out
+
+
+# a heredoc whose text becomes part of a quoted argument: tool --body "$(cat <<'EOF'
+IN_AN_ARGUMENT = re.compile(r'"\$\(\s*cat\s*$')
+
+
+def carried(opener):
+    """Whether a heredoc's body is text its line only keeps or passes on as an argument, and runs nowhere."""
+    if opener.text.rfind('<<', opener.text.rfind('\n', 0, opener.start) + 1, opener.start) >= 0:
+        return False
+    before, rest = opener.before, opener.rest
+    argument = IN_AN_ARGUMENT.search(before) and '|' not in before + rest and not HANDS_ON.search(before + rest)
+    return bool(argument) or only_kept(before, rest)
+
+
+def commands_within(text, depth=0):
+    """The commands of a text, those in its heredocs and in the text it hands to a shell, eval or trap on their own."""
+    if depth > RUN_TEXT_DEPTH:
+        return []
+    out, bodies = commands(text), split_heredocs(text, carried)[1] if '<<' in text else []
+    # the substitutions of an expanded body are among the commands already, but not a heredoc inside one
+    inner = [t for toks in out for t in texts_to_run(toks)] + [b for b in bodies if '<<' in b or not isinstance(b, Expanded)]
+    return out + [toks for t in inner for toks in commands_within(t, depth + 1)]
+
+
+@functools.lru_cache(maxsize=8)
+def calls(cmd):
+    """(text, words) of each command the shell would run, nested ones on their own, without comments and redirects."""
+    fed, out = bool(PIPED_TO_A_RUNNER.search(cmd)), []
+    for toks in commands_within(cmd):
+        text = ' '.join(toks)
+        if not fed and not toks.writes and ONLY_READS.search(text) and not RUNS_INSIDE.search(text.replace('$()', '')):
+            continue
+        if COMMIT.search(text):
+            text = ' '.join(t for before, t in zip(['', *toks], toks) if not re.fullmatch(r'-[a-zA-Z]*m|--message', before) and not t.startswith('--message='))
+        elif not fed and RECORDS.search(text):
+            text = ' '.join(t for t in toks if not re.search(r'\s', t))
+        out.append((text, toks))
+    return out
+
+
+def files_downloaded(text, depth=0):
+    """(curl or wget, the file) for each output file of a download the text runs, however the shell's quotes spell it."""
+    out, (line, bodies) = [], split_heredocs(text)
+    inner = [b for b in bodies if not isinstance(b, Expanded)]
+    for toks in [c for part in (line, *(b for b in bodies if isinstance(b, Expanded))) for c in commands(part)]:
+        inner += texts_to_run(toks)
+        at = next((n for n in range(program_at(toks), len(toks)) if DOWNLOAD_PROGRAM.fullmatch(toks[n])), None)
+        if at is None or mentions(toks, at):
+            continue
+        program, args = DOWNLOAD_PROGRAM.fullmatch(toks[at]).group(1), iter(toks[at + 1:])
+        for arg in args:
+            if not arg.startswith('-'):
+                continue
+            found = LONG_OUTPUT.fullmatch(arg) or OUTPUT[program].fullmatch(arg)
+            if found:
+                out.append((program, found.group(1) or next(args, '')))
+            elif TAKES_NEXT[program].fullmatch(arg):
+                next(args, '')
+    if depth < RUN_TEXT_DEPTH:
+        out += [f for t in inner for f in files_downloaded(t, depth + 1)]
+    return out
+
+
+@functools.lru_cache(maxsize=8)
+def downloads_spelled_out(cmd):
+    """A plain `curl -o <file>` line for each file the command downloads onto, to read beside the command."""
+    bare = re.sub(r"""\\\n|["'\\]|\$(?=["'])""", '', cmd)
+    if not re.search('curl|wget', bare) and "$'" not in cmd:
+        return ''
+    return ''.join(f'\n{program} -o {name}' for program, name in dict.fromkeys(files_downloaded(cmd)) if name and not re.search(r'[\s;&|<>]', name))
+
+
 def write_texts(cmd):
     """The command as a check on what it writes reads it: each part as typed and as the shell splits it into words,
     so a name spelled with quotes or backslashes inside it is still the name, and each heredoc body it keeps, whole.
     Left out: a part outside a heredoc body that only reads or prints to the screen and runs nothing, and the body of
     each heredoc heredoc_data reads as data."""
-    data = heredoc_data(cmd)
+    data, downloads = heredoc_data(cmd), downloads_spelled_out(cmd)
     piped = bool(PIPED_TO_A_RUNNER.search(HEREDOC.sub(lambda m: m.group(1) + m.group(4), cmd)))
     shell, bodies, at = [], [], 0
     for m in HEREDOC.finditer(cmd):
@@ -495,14 +1155,14 @@ def write_texts(cmd):
     line = ''.join(shell)
     if UNMODELLED.search(line) or comment_or_open_quote(line):
         cmd = joined_outputs_split(cmd)
-        return Split(cmd + '\n' + '\n'.join(' '.join(w) for w in words(cmd)))
+        return Split(cmd + '\n' + '\n'.join(' '.join(w) for w in typed_words(cmd)) + downloads)
     out = []
     for seg, into_pipe in zip(segments(line), feeds_a_pipe(line)):
         if piped or into_pipe or WRITES_FILE.search(UNQUOTED(seg)) or OUTPUT_OPTION.search(seg) or not ONLY_READS.search(seg) \
                 or RUNS_INSIDE.search(seg) or RUNS_TEXT.search(seg):
             seg = joined_outputs_split(seg)
-            out.extend([seg, *(' '.join(w) for w in words(seg))])
-    return Split('\n'.join(out + [joined_outputs_split(b) for b in bodies]))
+            out.extend([seg, *(' '.join(w) for w in typed_words(seg))])
+    return Split('\n'.join(out + [joined_outputs_split(b) for b in bodies]) + downloads)
 
 
 def spoken(cmd):

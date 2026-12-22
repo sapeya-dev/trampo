@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -95,6 +96,23 @@ def shell_text(tool, given):
     return '\n'.join([str(given.get('command') or ''), str(given.get('code') or ''), *batch]).strip()
 
 
+JOINS_LINES = ('shell', 'bash', 'sh', 'zsh')
+
+
+def joined_call(data):
+    """The call with each continued line of its shell text joined to the next, or None when it holds none. A backslash
+    continues no line in PowerShell, and another language has its own quotes and comments."""
+    tool, given = str(data.get('tool_name') or ''), data.get('tool_input') or {}
+    if not SHELL_TOOL.match(tool) or tool.lower() == 'powershell':
+        return None
+    def fix(v):
+        return (shellread.joined(v) if isinstance(v, str) else {k: fix(x) for k, x in v.items()} if isinstance(v, dict)
+                else [fix(x) for x in v] if isinstance(v, list) else v)
+    shell = str(given.get('language') or 'shell').lower() in JOINS_LINES
+    one = {k: v if k == 'code' and not shell else fix(v) for k, v in given.items()}
+    return {**data, 'tool_input': one} if one != given else None
+
+
 def within(path, top):
     """The path relative to top, or None outside it. A folder is the one the disk says it is: where the disk ignores
     letter case, another spelling of top is top."""
@@ -116,14 +134,101 @@ def transcript_of(data):
         return ''
 
 
+# with the longest wait of each hook these stay under its limit in hooks.json
+MARK_SECONDS, SECRET_SECONDS, GATE_SECONDS, PUSH_SECONDS, STOP_SECONDS = 1.0, 2.5, 6.0, 4.0, 6.0
+# a second reading that is not done by then is dropped, so that the push check still runs
+JOINED_BY = 10.0
+MOST_WORKSPACES = 5
+CROWDED = (f'more than {MOST_WORKSPACES} folders above this call hold a workspace.yaml, too many to ask each in time, and leaving '
+           'one out could leave out the real workspace. A person removes the ones that do not belong: ')
+
+
+class OutOfTime(BaseException):
+    """No Exception, so that no check inside a workspace's turn takes it for a failure of its own and goes on."""
+
+
+def limited(seconds, call):
+    """`call()`, stopped by OutOfTime after `seconds`, also while it waits on a pipe or a program."""
+    def stop(*_):
+        raise OutOfTime()
+    began, outer = time.monotonic(), signal.getitimer(signal.ITIMER_REAL)[0]
+    before = signal.signal(signal.SIGALRM, stop)
+    try:
+        try:
+            # it fires again each second, or a check that waits once more while it cleans up would never end
+            signal.setitimer(signal.ITIMER_REAL, max(seconds, 0.05), 1)
+            return call()
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, before)
+        if outer:
+            signal.setitimer(signal.ITIMER_REAL, max(outer - (time.monotonic() - began), 0.05), 1)
+
+
+def also_asked(ws, cwd, path=None):
+    """The folders besides `ws` that may have a say on work in `cwd` and on the file at `path`. None of their files is read."""
+    bound = guarded(None, 'bound', lambda: common.bound_workspace(cwd))
+    found = [*common.workspaces_above(cwd, *([path] if path else [])), *([bound] if bound else [])]
+    others = {common.folder_id(w): w for w in found if not ws or common.folder_id(w) != common.folder_id(ws)}
+    return list(others.values())[:MOST_WORKSPACES]
+
+
+def in_turn(seconds, ws, others, ask):
+    """The first answer `ask` gives for `ws`, then the others. One that fails is passed over; one past its share gets what is left."""
+    if not others:
+        return ask(ws) if ws else None
+    turns = [*([ws] if ws else []), *others]
+
+    def turn(w):
+        return ask(w) if common.small_settings(w) and (w == ws or common.names_a_workspace(w)) else None
+    seconds = min(seconds, signal.getitimer(signal.ITIMER_REAL)[0] or seconds)
+    # a long read cannot be stopped midway, and the time it overruns is not taken from the others
+    ends, least = time.monotonic() + seconds, seconds / len(turns)
+    while turns and time.monotonic() < ends:
+        late = []
+        for n, w in enumerate(turns):
+            try:
+                said = limited(max((ends - time.monotonic()) / (len(turns) - n), least), lambda: turn(w))
+            except (Exception, OutOfTime) as e:
+                late += [w] if isinstance(e, OutOfTime) else []
+                said, row = None, {'hook': 'workspace', 'skipped': str(w), 'error': type(e).__name__}
+                try:
+                    limited(0.2, lambda: common.hook_log(w, row))
+                except (Exception, OutOfTime):
+                    pass
+            if said:
+                return said
+        turns, least = late, 0
+    return None
+
+
 def subject_of(ws, sid):
     return next((e['subject'] for e in common.session_events(ws, sid) if e.get('subject')), '')
+
+
+class Reading:
+    """What one reading of a call would write, held until the whole call has its answer."""
+
+    def __init__(self):
+        self.yeses, self.waits, self.unnamed = [], {}, None
+
+
+READING = []
+
+
+def approve(ws, sid, line):
+    if READING:
+        READING[0].yeses.append((ws, sid, line))
+    else:
+        common.append(ws, sid, {'ev': 'approve', **line})
 
 
 def record(ws, session, **fields):
     here = common.active(ws, session)
     if here:
-        common.append(ws, here[0], {'ev': 'approve', **fields})
+        approve(ws, here[0], fields)
 
 
 def ask(ws, data, gate, key, text, **fields):
@@ -416,7 +521,7 @@ def subject_of_active(ws, data):
 def journal_proposals(cmd):
     """The --approval values of every `event.py journal` the command runs, read from its words, not from its text."""
     found = []
-    for toks in shellread.words(shellread.live(cmd)):
+    for _, toks in shellread.calls(cmd):
         for i, t in enumerate(toks):
             if t.rsplit('/', 1)[-1] != 'event.py' or toks[i + 1:i + 2] != ['journal']:
                 continue
@@ -457,7 +562,7 @@ def agent_names(ws):
 
 
 def slot_call(toks):
-    """A call of the slot runner as the runner itself reads it, or None: its workspace as one word and its timeout
+    """A call of the slot runner as the runner itself reads it, or []: its workspace as one word and its timeout
     option, which it takes anywhere after the verb, left out. A gate pattern is tested against this too, so where the
     words sit in the typed line does not decide whether the gate sees them."""
     at = next((i for i, t in enumerate(toks) if t.rsplit('/', 1)[-1] == 'slot.py'), None)
@@ -465,7 +570,35 @@ def slot_call(toks):
     if '--timeout' in rest[3:]:
         cut = rest.index('--timeout', 3)
         del rest[cut:cut + 2]
-    return 'slot.py WS ' + ' '.join(rest[1:]) if len(rest) >= 3 else None
+    return ['slot.py', 'WS', *rest[1:]] if len(rest) >= 3 else []
+
+
+def subject_words(pattern, text, toks):
+    """The words of a gated command that may name its subject, or None when the pattern does not match it."""
+    program = shellread.program_at(toks)
+    words = [w for n, w in enumerate(toks) if n >= program or not re.match(r'\w+=', w)] or toks
+    if not pattern.search(text):
+        words = slot_call(toks)
+        if not pattern.search(' '.join(words)):
+            return None
+    matched = pattern.search(' '.join(words))
+    start, end = matched.span() if matched else (0, 0)
+    named, at, beside, options, may_be_value = [], 0, False, True, False
+    for word in words:
+        if at < end and at + len(word) > start:
+            named.append(word)
+            options, may_be_value = True, False
+        elif options and word == '--':
+            options, may_be_value = False, False
+        elif options and word.startswith('-') and len(word) > 1:
+            may_be_value = '=' not in word
+        elif may_be_value or at < start and re.match(r'\w+=', word):
+            may_be_value = False
+        else:
+            named.append(word)
+            beside = beside or bool(matched) and at >= end
+        at += len(word) + 1
+    return named if beside else words
 
 
 def gate_patterns(cfg, ws=None):
@@ -488,7 +621,7 @@ def skip_close_why(ws, data, cmd):
     """`event.py close --outcome done` of a card whose QA was recorded as skipped: why no approver's yes to closing it
     that way is on record yet, or None. The yes is recorded here like any other, and the close command reads it."""
     import event
-    for _, toks in shellread.run(cmd):
+    for _, toks in shellread.calls(cmd):
         at = next((i for i, t in enumerate(toks) if t.rsplit('/', 1)[-1] == 'event.py' and toks[i + 1:i + 2] == ['close']), None)
         rest = toks[at + 2:] if at is not None else []
         if at is None or not ('--outcome=done' in rest or any(a == '--outcome' and b == 'done' for a, b in zip(rest, rest[1:]))):
@@ -508,6 +641,18 @@ def skip_close_why(ws, data, cmd):
 HEAD_WORDS = 12
 
 
+def review_named(toks):
+    """(gate, its operands) of a call that validates or merges a review request, or None for any other call."""
+    at = next((i for i, t in enumerate(toks) if t.rsplit('/', 1)[-1] == 'run.py'), None)
+    rest = toks[at + 1:] if at is not None else []
+    while rest and rest[0].startswith('-'):
+        rest = rest[1 if '=' in rest[0] or rest[0] in ('-h', '--help') else 2:]
+    if rest[:1] == ['validate']:
+        return event.OWNER_GATE, rest[2 if rest[1:2] == ['--'] else 1:]
+    words = slot_call(toks)
+    return (event.MERGE_GATE, [w for w in words[4:] if w != '--rows']) if words[2:4] == ['code-host', 'merge'] else None
+
+
 def review_yes_why(ws, data, cmd):
     """`run.py validate <review>` and `slot.py <workspace> code-host merge <review>`: why no approver's yes naming that review
     request is on record yet, or None once it is. The yes is recorded here from the approver's own words, like any other.
@@ -515,16 +660,18 @@ def review_yes_why(ws, data, cmd):
     another head or spent by a merge, is not read again, so a new yes is typed for a new head."""
     import event
     import slot
-    for _, toks in shellread.run(cmd):
-        at = next((i for i, t in enumerate(toks) if t.rsplit('/', 1)[-1] == 'run.py' and 'validate' in toks[i:]), None)
-        merging = re.fullmatch(r'slot\.py WS code-host merge (\S+)(?: --rows)?', slot_call(toks) or '')
-        fields = {}
-        if at is not None:
-            gate, key = event.OWNER_GATE, toks[-1]
+    for _, toks in shellread.calls(cmd):
+        gate, operands = review_named(toks) or (None, [])
+        if not gate:
+            continue
+        if len(operands) != 1 or not slot.FINDING_ID.fullmatch(operands[0]):
+            return (f'{gate}: the command names no single review request that can be read, so no yes is asked for. Write its id '
+                    'plainly, as the only word after the verb: no variable, substitution or heredoc')
+        key, fields = operands[0], {}
+        if gate == event.OWNER_GATE:
             if event.approver_of(ws, gate, key):
                 continue
-        elif merging:
-            gate, key = event.MERGE_GATE, merging.group(1)
+        else:
             head = slot.head_of(ws, key)
             if head is None:
                 return (f'{gate}: the head commit of {key} could not be read from the code-host slot (status), and a merge yes is '
@@ -541,8 +688,6 @@ def review_yes_why(ws, data, cmd):
                 return (f'a merge yes names the head commit it is given at, at least {HEAD_WORDS} characters of it, so that nobody '
                         f'approves a commit pushed after they looked. {key} is at {head} now: an approver types, for example, "{words}"')
             fields = {'accept': accept, 'head': head, 'used': {x for e in event.approvals_of(ws, gate, key) for x in (e.get('msg_sha'), e.get('ref')) if x}}
-        else:
-            continue
         why = ask(ws, data, gate, key, cmd, **fields)
         if why:
             return f'{gate}: {why}'
@@ -553,7 +698,7 @@ def adopt_why(ws, data, cmd):
     """`prepush.py adopt <workspace> <commit>`: why an approver's yes for that commit is not on record yet, or None once
     it is. The record is written here, from the approver's own typed message naming the commit, and never from a
     bridge reply: approving a control file's change after the fact is done by the approver at the keyboard."""
-    for _, toks in shellread.run(cmd):
+    for _, toks in shellread.calls(cmd):
         at = next((i for i, t in enumerate(toks) if t.rsplit('/', 1)[-1] == 'prepush.py' and toks[i + 1:i + 2] == ['adopt']), None)
         if at is None:
             continue
@@ -564,7 +709,7 @@ def adopt_why(ws, data, cmd):
             return f'{said}: name the commit by at least 7 characters of its id, as `prepush.py adopt <workspace> <commit>`'
         import prepush
         full = full.strip()
-        if not prepush.control_changes(ws, full):
+        if not prepush.needs_yes(ws, full):
             return f'{said}: commit {key} changes no control file, so it needs no approval'
         here = common.active(ws, data.get('session_id'))
         if not here:
@@ -576,19 +721,32 @@ def adopt_why(ws, data, cmd):
             return (f'{said} is an approval, so it needs the approver\'s own typed yes naming the commit, for example '
                     f'"Yes, I approve commit {key}". Show them what the commit changes first (git show {key}).\n'
                     + (why or 'A reply through the bridge does not count for this'))
-        common.append(ws, here[0], {'ev': 'approve', 'gate': prepush.ADOPTED, 'by': by, 'via': via, 'key': key, 'commit': full,
-                                    'sitting': data.get('session_id'), **proof})
+        approve(ws, here[0], {'gate': prepush.ADOPTED, 'by': by, 'via': via, 'key': key, 'commit': full,
+                              'sitting': data.get('session_id'), **proof})
     return None
 
 
 def waiting_in(ws, data):
     """(file, {what the sitting was refused and still waits on: how many messages had been typed by then})."""
     store = common.state_dir(ws) / ('waiting.' + re.sub(r'[^\w-]', '', str(data.get('session_id'))) + '.json')
+    held = READING[0].waits if READING else {}
+    return store, held[store] if store in held else waits_at(store)
+
+
+def waits_at(store):
     try:
         waiting = json.loads(store.read_text(encoding='utf-8'))
     except (OSError, ValueError):
         waiting = {}
-    return store, ({k: v for k, v in waiting.items() if isinstance(v, int)} if isinstance(waiting, dict) else {})
+    return {k: v for k, v in waiting.items() if isinstance(v, int)} if isinstance(waiting, dict) else {}
+
+
+def keep_waiting(store, waiting):
+    if READING:
+        READING[0].waits[store] = waiting
+        return
+    store.parent.mkdir(parents=True, exist_ok=True)
+    store.write_text(json.dumps(waiting), encoding='utf-8')
 
 
 SLOT_RUNNER = Path(__file__).resolve().parent / 'slot.py'
@@ -601,8 +759,12 @@ def direct_slot_why(ws, data, cmd):
     top = Path(ws) / 'slots'
     folders = {os.path.abspath(top), os.path.realpath(top)}
     cwd = data.get('cwd') or str(ws)
-    for toks in shellread.words(cmd):
+    grouped = [(f, toks) for f, toks, in_group in shellread.placed(cmd, cwd) if in_group and f is not None]
+    # the second reading starts in the shell's own folder again
+    typed_and_run = [*shellread.typed_words(cmd), ['cd', cwd], *(toks for _, toks in shellread.calls(cmd))]
+    for folder, toks in [*((None, toks) for toks in typed_and_run), *grouped]:
         toks = shellread.unwrapped(toks)
+        cwd = cwd if folder is None else folder
         if toks[:1] == ['cd'] and len(toks) > 1:
             cwd = os.path.join(cwd, os.path.expanduser(toks[1]))
             continue
@@ -623,14 +785,23 @@ def direct_slot_why(ws, data, cmd):
     return None
 
 
+def opener(name, words):
+    """The yes to show a person for the one thing waiting, which works during a turn too, or the older offer for a name read as a no."""
+    yes = f'Yes, go ahead with {name}'
+    if approval.verdict(yes, name) == 'yes':
+        return f'the yes that opens it is "{yes}"'
+    return f'a yes sent between turns may use other words ({", ".join(words) or "none here"}): the name {name} reads as a no'
+
+
 def gated_why(ws, cfg, data, cmd):
     why = direct_slot_why(ws, data, cmd)
     if why:
         return why
-    parts = shellread.run(cmd)
+    parts, commands = shellread.run(cmd), shellread.calls(cmd)
     for gate, pattern in gate_patterns(cfg, ws):
-        args = next((toks for text, toks in parts if pattern.search(text) or pattern.search(slot_call(toks) or '')), None)
-        if not args:
+        runs = [words for text, words in parts if pattern.search(text) or pattern.search(' '.join(slot_call(words)))]
+        runs += [words for words in (subject_words(pattern, *c) for c in commands) if words is not None]
+        if not runs:
             continue
         here = common.active(ws, data.get('session_id'))
         if not here:
@@ -638,14 +809,16 @@ def gated_why(ws, cfg, data, cmd):
                     'session first (event.py open --kind <kind> --subject <subject>)')
         sid, kind = here
         subject = subject_of(ws, sid)
-        g = approval.granted(ws, gate, kind, sid, data.get('cwd') or str(ws), args, cfg)
-        if g:
-            common.append(ws, sid, {'ev': 'approve', 'gate': gate, 'by': 'grant', 'via': 'grant', 'subject': subject,
-                                    'ref': shown(g['title'], 100)})
+        grants = approval.granted(ws, gate, kind, sid, data.get('cwd') or str(ws), runs, cfg)
+        if all(grants):
+            approve(ws, sid, {'gate': gate, 'by': 'grant', 'via': 'grant', 'subject': subject, 'ref': shown(grants[0]['title'], 100)})
             continue
-        if not approval.names(' '.join(args), subject):
-            return (f'"{gate}" is a gated action and this command names no {subject}: a yes is for one subject, and the '
-                    'command must name the subject it runs for')
+        if not all(g or approval.names(' '.join(args), subject) for g, args in zip(grants, runs)):
+            for reading in READING:
+                reading.unnamed = ws, gate
+            return (f'"{gate}" is a gated action and this command names no {subject}: a yes is for one subject, and each gated '
+                    f'command on the line must name it. Write {subject}, or a path that holds it, as a plain argument: a variable, '
+                    "a substitution, a redirect's file or an option's value beside another argument does not count")
         # the one gated action a sitting waits on may be agreed to in the action's own words, typed after it was asked for
         store, waiting = waiting_in(ws, data)
         mine, words = f'{gate}: {subject}', approval.action_words(gate)
@@ -656,11 +829,10 @@ def gated_why(ws, cfg, data, cmd):
             waiting.setdefault(mine, len(approval.typed(transcript_of(data))))
         else:
             waiting.pop(mine, None)
-        store.parent.mkdir(parents=True, exist_ok=True)
-        store.write_text(json.dumps(waiting), encoding='utf-8')
+        keep_waiting(store, waiting)
         if why:
-            how = (f'It is the one gated action waiting in this sitting, so a yes typed from here on may use its own words '
-                   f'({", ".join(words)}) without naming {subject}' if len(waiting) == 1 and words else
+            how = (f'It is the one gated action waiting in this sitting, so '
+                   f'{opener(subject, words)}' if len(waiting) == 1 and words else
                    f'{len(waiting)} gated actions are waiting in this sitting ({"; ".join(sorted(waiting))}), so the yes must '
                    f'name {subject}')
             return f'"{gate}" is a gated action.\n{why}.\n{how}'
@@ -668,53 +840,18 @@ def gated_why(ws, cfg, data, cmd):
 
 
 
-def spawn_why(cmd, ws, cwd):
-    """Why a command that starts a background worker lacks a rail, or None. The command typed from a template drops
-    rails the template had; this reads the command as typed, behind the few wrappers a start is commonly put in."""
-    for toks in shellread.words(cmd):
-        toks = shellread.unwrapped(toks)
-        if not toks or toks[0].rsplit('/', 1)[-1] != 'claude' or '--bg' not in toks and '--background' not in toks:
-            continue
-        lacks = [] if '--permission-mode' in toks else ['--permission-mode']
-        at = toks.index('--disallowed-tools') if '--disallowed-tools' in toks else None
-        if at is None or 'AskUserQuestion' not in ' '.join(toks[at + 1:at + 4]):
-            lacks.append('--disallowed-tools AskUserQuestion (nobody is there to answer a worker)')
-        named = [toks[i + 1] if t == '--settings' else t.split('=', 1)[1] for i, t in enumerate(toks)
-                 if (t == '--settings' and i + 1 < len(toks)) or t.startswith('--settings=')]
-        lacks += [w for w in [settings_why(named[0] if named else '', ws, cwd, cmd) if len(named) < 2
-                              else 'one --settings flag and no more: a later one would be read over the one dispatch wrote'] if w]
-        if lacks:
-            return ('this starts a background worker without ' + '; '.join(lacks) + '. Start a worker with the command '
-                    '`run.py dispatch` prints, unchanged')
-    return None
-
-
-def settings_why(value, ws, cwd, cmd=''):
-    """Why the settings a background start names are not the ones dispatch wrote for a bound item, or None."""
-    wrote = '--settings naming the one dispatch wrote under sessions/<run>/workers/, with a sandbox that is on'
-    if not value or value.lstrip().startswith('{'):
-        return wrote
-    f = Path(os.path.realpath(os.path.join(cwd, value)))
-    top = Path(os.path.realpath(ws))
-    try:
-        run_name, folder, name = f.relative_to(top / 'sessions').parts
-        have = json.loads(f.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        return wrote
-    item = name.removesuffix('.settings.json')
-    bound = next((b for b in common.bindings() if Path(os.path.realpath(str(b.get('workspace')))) == top
-                  and b.get('run') == run_name and b.get('item') == item), {})
-    tree = bound.get('worktree')
-    if folder != 'workers' or item == name or not tree:
-        return wrote
+def spawn_why(cmd, ws):
+    """Why a command that starts a background worker is not the start dispatch prepared, or None."""
+    # a split line is found joined and compared as written, so its first reading names the line to type
+    typed = (toks for form in {cmd, shellread.joined(cmd)} for toks in shellread.words(form))
+    starts = (toks for toks in map(shellread.unwrapped, typed) if toks and toks[0].rsplit('/', 1)[-1] == 'claude')
+    if not any('--bg' in toks or '--background' in toks for toks in starts):
+        return None
     import run
-    git = bound.get('git') if isinstance(bound.get('git'), list) else None
-    if have != run.settings(top, item, tree, bound.get('hosts') or [], bound.get('ports') or [], bound.get('controller'), git):
-        return f'settings that are the ones dispatch wrote: {value} differs from what dispatch writes for {item}'
-    # ponytail: a command-reading check; the file can still change between this read and the runtime's own
-    if shellread.shell_write(cmd, [name]) or re.search(rf'(?<![\w-])(?:rm|touch|chmod|unlink)\b[^;&|\n]*{re.escape(name)}', cmd):
-        return f'a command that leaves the settings alone: this one also writes the settings file {name}'
-    return None
+    try:
+        return run.start_why(ws, cmd)
+    except Exception as e:
+        return f'whether this is the start dispatch prepared cannot be worked out ({str(e) or type(e).__name__}): dispatch the item again'
 
 
 areas = common.areas
@@ -744,14 +881,12 @@ def outside_why(ws, cfg, data, path):
         waiting.setdefault(name, said)
     else:
         waiting.pop(name, None)
-    store.parent.mkdir(parents=True, exist_ok=True)
-    store.write_text(json.dumps(waiting), encoding='utf-8')
+    keep_waiting(store, waiting)
     if not why:
         return None
     others = [k for k in waiting if k != name]
     how = (f'{len(waiting)} writes wait for a yes in this sitting ({", ".join(sorted(waiting))}), so the yes must name the file'
-           if others else 'It is the one write waiting in this sitting, so a yes typed from here on may name it as ' + ' or '.join(
-               json.dumps(a) for a in [name, *words]))
+           if others else 'It is the one write waiting in this sitting, so ' + opener(name, words))
     where = (f'"{gate}" is a gated action, and writing {path} is one' if gate != 'outside the workspace' else
              f'{path} is outside the workspace, the temp folder and the working areas a person declared, and this workspace asks '
              'first there')
@@ -871,7 +1006,7 @@ def starts_or_stops(toks):
     report, the loop script, a kill aimed at either, a timer's own command, or the runtime's background start, wherever in
     the words they stand. A word that holds a command line (sh -c, xargs, a payload) is read as one too."""
     import agent
-    if any(any(starts_or_stops(w) for w in shellread.words(t)) for t in toks if len(t.split()) > 1):
+    if any(any(starts_or_stops(w) for w in shellread.typed_words(t)) for t in toks if len(t.split()) > 1):
         return True
     names = [t.rsplit('/', 1)[-1] for t in toks]
     if 'agent-loop.sh' in names or {'kill', 'pkill', 'killall'} & set(names) and any(AGENT_TEXT.search(t) for t in toks):
@@ -881,8 +1016,8 @@ def starts_or_stops(toks):
         verbs = [w for i, w in enumerate(rest) if not w.startswith('-') and (i == 0 or rest[i - 1] != '--ws')]
         if verbs and verbs[0] not in agent.QUIET_VERBS:
             return True
-    for at, prog in enumerate(names):
-        args = [a for a in toks[at + 1:] if not a.startswith('-')]
+    for at in [n for n, name in enumerate(names) if name in ('launchctl', 'systemctl', 'crontab', 'schtasks', 'claude')]:
+        prog, args = names[at], [a for a in toks[at + 1:] if not a.startswith('-')]
         if (prog == 'launchctl' and args[:1] and args[0] in LAUNCHCTL_WRITES
                 or prog == 'systemctl' and args[:1] and args[0] in SYSTEMCTL_WRITES
                 or prog == 'crontab' and toks[at + 1:] != ['-l']
@@ -1403,14 +1538,17 @@ def secret_why(data, cwd):
     what = secret_what(tool, given, cwd)
     if not what:
         return None
+
+    def blocks(w):
+        mode = hook_mode(w, 'secret-read')
+        if mode != 'off':
+            common.hook_log(w, {'hook': 'secret-read', 'tool': tool, 'session': data.get('session_id'), 'what': what,
+                                'blocked': mode == 'block'})
+        return mode == 'block'
     ws = common.find_workspace(cwd)
-    mode = hook_mode(ws, 'secret-read') if ws else 'block'
-    if ws and mode != 'off':
-        common.hook_log(ws, {'hook': 'secret-read', 'tool': tool, 'session': data.get('session_id'), 'what': what,
-                             'blocked': mode == 'block'})
     return (f'this call would print {what} into the transcript: read one named non-secret key instead (jq \'.<key>\' <file>, '
             f'grep \'^<NAME>=\' <file>), or pipe that one command into python3 -B {MASK} as the last stage, with no '
-            '{ } group in front and nothing after') if mode == 'block' else None
+            '{ } group in front and nothing after') if not ws or in_turn(SECRET_SECONDS, ws, also_asked(ws, cwd), blocks) else None
 
 
 PENDING = []
@@ -1418,27 +1556,72 @@ PENDING = []
 
 def gate(data):
     """gate_why, then the push check for a command it let through, so the check never delays a refusal or a later check."""
+    return gate_why(data, push_check)
+
+
+def gate_why(data, last=lambda *call: None):
+    """Why this tool call must not run yet, or None. A command with a continued line is read as written and, when that lets
+    it through, with its lines joined, so the joined reading can only add a refusal. One exception: when joining is exact,
+    a gated command whose subject stands on the next line is judged by its joined form."""
     PENDING.clear()
-    why = gate_why(data)
+    began, one, held = time.monotonic(), joined_call(data), []
+
+    def read(call):
+        READING[:] = [Reading()] if one else []
+        held.extend(READING)
+        try:
+            return read_call(call)
+        finally:
+            READING.clear()
+
+    def read_joined():
+        """(whether it came to its end, its answer)"""
+        try:
+            return True, limited(JOINED_BY - (time.monotonic() - began), lambda: read(one))
+        except (Exception, OutOfTime):
+            return False, None
+
+    common.LOGGED = set() if one else None
+    why = read(data)
+    # both forms, since joining can make a << and the end of a text is stripped
+    exact = one and not shellread.CONFUSES.search('\n'.join(shell_text(call['tool_name'], call['tool_input']) for call in (data, one)))
+    if exact and why and held[0].unnamed:
+        done, said = read_joined()
+        why = said or (None if done and held[0].unnamed in [(ws, line['gate']) for ws, _, line in held[1].yeses] else why)
+    elif one and not why:
+        why = read_joined()[1]
+    common.LOGGED = None
     if not why and PENDING:
-        why = push_check(*PENDING[0])
+        ws, *others = dict.fromkeys(p[0] for p in PENDING)
+        cmds, cwd = [*dict.fromkeys(p[2] for p in PENDING)], PENDING[0][3]
+        why = in_turn(PUSH_SECONDS, ws, others, lambda w: last(w, data, cmds, cwd))
     PENDING.clear()
+    settle(why, held)
     return why
 
 
-def push_check(ws, data, cmd, cwd):
+def settle(why, held):
+    """Writes what the readings of a call held: a refused call uses up no yes, and a call that runs uses each once."""
+    for store, now in [w for r in held for w in r.waits.items()]:
+        was = waits_at(store)
+        keep_waiting(store, {**now, **was} if why else {k: v for k, v in was.items() if k in now})
+    for ws, sid, line in [] if why else {json.dumps([str(y[0]), *y[1:]]): y for r in held for y in r.yeses}.values():
+        approve(ws, sid, line)
+
+
+def push_check(ws, data, cmds, cwd):
     """Writes a card session's pushes to its log through pushcheck and returns why one is refused, only under `push-proof:
     block` or `card-check: block`. An error while checking a push refuses it under block and is logged under log."""
     pushing = False
     try:
         here = common.active(ws, data.get('session_id'))
         subject = here and here[1] in (None, 'card') and subject_of(ws, here[0])
-        if subject and re.search(r'(?<![\w-])push(?![\w-])', cmd or ''):
+        if subject and re.search(r'(?<![\w-])push(?![\w-])', '\n'.join(cmds)):
             pushing = True
             mode = common.hook_mode(ws, 'push-proof', 'log')
-            refused = pushcheck.run(ws, subject, cmd, cwd, mode=mode)
+            refused = pushcheck.run(ws, subject, cmds, cwd, mode=mode)
             return ' '.join(refused) if refused else None
-    except Exception as e:
+    except (Exception, OutOfTime) as e:
         common.hook_log(ws, {'hook': 'push-check', 'error': type(e).__name__})
         if pushing and 'block' in (_mode_or_block(ws, 'push-proof'), _mode_or_block(ws, 'card-check')):
             return f'the push check failed with {type(e).__name__}, so this push is refused until it runs: tell the person'
@@ -1477,39 +1660,117 @@ def first(ws, checks):
     return None
 
 
-PUSH_BYPASS = ('this push skips git\'s own hooks, where the team\'s boundary check runs, or sets a variable that moves the runtime\'s or git\'s own configuration. '
+PUSH_BYPASS = ('this skips git\'s own hooks, where the team\'s boundary check runs, names another git folder or work tree, or sets a variable that moves the runtime\'s or git\'s own configuration. '
                'Push plainly; if the check refuses, fix what it names or hand it to an approver')
+# git runs no pre-push hook for these two
+SENDS = re.compile(r'(?<![\w-])(?:git-)?(?:send-pack|http-push)(?![\w.-])')
+MOVES_PUSH = {'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'TRAMPO_PASS_PRE_PUSH'}
+CONFIG_TAKES = ('-f', '--file', '--type', '--default', '--comment', '--value', '--url', '--blob')
+
+
+def moves_hooks(ws, args, folder):
+    """Whether this `git config` moves the folder the workspace's hooks run from. None: ask which repository it is run in."""
+    import prepush
+    opts, words = shellread.options(args, CONFIG_TAKES)
+    verb = words.pop(0) if words[:1] in (['set'], ['unset'], ['get'], ['list']) else ''
+    if not words or words[0].lower() != 'core.hookspath' or verb in ('get', 'list') or any(o.startswith('--get') for o in opts):
+        return False
+    if verb == 'unset' or {'--unset', '--unset-all'} & set(opts):
+        outside = prepush.hooks_paths(ws)[1]
+        if not outside or prepush.same_folder(outside, prepush.hooks_dir(ws)) or {'--global', '--system'} & set(opts):
+            return False
+    elif len(words) < 2:
+        return False
+    file = opts.get('--file') or opts.get('-f')
+    return prepush.same_folder(os.path.dirname(os.path.join(folder, file)), prepush.common_git_dir(ws)) if file else None
+
+
+def push_skips(cmd, ws, cwd):
+    """Whether the line sends this workspace's commits with no pre-push hook, or tells git or the hook of another place."""
+    import prepush
+    kept, names = set(), lambda words: {w.partition('=')[0] for w in words if '=' in w} & MOVES_PUSH
+    for folder, toks in shellread.placed_within(cmd, str(cwd)):
+        # an unknown folder is no repository: only a full path on the command still names one
+        folder, start = folder or os.sep, shellread.program_at(toks)
+        rest = toks[start:] or ['']
+        if rest[0] in ('', 'export', 'declare', 'typeset', 'readonly') or shellread.texts_to_run(toks):
+            kept |= names(toks)
+        if rest[0] == 'unset':
+            kept -= set(rest)
+        program, at, place, aliases = os.path.basename(rest[0]), 1, [], {}
+        while program == 'git' and at < len(rest) and rest[at].startswith('-'):
+            option = rest[at:at + (2 if rest[at] in shellread.GIT_VALUE_OPTIONS else 1)]
+            folder = os.path.join(folder, os.path.expanduser(option[-1])) if option[0] == '-C' else folder
+            place += option if option[0].partition('=')[0] in ('--git-dir', '--work-tree') else []
+            if option[0] == '-c' and option[-1].lower().startswith('alias.'):
+                key, _, value = option[-1].partition('=')
+                aliases[key.lower().split('.')[1]] = value
+            at += len(option)
+        call = rest[at:] if program == 'git' else [program[4:], *rest[1:]] if program.startswith('git-') else []
+        if not call or call[1:2] in (['--help'], ['-h']):
+            continue
+        sends = call[0] in ('send-pack', 'http-push') or call[0].lower() in aliases and any(map(SENDS.search, aliases.values()))
+        moved = kept | names(toks[:start]) or place
+        hooks_moved = call[0] == 'config' and moves_hooks(ws, call[1:], folder)
+        if hooks_moved:
+            return True
+        if sends or call[0] == 'push' and moved or hooks_moved is None:
+            ok, here = common.git(folder, *place, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+            if ok and os.path.samefile(here, prepush.common_git_dir(ws)):
+                return True
+    return False
+
+
 PIPED_PUSH = ('this push, or the pre-push check run by hand, is piped into another program, and the shell then reports that program\'s exit status, '
               'so a refusal does not stop the line. Redirect the output to a file and read it in a second call, or run `set -o pipefail` first')
 
 
-def gate_why(data):
-    """Why this tool call must not run yet, or None."""
+def read_call(data):
+    """Why one form of this tool call must not run yet, or None."""
     tool, given = str(data.get('tool_name') or ''), data.get('tool_input') or {}
     cwd = data.get('cwd') or os.getcwd()
     here = lambda: common.find_workspace(cwd)
+    cmd, raw = shell_text(tool, given), file_tool_path(tool, given)
+    path = normal_path(raw, cwd) if raw else None
+    above = guarded(None, 'above', lambda: common.workspaces_above(cwd, *([path] if path else []))) or []
+    if len(above) > MOST_WORKSPACES:
+        return CROWDED + ', '.join(shown(str(w), 200) for w in above[:MOST_WORKSPACES]) + ', ...'
     why = guarded(here, 'secret_why', lambda: secret_why(data, cwd))
     if why:
         return why
-    cmd, raw = shell_text(tool, given), file_tool_path(tool, given)
     if not cmd and not raw:
         return None
-    path = normal_path(raw, cwd) if raw else None
     unreadable = ('this file tool names a path that does not read as one file on this machine (another host, an encoded slash, '
                   'a list or a number): write to a path spelled out in full') if raw and not path else None
     why = first(here, [('read_only_why', lambda: read_only_why(cmd, raw, path)), ('declared_why', lambda: declared_why(cmd, path))])
     if why:
         return why
-    ws = common.find_workspace(cwd) or (path and common.find_workspace(Path(path).parent)) or common.bound_workspace(cwd)
+    ws = (guarded(None, 'lookup', here) or (path and guarded(None, 'lookup', lambda: common.find_workspace(Path(path).parent)))
+          or guarded(None, 'lookup', lambda: common.bound_workspace(cwd)))
     away = None
     try:
         away = None if ws else common.sitting_workspace(data.get('session_id'))
         ws = common.sitting_workspace(data.get('session_id'), ws) if ws else away
-    except OSError:
+    except (OSError, ValueError):
         pass
     runtime = ('transcripts_why', lambda: transcripts_why(cmd, path, cwd, data))
-    if not ws:
-        return first(None, [('worker_reach_why', lambda: worker_reach_why(None, data, path)), ('unreadable', lambda: unreadable), runtime])
+    # reached through a link: the call is in its folder after all
+    away = away and common.folder_id(away) not in map(common.folder_id, above)
+    others = also_asked(ws, cwd, path)
+
+    def ask(w):
+        why = answer_of(w, data, cmd, path, cwd, unreadable, away and w == ws)
+        return why and (why if w == ws else f'{w} is a workspace with a say on this call too, and it answers: {why}')
+    if ws or others:
+        guarded(ws, 'mark_worker', lambda: mark_worker(data))
+        return in_turn(GATE_SECONDS, ws, others, ask)
+    return first(None, [('worker_reach_why', lambda: worker_reach_why(None, data, path)), ('unreadable', lambda: unreadable), runtime])
+
+
+def answer_of(ws, data, cmd, path, cwd, unreadable, away):
+    """Why one workspace holds this call back, or None. `away`: neither the call's folder nor its file is in it."""
+    tool = str(data.get('tool_name') or '')
+    runtime = ('transcripts_why', lambda: transcripts_why(cmd, path, cwd, data))
     guarded(ws, 'filed', lambda: filed(ws, data.get('session_id')))
     guarded(ws, 'gated', lambda: gated(ws, data.get('session_id')))
     try:
@@ -1522,7 +1783,7 @@ def gate_why(data):
     if reach:
         return reach
     cfg = approval.approved_config(ws)
-    PENDING[:] = [(ws, data, cmd, cwd)]
+    PENDING.append((ws, data, cmd, cwd))
     try:
         flagged = guard_why(ws, data, cmd, path)
     except Exception as e:  # the guard only advises; a failure in it must never skip the gate checks below
@@ -1560,8 +1821,9 @@ def gate_why(data):
         ('ledger_why', lambda: ledger_why(ws, cmd, path)),
         runtime,
         ('stub_why', lambda: stub_why(ws, cmd, path, cwd)),
-        ('spawn_why', lambda: cmd and spawn_why(cmd, ws, cwd)),
+        ('spawn_why', lambda: cmd and spawn_why(cmd, ws)),
         ('push_bypass', lambda: cmd and shellread.push_bypass(cmd) and PUSH_BYPASS),
+        ('push_skips', lambda: cmd and push_skips(cmd, ws, cwd) and PUSH_BYPASS),
         ('piped_push', lambda: cmd and shellread.piped_push(cmd) and PIPED_PUSH),
         ('control_why', lambda: control_why(ws, data, cmd, path)),
         team_copy,
@@ -1660,6 +1922,40 @@ def gated(ws, session):
             pass
 
 
+def worker_of(data):
+    """(workspaces, item) when this session is a dispatched worker's: the one that sent it, or all that may have. Or None."""
+    import run
+    item = os.environ.get(run.WORKER_ENV, '')
+    if not run.ITEM_ID.fullmatch(item):
+        return None
+    cwd = data.get('cwd') or os.getcwd()
+    bound = guarded(None, 'lookup', lambda: common.bound_workspace(cwd))
+    ws = (guarded(None, 'lookup', lambda: common.find_workspace(cwd)) or bound
+          or guarded(None, 'lookup', lambda: common.sitting_workspace(data.get('session_id'))))
+    every = [*([ws] if ws else []), *also_asked(ws, cwd)]
+    # dispatch wrote the bindings where no session writes, so they tell the workspace that sent it from a planted one
+    sent = {common.folder_id(b['workspace']): Path(b['workspace']) for b in common.bindings() if b.get('item') == item}
+    sender = bound or next((w for w in every if common.folder_id(w) in sent), None) or (next(iter(sent.values())) if len(sent) == 1 else None)
+    every = [sender] if sender else every
+    return (every, item) if every else None
+
+
+def mark_worker(data, prompted=False):
+    """Marks the session as its item's worker, dated at its last prompt, where no worker's sandbox can write."""
+    import claims
+    import run
+    import runtime
+    here, name = worker_of(data), re.sub(r'[^\w-]', '', str(data.get('session_id') or ''))
+    if here and name:
+        every, item = here
+
+        def put(ws):
+            mark = run.worker_marks(ws, item) / name
+            if prompted or not mark.exists():
+                common.write_record(mark, json.dumps({'copy': claims.copy_of(ws), 'config': runtime.config_home()}))
+        in_turn(MARK_SECONDS, every[0], every[1:], put)
+
+
 def ledger_news(ws, rel):
     """Whether the ledger holds a line origin's copy lacks that is more than a prompt count. The count is appended at
     every prompt, so a ledger holding nothing else new waits for the next line that is."""
@@ -1677,9 +1973,10 @@ def scripted(ws, transcript, session):
     files one of its own shell commands wrote onto. A file a command only read is another session's."""
     out = {f'telemetry/events/{sid}.jsonl': "this session's ledger" for sid in filed(ws, session)
            if ledger_news(ws, f'telemetry/events/{sid}.jsonl')}
-    cmds = [shell_text(name, given) for line in transcript.split('\n') for name, given in _tool_calls_in_line(line)
-            if isinstance(given, dict)]
-    cmds = [c for c in cmds if c]
+    calls = [{'tool_name': name, 'tool_input': given} for line in transcript.split('\n') for name, given in _tool_calls_in_line(line)
+             if isinstance(given, dict)]
+    calls += [one for one in map(joined_call, calls) if one]
+    cmds = [c for c in (shell_text(call['tool_name'], call['tool_input']) for call in calls) if c]
     if cmds:
         ok, ahead = common.git(ws, 'diff', '--name-only', '-z', f'{common.team_ref(ws)}...HEAD')
         for rel in dict.fromkeys(changed(ws) + (ahead.split('\0') if ok else [])):
@@ -1708,15 +2005,22 @@ def worker_stopped(data):
     """Stop, in a dispatched worker: mark that its turn ended, for the controller's `run.py wait`. A background worker
     has no other way to tell its controller it finished or parked."""
     import run
-    item = os.environ.get(run.WORKER_ENV, '')
-    if not run.ITEM_ID.fullmatch(item):
-        return
+    here = worker_of(data)
+    if here:
+        every, item = here
+
+        def put(ws):
+            mark = common.state_dir(ws) / f'worker-stop.{item}'
+            mark.parent.mkdir(parents=True, exist_ok=True)
+            mark.write_text(json.dumps({'at': run.now_stamp(), 'session': str(data.get('session_id') or '')}), encoding='utf-8')
+        in_turn(STOP_SECONDS, every[0], every[1:], put)
+
+
+def asked_in_folder(data, seconds, ask):
+    """`in_turn` for a hook with no call to judge, only the session's folder."""
     cwd = data.get('cwd') or os.getcwd()
-    ws = common.find_workspace(cwd) or common.bound_workspace(cwd) or common.sitting_workspace(data.get('session_id'))
-    if ws:
-        mark = common.state_dir(ws) / f'worker-stop.{item}'
-        mark.parent.mkdir(parents=True, exist_ok=True)
-        mark.write_text(json.dumps({'at': run.now_stamp(), 'session': str(data.get('session_id') or '')}), encoding='utf-8')
+    ws = guarded(None, 'lookup', lambda: common.find_workspace(cwd))
+    return in_turn(seconds, ws, also_asked(ws, cwd), ask)
 
 
 def sync_gate(data):
@@ -1728,8 +2032,12 @@ def sync_gate(data):
         pass
     if data.get('stop_hook_active'):
         return None
-    ws = common.find_workspace(data.get('cwd') or os.getcwd())
-    if not ws or common.storage_of(ws) != 'git':
+    return asked_in_folder(data, 2 * STOP_SECONDS, lambda ws: unshared(ws, data))
+
+
+def unshared(ws, data):
+    """The stop check of one workspace, or None."""
+    if common.storage_of(ws) != 'git':
         return None
     mode = hook_mode(ws, 'sync-gate')
     transcript = transcript_of(data) if mode != 'off' else ''
@@ -1781,33 +2089,52 @@ def _git_main_dir(ws):
     return common_dir
 
 
+def install_hooks(ws, beside, data):
+    """Puts git's own hooks in place for this workspace and those beside it in its repository, and returns what to say of it."""
+    import prepush
+    # the runtime's own word for where its transcripts are, not a variable a later command could set
+    given = data.get('transcript_path')
+    named = isinstance(given, str) and os.path.isabs(given) and given.endswith('.jsonl')
+    kept = []
+    prepush.install(ws, Path(given).parent.parent if named else None, kept=kept, beside=beside)
+    return [f'Trampo: {prepush.kept_note(prepush.hooks_dir(ws), kept)}. Tell the person.'] if kept else []
+
+
 def start(data):
     """SessionStart, storage: git: say what the last sync set aside, keep git's own hooks installed, and bring the
     checkout level with origin in the background so the session never waits on a fetch."""
-    ws = common.find_workspace(data.get('cwd') or os.getcwd())
+    cwd = data.get('cwd') or os.getcwd()
+    ws = common.find_workspace(cwd)
+    said, repositories = [], {}
+
+    def sort(w):
+        home = _git_main_dir(w) if common.storage_of(w) == 'git' else None
+        if home:
+            repositories.setdefault(common.folder_id(home), []).append(w)
+    in_turn(STOP_SECONDS, ws, also_asked(ws, cwd), sort)
+    for w, *beside in repositories.values():
+        try:
+            said.extend(install_hooks(w, beside, data))
+        except Exception as e:
+            said.append(f'Trampo: the git hooks could not be installed ({e}); pushes from here are not checked. Tell the person.')
     if not ws or common.storage_of(ws) != 'git':
-        return None
+        return {'say': '\n'.join(said)} if said else None
     common_dir = _git_main_dir(ws)
     if not common_dir:
-        return None
-    said = []
-    try:
-        import prepush
-        # the runtime's own word for where its transcripts are, not a variable a later command could set
-        given = data.get('transcript_path')
-        named = isinstance(given, str) and os.path.isabs(given) and given.endswith('.jsonl')
-        kept = []
-        prepush.install(ws, Path(given).parent.parent if named else None, kept=kept)
-        if kept:
-            said.append(f'Trampo: {prepush.kept_note(prepush.hooks_dir(ws), kept)}. Tell the person.')
-    except Exception as e:
-        said.append(f'Trampo: the git hooks could not be installed ({e}); pushes from here are not checked. Tell the person.')
+        return {'say': '\n'.join(said)} if said else None
     stranded = Path(common_dir) / 'trampo-sync-stranded.txt'
     rows = stranded.read_text(encoding='utf-8', errors='replace').splitlines() if stranded.is_file() else []
     if rows:
         ref = common.git(ws, 'for-each-ref', '--sort=-refname', '--count=1', '--format=%(refname)', 'refs/sync/stranded/')[1]
-        said.append(f"Trampo sync: {len(rows)} local commit(s) conflicted with origin's branch on the last sync and were set "
-                    f'aside, not lost; tell the person. Inspect: git log --oneline {common.team_ref(ws)}..{ref} (list: {stranded})')
+        said.append(f"Trampo sync: {len(rows)} local commit(s) could not be replayed onto origin's branch on the last sync "
+                    f'and were set aside, not lost; tell the person. Inspect: git log --oneline {common.team_ref(ws)}..{ref} (list: {stranded})')
+    for kind in () if spawned(data) else ('left', 'failed'):
+        note = Path(common_dir) / f'trampo-sync-{kind}.txt'
+        try:
+            # moved before it is read, so of two sessions that start at once one says it
+            said.append(note.replace(note.with_suffix('.said')).read_text(encoding='utf-8', errors='replace').strip())
+        except OSError:
+            continue
     # a spawned worker does not sync: whoever spawned it does
     if not spawned(data) and hook_mode(ws, 'session-sync') != 'off':
         detach([sys.executable, '-B', str(SYNC_SCRIPT), str(ws), '--session'], Path(common_dir) / 'trampo-session-sync.log')
@@ -1896,8 +2223,14 @@ def touch(data):
     gives it a cause. Counted here because a count typed at the close is a count forgotten. It never blocks a prompt.
     What this event prints is added to what the assistant reads, so it prints one thing only: that a sitting has no
     record yet, until it has had one."""
-    ws = common.find_workspace(data.get('cwd') or os.getcwd())
+    guarded(None, 'mark_worker', lambda: mark_worker(data, prompted=True))
+    cwd = data.get('cwd') or os.getcwd()
+    ws = common.find_workspace(cwd)
     here = ws and common.active(ws, data.get('session_id'))
+    if not here:
+        # its record may be in a workspace around this one
+        ws = in_turn(MARK_SECONDS, None, also_asked(ws, cwd), lambda w: common.active(w, data.get('session_id')) and w) or ws
+        here = ws and common.active(ws, data.get('session_id'))
     if not here:
         had = ws and (common.state_dir(ws) / ('filed.' + re.sub(r'[^\w-]', '', str(data.get('session_id'))))).exists()
         return {'say': NO_RECORD} if ws and not had else None
@@ -2009,8 +2342,11 @@ def needs_you(data):
     """Stop: a "Needs you" item phrased as a bare question, a long answer that asks late with no "Needs you" block
     second, or any controller (kind run) turn with no block, is sent back once. A rule read at the
     start does not reach the turn, hundreds later, where the answer is written; this does. It reads shapes, not meaning."""
-    ws = common.find_workspace(data.get('cwd') or os.getcwd())
-    mode = hook_mode(ws, 'needs-you') if ws else 'off'
+    return asked_in_folder(data, STOP_SECONDS, lambda ws: needs_you_in(ws, data))
+
+
+def needs_you_in(ws, data):
+    mode = hook_mode(ws, 'needs-you')
     text = last_text(data) if mode != 'off' else ''
     block, late = needs_you_block(text), late_ask(text)
     missing = not block and not late and bool(text.strip()) and (common.active(ws, data.get('session_id')) or (0, None))[1] == 'run'
@@ -2096,12 +2432,16 @@ def post_tool(data):
     """After a tool call: record a change to the card's QA report that the call made, as the helper's when the call ran inside
     one. The report's content is what is compared, so how the call spelled its write does not matter."""
     cwd = data.get('cwd') or os.getcwd()
-    ws = common.find_workspace(cwd) or common.bound_workspace(cwd)
-    if ws and data.get('tool_use_id'):
+    if not data.get('tool_use_id'):
+        return None
+    ws = guarded(None, 'lookup', lambda: common.find_workspace(cwd)) or common.bound_workspace(cwd)
+
+    def noted(ws):
         try:
             event.qa_after(ws, data['tool_use_id'], data.get('agent_id'), data.get('session_id'))
         except Exception as e:
             common.hook_log(ws, {'hook': 'qa-after', 'error': type(e).__name__})
+    in_turn(STOP_SECONDS, ws, also_asked(ws, cwd), noted)
     return None
 
 

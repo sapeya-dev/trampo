@@ -1,0 +1,3 @@
+{
+  "claudeMdExcludes": ["**/sessions/**", "**/telemetry/events/**", "**/.trampo/**"]
+}

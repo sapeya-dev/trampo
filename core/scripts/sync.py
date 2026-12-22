@@ -4,8 +4,8 @@
   sync.py <workspace>             fetch, send local commits, move the branch to origin's
   sync.py <workspace> --continue  after resolving a replay conflict in the folder it printed; refused, before
                                   anything is pushed, while a person's git worktree lock is on that folder
-  sync.py <workspace> --abort     drop the replay; the branch is left as it was
-  sync.py <workspace> --strand    as the default, but a commit that conflicts is skipped and kept on
+  sync.py <workspace> --abort     drop the replay and every conflict settled in it; the branch is left as it was
+  sync.py <workspace> --strand    as the default, but a commit that cannot be replayed is skipped and kept on
                                   refs/sync/stranded/<time>; the branch still moves
 
 Exit: 0 level or a dispatched worker, 1 refused (nothing changed), 2 a conflict is waiting, 3 another sync is running.
@@ -14,13 +14,17 @@ Local commits are replayed onto origin's branch in a throwaway worktree and push
 itself is never pulled, stashed or rebased: several sessions share it, and each of those would move or hide another
 session's uncommitted files. The checkout moves only by `reset --keep`, which refuses to overwrite a local edit.
 """
+import contextlib
 import fnmatch
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -30,12 +34,22 @@ PUSH_ATTEMPTS = 3
 EVENT_LOGS = 'telemetry/events/*.jsonl'
 LINE_LOGS = ('.jsonl', '.tsv')
 NAME = 'trampo-sync'
+FILE_MODES = {'000000', '100644', '100755'}
+# without it git reads a name such as [a].md as a pattern, which matches other files too
+LITERAL = '--literal-pathspecs'
+# a commit's message is kept as it is: git's own cleanup drops lines that start with #
+AS_IS = ('-c', 'commit.cleanup=verbatim')
+# long enough that no line of a file reads as one of these conflict markers
+MARK = 97
+HUNK = re.compile(rb'(?ms)^<{%d} o\r?\n(.*?)^\|{%d} b\r?\n(.*?)^={%d}\r?\n(.*?)^>{%d} m\r?\n' % ((MARK,) * 4))
 
 
 class Stop(Exception):
-    def __init__(self, code, text):
+    def __init__(self, code, text, settle=False):
         super().__init__(text)
         self.code = code
+        # the replay folder is left as it is, for a person to settle
+        self.settle = settle or code == 2
 
 
 def say(text):
@@ -54,11 +68,46 @@ def run(cwd, *args, binary=False):
     return r.returncode, r.stdout if binary else r.stdout.decode('utf-8', 'replace')
 
 
+def raw(cwd, *args):
+    r = git(cwd, *args)
+    if r.returncode:
+        raise Stop(1, f'git {" ".join(args[:3])} failed{said(r, cwd)}')
+    return r.stdout
+
+
 def out(cwd, *args):
-    code, text = run(cwd, *args)
-    if code:
-        raise Stop(1, f'git {" ".join(args[:3])} failed')
-    return text.strip()
+    return raw(cwd, *args).decode('utf-8', 'replace').strip()
+
+
+def fields(cwd, *args):
+    """What a git call made with -z prints, split at each NUL: git quotes and escapes names without it."""
+    return os.fsdecode(raw(cwd, *args)).split('\0')[:-1]
+
+
+def shown(text):
+    try:
+        text.encode(sys.stdout.encoding or 'utf-8')
+    except UnicodeEncodeError:
+        return ascii(text)
+    return text if text.isprintable() else ascii(text)
+
+
+def said(r, folder):
+    """The last lines of git's own reason, masked, ready to follow a sentence."""
+    import mask
+    text = '\n'.join(mask.mask(r.stderr.decode('utf-8', 'replace'), folder).strip().splitlines()[-5:])
+    return f': {text[-1500:]}' if text else ''
+
+
+def has_change(base, ours, mine):
+    """Whether ours has every line that mine adds to base, and no more than mine of each line it removes."""
+    b, o, m = Counter(base), Counter(ours), Counter(mine)
+    order = iter(base)
+    return all(l in order for l in mine if l in b) and all(o[l] >= m[l] for l in m - b) and all(o[l] <= m[l] for l in b - m)
+
+
+def lines_of(data):
+    return data.removesuffix(b'\n').split(b'\n') if data else []
 
 
 def ok(cwd, *args):
@@ -89,6 +138,7 @@ ADDING = 'initializing'
 # the sync's own lock on its replay worktree until setup is done, so a kill at any step of it leaves a sign
 SETTING_UP = 'trampo-sync setup'
 LEFTOVER_AGE = 3600
+LOCKS = ('index.lock', 'HEAD.lock')
 
 
 def lock_reason(entry):
@@ -103,6 +153,13 @@ def held(entry):
     return lock_reason(entry) not in (None, ADDING, SETTING_UP)
 
 
+def vacant(folder):
+    try:
+        return not os.path.lexists(folder) or folder.is_dir() and not folder.is_symlink() and not any(folder.iterdir())
+    except OSError:
+        return False
+
+
 class Sync:
     def __init__(self, ws, strand=False):
         self.ws = Path(ws).resolve()
@@ -113,8 +170,11 @@ class Sync:
         self.state = self.common_dir / NAME
         self.lock = self.common_dir / f'{NAME}.lock'
         self.list = self.common_dir / f'{NAME}-stranded.txt'
+        # the session start hook says both to the person, each once
+        self.left, self.failed = (self.common_dir / f'{NAME}-{kind}.txt' for kind in ('left', 'failed'))
         self.w, self.start, self.local, self.stranded = None, '', [], []
         self.carry, self.keep, self.picking = None, None, False
+        self.todo, self.at, self.moved, self.asked, self.stranding = None, '', None, '', False
         self.append_only = [EVENT_LOGS, *common.listed(common.config(self.ws), 'append_only')]
 
     # Every session's git shares one lock on origin's ref, so a fetch can lose a race it would win seconds later
@@ -146,6 +206,14 @@ class Sync:
             pairs = dict(l.split('=', 1) for l in self.state.read_text().splitlines() if '=' in l)
             self.w, self.start = Path(pairs['worktree']) if pairs.get('worktree') else None, pairs.get('head', '')
             self.picking = pairs.get('picking') == 'yes'
+            self.todo, self.at = pairs['todo'].split() if 'todo' in pairs else None, pairs.get('at', '')
+            self.asked, self.stranding = pairs.get('asked', ''), pairs.get('strand') == 'yes'
+
+    def save(self):
+        new = self.state.with_name(f'{NAME}.new')
+        new.write_text(f'worktree={self.w}\nhead={self.start}\npicking=yes\nat={self.at}\ntodo={" ".join(self.todo)}\n'
+                       f'asked={self.asked}\nstrand={"yes" if self.strand else "no"}\n')
+        os.replace(new, self.state)
 
     def remove_worktree(self):
         if self.w:
@@ -153,6 +221,8 @@ class Sync:
             # a lock on a folder that is gone, or with no head yet, is stale or git's own from an older sync's locale
             if entry and held(entry) and self.w.is_dir() and ok(self.w, 'rev-parse', '-q', '--verify', 'HEAD^{commit}'):
                 raise Stop(1, f'{self.w} is locked (git worktree lock): run git worktree unlock {self.w}, then --abort')
+            if not vacant(self.w):
+                self.check_own()
             if entry:
                 (entry / 'locked').unlink(missing_ok=True)
             run(self.ws, 'worktree', 'remove', '--force', str(self.w))
@@ -172,115 +242,258 @@ class Sync:
                 continue
         return None
 
+    def own(self, folder):
+        """Whether the folder is provably a sync's replay: it has the name, and it and its worktree entry point at each other."""
+        entry = self.entry_of(folder)
+        try:
+            link = os.fsdecode((folder / '.git').read_bytes()).rstrip('\n')
+            return bool(entry) and folder.name.startswith(f'{NAME}.') and not folder.is_symlink() and \
+                link.startswith('gitdir: ') and os.path.samefile(folder / link[len('gitdir: '):], entry)
+        except (OSError, ValueError):
+            return False
+
+    def check_own(self):
+        if not self.own(self.w):
+            # forgotten, so that no later step of this run touches it either
+            w, self.w, ws = self.w, None, shlex.quote(str(self.ws))
+            raise Stop(1, f'{w} is not provably the folder this sync made: its .git file is gone or wrong, or something else is '
+                          f'there. Nothing was touched. To go on with it: git -C {ws} worktree repair, then sync.py {ws} --continue. '
+                          f'To drop it, or if that says this again: rm {shlex.quote(str(self.state))}, then sync.py {ws}: it starts over from the '
+                          'branch and leaves that folder as it is')
+
     def head(self, cwd=None):
         return out(cwd or self.ws, 'rev-parse', 'HEAD')
 
     def unmerged(self):
-        return [p for p in out(self.w, 'diff', '--name-only', '--diff-filter=U').splitlines() if p]
+        return fields(self.w, 'diff', '--name-only', '-z', '--diff-filter=U')
 
-    def stop_on_conflict(self):
-        lines = [f'conflict replaying local commits onto {self.origin}. The branch is untouched.', f'worktree: {self.w}',
-                 *[f'  conflicted: {p}' for p in self.unmerged()],
+    def row(self, c):
+        return shown(out(self.ws, 'log', '-1', '--format=%h %s', c))
+
+    def stop_on_conflict(self, c):
+        lines = [f'conflict replaying local commits onto {self.origin}. The branch is untouched.', f'commit: {self.row(c)}',
+                 f'worktree: {self.w}',
+                 *[f'  conflicted: {shown(p)}' for p in self.unmerged()],
                  f"resolve there, 'git -C {self.w} add <path>', then: sync.py {self.ws} --continue  (or --abort)"]
         raise Stop(2, '\nsync: '.join(lines))
 
-    # --cherry-pick drops a local commit only when origin has the same patch. The same change pushed once from a
-    # worktree and committed again in the checkout has other context, so its replay conflicts on its own lines.
-    # Origin holds a commit when it has every line the commit adds and none it removes.
-    def held_on_origin(self, c):
-        if not ok(self.ws, 'rev-parse', '-q', '--verify', f'{c}~1'):
-            return False
-        for path in out(self.ws, 'diff', '--name-only', f'{c}~1', c).splitlines():
-            theirs = blob(self.ws, f'{self.origin}:{path}')
-            if theirs is None:
-                if ok(self.ws, 'cat-file', '-e', f'{c}:{path}'):
-                    return False
-                continue
-            have = set(theirs.decode('utf-8', 'replace').split('\n'))
-            diff = run(self.ws, 'diff', '-U0', f'{c}~1', c, '--', path)[1].split('\n')
-            added = [l[1:] for l in diff if l.startswith('+') and not l.startswith('+++ ')]
-            removed = [l[1:] for l in diff if l.startswith('-') and not l.startswith('--- ')]
-            if any(l not in have for l in added) or any(l in have for l in removed):
-                return False
-        return True
+    def patch(self, c):
+        """The commit's change without its line numbers: git's own patch id also ignores spaces."""
+        text = raw(self.ws, 'diff-tree', '-p', '--root', '--binary', '--no-color', '--no-commit-id', '--no-ext-diff', '--no-textconv', c)
+        return re.sub(rb'(?m)^(index|@@) .*', b'', text)
+
+    def to_send(self, tip):
+        """The commits of tip to replay, oldest first; each other one is named."""
+        theirs, mine = ([l.split() for l in out(self.ws, 'rev-list', '--reverse', '--topo-order', '--parents', '--cherry-mark', side,
+                                                f'{self.origin}...{tip}').splitlines()] for side in ('--left-only', '--right-only'))
+        shared, send = [self.patch(c[1:]) for c, *_ in theirs if c[0] == '='], []
+        self.moved = self.moved_since({p for _, *ps in mine for p in ps} - {c[1:] for c, *_ in mine})
+        for mark, c, parents in ((c[0], c[1:], ps) for c, *ps in mine):
+            patch = self.patch(c) if mark == '=' else None
+            if patch in shared:
+                shared.remove(patch)
+                say(f'skipped, already shared: {self.row(c)}')
+            elif len(parents) > 1 and not raw(self.ws, 'diff-tree', '--cc', '--no-commit-id', c):
+                say(f'skipped, it changes nothing of its own: {self.row(c)}')
+            else:
+                send.append(c)
+        return send
+
+    def moved_since(self, starts):
+        """The paths origin changed since the oldest commit the local ones start from, or None when there is no such commit."""
+        code, base = run(self.ws, 'merge-base', '--octopus', self.origin, *starts)
+        return None if code else set(fields(self.ws, 'diff', '--name-only', '-z', '--no-renames', base.strip(), self.origin))
+
+    def paths_of(self, c):
+        code, names = run(self.ws, 'diff', '--name-only', '-z', '--no-renames', f'{c}~1', c, binary=True)
+        return [] if code else os.fsdecode(names).split('\0')[:-1]
 
     def git_dir(self):
         return Path(out(self.w, 'rev-parse', '--absolute-git-dir'))
 
-    def replaying(self):
-        gd = self.git_dir()
-        return any((gd / n).exists() for n in ('rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD', 'sequencer/todo'))
-
     def is_append_only(self, path):
         return any(fnmatch.fnmatchcase(path, pat) for pat in self.append_only)
 
-    # Two writers that both appended to one log conflict at the same end. Both sides' new lines are kept, origin's
-    # first, only when neither side touched a line the base had: an edit or a removal is not an append.
-    @staticmethod
-    def union_of_appends(base, ours, theirs):
-        nb = len(base)
-        if ours[:nb] != base or theirs[:nb] != base:
-            return None
-        seen = {}
-        for l in ours[nb:]:
-            seen[l] = seen.get(l, 0) + 1
-        merged = list(ours)
-        for l in theirs[nb:]:
-            if seen.get(l, 0) > 0:
-                seen[l] -= 1
-            else:
-                merged.append(l)
-        return merged
+    # two logs that hold the same lines in another order can merge clean, with a second copy of a line
+    def merge_ledgers(self, c, clean):
+        """Whether it changed the index after the pick of c."""
+        changed = False
+        for path in self.paths_of(c):
+            if not self.is_append_only(path) or clean and self.moved is not None and path not in self.moved:
+                continue
+            base, mine = blob(self.ws, f'{c}~1:{path}'), blob(self.ws, f'{c}:{path}')
+            ours, merged = blob(self.w, f'{self.at}:{path}'), blob(self.w, f':{path}')
+            if mine is None or ours is None:
+                continue
+            old, have, new = lines_of(base), lines_of(ours), lines_of(mine)
+            if new[:len(old)] != old:
+                continue
+            short, missing = Counter(new) - Counter(have), []
+            for l in new[len(old):]:
+                if short[l] > 0:
+                    short[l] -= 1
+                    missing.append(l)
+            if merged is None and missing and Counter(old) - Counter(have):
+                continue
+            if merged is not None and Counter(lines_of(merged)) == Counter(have + missing):
+                continue
+            self.take(path, b''.join(l + b'\n' for l in have + missing) if missing else ours)
+            changed = True
+            if missing:
+                say(f"kept both sides' appended lines, origin's first: {shown(path)}")
+        return changed
 
-    def resolve_appends(self):
-        done = True
+    def take(self, path, data):
+        (self.w / path).write_bytes(data)
+        # a file origin renamed is outside the paths checked out here, and git then refuses to add it
+        out(self.w, '-c', 'core.sparseCheckout=false', LITERAL, 'add', '--', path)
+
+    # The same change shared once from another worktree has other context, so its replay conflicts on its own lines.
+    def drop_shared_hunks(self):
         for path in self.unmerged():
-            stages = [l.split()[2] for l in out(self.w, 'ls-files', '-u', '--', path).splitlines()]
-            if not self.is_append_only(path) or sorted(s for s in stages if s in '23') != ['2', '3']:
-                done = False
+            stages = {e[2]: e for e in (l.split('\t', 1)[0].split() for l in fields(self.w, LITERAL, 'ls-files', '-u', '-z', '--', path))}
+            modes = [stages[n][0] if n in stages else None for n in '123']
+            if None in modes[1:] or not {*modes} <= {*FILE_MODES, None} or modes[2] not in modes[:2]:
                 continue
-            sides = [(run(self.w, 'show', f':{n}:{path}')[1] if str(n) in stages else '').splitlines() for n in (1, 2, 3)]
-            merged = self.union_of_appends(*sides)
-            if merged is None:
-                done = False
+            ours = raw(self.w, 'cat-file', 'blob', stages['2'][1])
+            with tempfile.TemporaryDirectory() as tmp:
+                for n in '123':
+                    (Path(tmp) / n).write_bytes(raw(self.w, 'cat-file', 'blob', stages[n][1]) if n in stages else b'')
+                r = git(tmp, 'merge-file', '-p', '-q', '--diff3', f'--marker-size={MARK}', '-L', 'o', '-L', 'b', '-L', 'm', '2', '1', '3')
+            hunks = HUNK.findall(r.stdout)
+            if r.returncode != len(hunks) or not all(has_change(*map(lines_of, (b, o, m))) for o, b, m in hunks):
                 continue
-            (self.w / path).write_text(''.join(l + '\n' for l in merged), encoding='utf-8')
-            out(self.w, 'add', '--', path)
-            say(f"kept both sides' appended lines, origin's first: {path}")
-        return done
+            merged = HUNK.sub(lambda h: h[1], r.stdout)
+            self.take(path, ours if merged == ours + b'\n' else merged)
 
-    def continue_replay(self):
-        gd = self.git_dir()
-        while self.replaying():
-            if self.unmerged() and not self.resolve_appends():
-                self.stop_on_conflict()
-            if (gd / 'rebase-merge').exists() or (gd / 'rebase-apply').exists():
-                step = ('rebase', '--continue')
-            elif ok(self.w, 'diff', '--cached', '--quiet') and (gd / 'CHERRY_PICK_HEAD').exists():
-                step = ('cherry-pick', '--skip')
-            else:
-                step = ('cherry-pick', '--continue')
-            if not ok(self.w, *step) and not self.unmerged():
-                self.stop_on_conflict()
+    def replay(self):
+        """Each commit in todo ends as replayed, named as skipped, or stranded; anything else stops the sync before the push."""
+        if not self.at:
+            self.check_own()
+            out(self.w, 'reset', '-q', '--hard', self.origin)
+            self.at = self.head(self.w)
+            self.save()
+        else:
+            self.go_on()
+        first, failed = self.at, []
+        merges = out(self.ws, 'rev-list', '--no-walk', '--min-parents=2', *self.todo).split() if self.todo else []
+        while self.todo:
+            c = self.todo[0]
+            try:
+                self.pick(c, c in merges)
+            except Stop as e:
+                if not self.w:
+                    raise
+                if self.strand or not e.settle:
+                    self.undo(run)
+                    if self.picking_now() or self.head(self.w) != self.at or not self.strand and self.changes():
+                        raise
+                if not self.strand:
+                    self.asked = c
+                    self.save()
+                    raise
+                if e.code == 1:
+                    failed.append(e)
+                self.stranded.append(c)
+            self.settled()
+        if failed and len(failed) == len(self.stranded) and self.at == first:
+            raise failed[0]
+        for e in failed:
+            say(f'set aside: {e}')
 
-    # An unattended sync that stops on a conflict nobody resolves leaves the branch frozen behind origin. Each commit
-    # is picked alone, so one conflict costs only that commit and the ones built on it.
-    def replay_or_strand(self):
-        gd = self.git_dir()
-        out(self.w, 'reset', '-q', '--hard', self.origin)
-        self.stranded = []
-        for c in self.local:
-            if self.held_on_origin(c) or ok(self.w, 'cherry-pick', c):
-                continue
-            if (gd / 'CHERRY_PICK_HEAD').exists() and (not self.unmerged() or self.resolve_appends()):
-                if ok(self.w, 'diff', '--cached', '--quiet'):
-                    if ok(self.w, 'cherry-pick', '--skip'):
-                        continue
-                elif ok(self.w, 'cherry-pick', '--continue'):
-                    continue
-            if not ok(self.w, 'cherry-pick', '--abort'):
-                run(self.w, 'reset', '-q', '--hard', 'HEAD')
-            self.stranded.append(c)
+    def picking_now(self):
+        return (self.git_dir() / 'CHERRY_PICK_HEAD').exists()
+
+    def settled(self):
+        self.todo.pop(0)
+        self.at = self.head(self.w)
+        self.save()
+        if self.picking_now():
+            self.undo(out)
+
+    def changes(self):
+        return fields(self.w, 'status', '--porcelain', '-z', '--no-renames', '--untracked-files=all', '--ignored=matching')
+
+    def undo(self, call):
+        self.check_own()
+        call(self.w, 'reset', '-q', '--hard', self.at)
+        call(self.w, 'clean', '-ffdxq')
+
+    def found(self):
+        """What the replay folder holds at --continue; only 'half done' may be thrown away."""
+        c = self.todo[0] if self.todo else None
+        if c and self.asked != c:
+            return 'half done'
+        if c and self.unmerged():
+            return 'unsettled'
+        changes, moved = self.changes(), self.head(self.w) != self.at
+        # what is only staged can still become the commit that was asked for, unless that one is made already
+        if any(e[1] != ' ' for e in changes) or changes and (moved or not c):
+            return 'uncommitted'
+        if c and (changes or self.picking_now()):
+            return 'added'
+        return 'committed' if c and moved else 'dropped'
+
+    def go_on(self):
+        found, c = self.found(), self.todo[0] if self.todo else None
+        if found == 'half done':
+            self.check_own()
+            for name in LOCKS:
+                (self.git_dir() / name).unlink(missing_ok=True)
+            self.undo(out)
+        elif found == 'unsettled':
+            self.stop_on_conflict(c)
+        elif found == 'uncommitted':
+            w = shlex.quote(str(self.w))
+            raise Stop(1, '\n'.join([f'{self.w} holds work that is in no commit; nothing was pushed or thrown away:',
+                                     *(f'  {shown(e[3:])}' for e in self.changes()),
+                                     f"for each: 'git -C {w} add -f --sparse <path>' to share it, or keep a copy elsewhere and "
+                                     f"undo it there. Then 'git -C {w} commit' what you added, and sync.py {self.ws} --continue"]))
+        elif found != 'dropped':
+            if found == 'added':
+                self.commit(c)
+            self.settled()
+
+    def pick(self, c, merge):
+        """Replay c, or skip and name it; raises when a person or git has to settle something first."""
+        r = git(self.w, *AS_IS, 'cherry-pick', '--allow-empty-message', *(['-m', '1'] if merge else []), c)
+        clean = r.returncode == 0
+        if not clean and not self.picking_now():
+            self.stop_on_failure(c, r)
+        if not self.merge_ledgers(c, clean) and clean:
+            return
+        if clean:
+            out(self.w, 'reset', '-q', '--soft', self.at)
+        self.drop_shared_hunks()
+        if self.unmerged():
+            self.stop_on_conflict(c)
+        # git runs no commit hook that refuses for a clean pick, and runs them for a settled one
+        self.commit(c, *(['-n'] if clean else []))
+
+    def commit(self, c, *flags):
+        if ok(self.w, 'diff', '--cached', '--quiet'):
+            say(f'skipped, replaying it changes nothing: {self.row(c)}')
+            return
+        r = git(self.w, *AS_IS, 'commit', '-q', '--allow-empty-message', *flags, '-C', c)
+        if r.returncode:
+            self.stop_on_failure(c, r, settle=True)
+
+    def stop_on_failure(self, c, r, settle=False):
+        text = f'git could not replay {self.row(c)}{said(r, self.ws)}'
+        if self.strand:
+            raise Stop(1, text)
+        text += '\nThe branch is untouched. Settle that, then run '
+        # a replay this run started holds nothing settled by hand
+        if self.local:
+            self.remove_worktree()
+            raise Stop(1, f'{text}sync.py {self.ws} again')
+        locks = ''.join(f'\nlock file: {self.git_dir() / n}' for n in LOCKS if (self.git_dir() / n).exists())
+        raise Stop(1, f'{text}sync.py {self.ws} --continue  (or --abort); worktree: {self.w}{locks}', settle)
+
+    def begin(self, todo):
+        self.todo, self.at, self.asked, self.stranded = list(todo), '', '', []
+        self.save()
+        self.replay()
 
     def push_worktree(self):
         for attempt in range(1, PUSH_ATTEMPTS + 1):
@@ -291,10 +504,8 @@ class Sync:
                 raise Stop(1, f'push rejected {attempt} times; worktree kept at {self.w}\n{r.stderr.strip()[:1500]}')
             say(f'origin moved or refused the push; replaying again (attempt {attempt + 1})')
             self.fetch()
-            if self.strand:
-                self.replay_or_strand()
-            elif not ok(self.w, 'rebase', '-q', self.origin):
-                self.continue_replay()
+            # after --continue the worktree's commits hold what a person settled; the local ones do not
+            self.begin(self.to_send(self.start if self.local else self.head(self.w)))
 
     def report_stranded(self):
         if not self.stranded:
@@ -304,9 +515,9 @@ class Sync:
         out(self.ws, 'update-ref', ref, self.start)
         rows = [out(self.ws, 'log', '-1', '--format=%H %s', c) for c in self.stranded]
         self.list.write_text(''.join(r + '\n' for r in rows), encoding='utf-8')
-        say(f'stranded {len(rows)} local commit(s) that conflict with {self.origin}; kept on {ref}:')
+        say(f'stranded {len(rows)} local commit(s) that could not be replayed onto {self.origin}; kept on {ref}:')
         for r in rows:
-            say(f'  {r}')
+            say(f'  {shown(r)}')
         say(f'inspect: git log --oneline {self.origin}..{ref}')
 
     def aside(self, kind):
@@ -316,8 +527,8 @@ class Sync:
     # lost: origin holds every byte or every line of it, or what origin lacks is copied under the git folder and put
     # back after the branch moves.
     def clear_overlaps(self):
-        changed = set(out(self.ws, 'diff', '--name-only', 'HEAD', self.origin).splitlines())
-        entries = run(self.ws, 'status', '--porcelain', '-z', '--untracked-files=all')[1].split('\0')
+        changed = set(fields(self.ws, 'diff', '--name-only', '-z', 'HEAD', self.origin))
+        entries = fields(self.ws, 'status', '--porcelain', '-z', '--untracked-files=all')
         untracked, tracked, superseded, carried, kept, blockers = [], [], [], [], [], []
         skip = False
         for entry in entries:
@@ -351,8 +562,8 @@ class Sync:
                 blockers.append(path)
         # refuse before setting anything aside: a refusal skips the reset, so a restored file would stay at the older copy
         if blockers:
-            raise Stop(1, ''.join(f'  {p}\n' for p in blockers) + f"uncommitted edits above differ from {self.origin}'s change to the "
-                       'same path; commit or resolve them first. The branch is untouched.')
+            raise Stop(1, ''.join(f'  {shown(p)}\n' for p in blockers) + 'uncommitted edits above differ from '
+                       f"{self.origin}'s change to the same path; commit or resolve them first. The branch is untouched.")
         if carried:
             self.carry = self.aside('carry')
             for path, lines in carried:
@@ -372,17 +583,17 @@ class Sync:
                 shutil.move(str(self.ws / path), str(aside / path))
             say(f'set aside {len(superseded)} draft(s) origin landed after they were written: {aside}')
         if tracked:
-            out(self.ws, 'restore', '--source=HEAD', '--staged', '--worktree', '--', *tracked)
+            out(self.ws, LITERAL, 'restore', '--source=HEAD', '--staged', '--worktree', '--', *tracked)
 
     def origin_held(self, path, have):
         """Whether origin's history ever held exactly this copy of the file."""
         if not have:
             return False
-        log = run(self.ws, 'log', '--raw', '--no-abbrev', '--no-renames', '--format=', self.origin, '--', path)[1]
+        log = run(self.ws, LITERAL, 'log', '--raw', '--no-abbrev', '--no-renames', '--format=', self.origin, '--', path)[1]
         return any(len(l.split()) > 3 and l.split()[3] == have for l in log.splitlines())
 
     def landed_after_written(self, path):
-        landed = run(self.ws, 'log', '-1', '--format=%ct', self.origin, '--', path)[1].strip()
+        landed = run(self.ws, LITERAL, 'log', '-1', '--format=%ct', self.origin, '--', path)[1].strip()
         f = self.ws / path
         return bool(landed) and f.is_file() and f.stat().st_mtime < int(landed)
 
@@ -426,11 +637,8 @@ class Sync:
     def abandoned(self, folder):
         """Whether a recorded replay never started: its folder is gone or empty, or it is this repository's worktree that
         never reached its first pick, holding no work of a person's, whose head is already on the team's copy."""
-        try:
-            if not folder.is_dir() or not any(folder.iterdir()):
-                return True
-        except OSError:
-            return False
+        if vacant(folder):
+            return True
         if self.picking:
             return False
         code, shared = run(folder, 'rev-parse', '--path-format=absolute', '--git-common-dir')
@@ -455,12 +663,12 @@ class Sync:
         cleared = False
         for entry in sorted((self.common_dir / 'worktrees').glob('*')):
             try:
-                folder = Path(os.path.realpath(entry / (entry / 'gitdir').read_text(encoding='utf-8').strip())).parent
+                folder = Path(os.path.abspath(entry / (entry / 'gitdir').read_text(encoding='utf-8').strip())).parent
                 age = time.time() - (entry / 'locked').stat().st_mtime
             except (OSError, ValueError):
                 continue
-            if not folder.name.startswith(f'{NAME}.') or str(folder) == waiting or \
-                    lock_reason(entry) not in (ADDING, SETTING_UP) or age < LEFTOVER_AGE:
+            if not folder.name.startswith(f'{NAME}.') or os.path.realpath(folder) == waiting or \
+                    lock_reason(entry) not in (ADDING, SETTING_UP) or age < LEFTOVER_AGE or not (vacant(folder) or self.own(folder)):
                 continue
             (entry / 'locked').unlink(missing_ok=True)
             shutil.rmtree(folder, ignore_errors=True)
@@ -478,9 +686,7 @@ class Sync:
         if older:
             made = git(self.ws, *add, str(self.w), self.origin)
         if made.returncode:
-            import mask
-            said = '\n'.join(mask.mask(made.stderr.decode('utf-8', 'replace'), self.ws).strip().splitlines()[-5:])
-            raise Stop(1, 'git worktree add -q failed' + (f': {said[-1500:]}' if said else ''))
+            raise Stop(1, f'git worktree add -q failed{said(made, self.ws)}')
         if older:
             entry = self.entry_of(self.w)
             if entry is None:
@@ -489,14 +695,22 @@ class Sync:
             with os.fdopen(fd, 'w', encoding='utf-8') as f:
                 f.write(SETTING_UP + '\n')
         # a full checkout per sync fills the disk on a large workspace: only the paths the local commits touch are needed
-        paths = sorted({'/' + p for c in self.local if ok(self.ws, 'rev-parse', '-q', '--verify', f'{c}~1')
-                        for p in out(self.ws, 'diff', '--name-only', '--no-renames', f'{c}~1', c).splitlines()})
-        subprocess.run(['git', '-C', str(self.w), 'sparse-checkout', 'set', '--no-cone', '--stdin'], input='\n'.join(paths) + '\n',
-                       text=True, capture_output=True)
+        paths = {p for c in self.local for p in self.paths_of(c)}
+        # a pattern cannot hold a line break, and ? stands for any one byte
+        patterns = sorted('/' + re.sub(r'[\\*?\[\s]', '?', p, flags=re.ASCII) for p in paths)
+        subprocess.run(['git', '-C', str(self.w), 'sparse-checkout', 'set', '--no-cone', '--stdin'],
+                       input=os.fsencode('\n'.join(patterns) + '\n'), capture_output=True)
         out(self.w, 'checkout', '-q')
 
     def start_replay(self):
         self.clear_leftovers()
+        if self.strand and self.w and not vacant(self.w) and not self.own(self.w):
+            with self.left.open('a', encoding='utf-8', errors='replace') as f:
+                f.write(f'Trampo sync: {self.w} is not provably the folder a waiting sync made: the workspace was moved, or files there '
+                        'were deleted. It is left as it is, and the local commits are replayed again in a new folder. A conflict '
+                        'settled by hand in the old folder is not in that replay: tell the person to copy what they need from it.\n')
+            self.state.unlink()
+            self.w = None
         if self.w and self.abandoned(self.w):
             gone = self.w
             self.remove_worktree()
@@ -508,8 +722,7 @@ class Sync:
             raise Stop(1, f"the team's copy has no {self.branch} yet: the first share of a new workspace is made by setup "
                           '(setup.py <workspace> share), which needs no command from a person')
         self.start = self.head()
-        local = out(self.ws, 'rev-list', '--reverse', '--no-merges', '--cherry-pick', '--right-only', f'{self.origin}...HEAD').split()
-        self.local = [c for c in local if not self.held_on_origin(c)]
+        self.local = self.to_send(self.start)
         if not self.local:
             return
         self.w = Path(tempfile.mkdtemp(prefix=f'{NAME}.'))
@@ -520,14 +733,9 @@ class Sync:
             raise
         self.state.write_text(f'worktree={self.w}\nhead={self.start}\n')
         out(self.ws, 'worktree', 'unlock', str(self.w))
-        # past this line a person may settle a pick by hand, even back to the team's copy, so the record is never cleared
-        with self.state.open('a') as f:
-            f.write('picking=yes\n')
         say(f'replaying {len(self.local)} local commit(s) onto {self.origin}')
-        if self.strand:
-            self.replay_or_strand()
-        elif not ok(self.w, 'cherry-pick', *self.local):
-            self.continue_replay()
+        # past this line a person may settle a pick by hand, even back to the team's copy, so the record is never cleared
+        self.begin(self.local)
 
     def go(self, mode):
         if out(self.ws, 'rev-parse', '--path-format=absolute', '--git-dir') != str(self.common_dir):
@@ -541,17 +749,31 @@ class Sync:
                 if not self.w:
                     raise Stop(1, 'no sync in progress')
                 self.remove_worktree()
+                if self.failed.is_file():
+                    with self.failed.open('a', encoding='utf-8') as f:
+                        f.write('That replay is dropped since, with any conflict settled in it: the next sync starts over.\n')
                 say(f'replay dropped; the branch is left at {self.head()[:10]}')
                 return
             if mode == '--continue':
-                if not self.w or not self.w.is_dir():
+                if not self.w:
                     raise Stop(1, 'no sync in progress')
+                if vacant(self.w):
+                    raise Stop(1, f'{self.w} is gone or empty: run sync.py {self.ws}, which starts over from the branch')
+                self.check_own()
                 # the replay's worktree is removed once it is pushed, and a person's lock stops that removal
                 entry = self.entry_of(self.w)
                 if entry and held(entry):
                     raise Stop(1, f'{self.w} is locked (git worktree lock): run git worktree unlock {self.w}, then --continue; '
                                   'nothing was pushed')
-                self.continue_replay()
+                if self.todo is None:
+                    raise Stop(1, f'an older sync started the replay in {self.w} and did not record which commits are left; '
+                                  'nothing was pushed: run --abort, which also discards what you settled there, then sync again')
+                if self.stranding:
+                    # what a killed --strand run set aside is on no record, and nobody settled anything in it
+                    self.local = self.to_send(self.start)
+                    self.begin(self.local)
+                else:
+                    self.replay()
             else:
                 self.start_replay()
             if self.w:
@@ -566,11 +788,18 @@ class Sync:
             if self.strand:
                 self.report_stranded()
             self.align(self.start)
-            say(f"{self.branch} = {self.origin} = {out(self.ws, 'log', '--oneline', '-1')}")
+            self.failed.unlink(missing_ok=True)
+            say(f"{self.branch} = {self.origin} = {self.row('HEAD')}")
         except Stop as e:
+            if self.strand:
+                with contextlib.suppress(OSError):
+                    self.failed.write_text(f'Trampo sync: the last unattended sync did not finish, so local commits may not be '
+                                           f'shared; tell the person. It said: {e}\n', encoding='utf-8', errors='replace')
             # a --strand run is never continued, so a replay it leaves behind would only make the next run report a conflict
             if self.strand and e.code != 2 and self.w:
                 self.remove_worktree()
+            elif self.w and self.todo and self.asked != self.todo[0]:
+                raise Stop(e.code, f'{e}\nkeep nothing of yours in {self.w}: a sync stopped half-way there, and --continue does it again')
             raise
         finally:
             shutil.rmtree(self.lock, ignore_errors=True)
