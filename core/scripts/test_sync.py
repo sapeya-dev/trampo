@@ -440,6 +440,27 @@ class Accounted(Case):
         self.assertTrue(all((self.ws / f'n{n}.md').exists() for n in range(3)))
 
 
+    def test_a_commit_hook_runs_when_the_sync_settles_a_conflict_and_can_refuse(self):
+        for name in ('pre-commit', 'commit-msg'):
+            with self.subTest(name):
+                self.tearDown()
+                self.setUp()
+                self.theirs('theirs', **{self.LEDGER: '{"n": 1}\ntheirs\n'})
+                self.mine(self.LEDGER, '{"n": 1}\nmine\n')
+                self.commit(self.ws, 'clean', **{'fine.md': 'fine\n'})
+                hook, before = self.ws / '.git' / 'hooks' / name, self.rev('HEAD')
+                hook.parent.mkdir(exist_ok=True)
+                hook.write_text('#!/bin/sh\necho refused by the hook >&2\nexit 1\n')
+                hook.chmod(0o755)
+                code, text = self.sync(*self.MODE)
+                self.assertEqual(code, 0 if self.MODE else 1, text)
+                self.assertRegex(text, 'could not replay .*mine 1: refused by the hook')
+                if self.MODE:
+                    self.assertTrue(self.level() and (self.ws / 'fine.md').exists())
+                else:
+                    self.assertEqual(self.rev('HEAD'), before)
+
+
 class AccountedStranding(Accounted):
     MODE = ('--strand',)
 
@@ -479,6 +500,74 @@ class Resumed(Case):
         testenv.sh(w, 'git', 'commit', '-q', '-m', 'settled by hand')
         code, text = self.sync('--continue')
         self.assertEqual((code, (self.ws / 'notes.md').read_text()), (0, 'both\n'), text)
+
+    def test_a_conflict_not_settled_waits_again_and_its_folder_is_left_alone(self):
+        w = self.waiting()
+        (w / 'notes.md').write_text('half settled\n')
+        for _ in range(2):
+            code, text = self.sync('--continue')
+            self.assertEqual((code, (w / 'notes.md').read_text()), (2, 'half settled\n'), text)
+        self.settle(w)
+        self.assertEqual(self.sync('--continue')[0], 0)
+        code, text = self.sync('--continue')
+        self.assertEqual(code, 1, text)
+        self.assertIn('no sync in progress', text)
+
+    def killed(self, verb, nth, done, *mode):
+        """Runs a sync that dies just before or just after its nth git call of that verb."""
+        real, seen = sync.git, []
+
+        def git(cwd, *args):
+            hit = verb in args and 'worktree' not in args
+            seen.extend([1] * hit)
+            if hit and len(seen) == nth and not done:
+                raise KeyboardInterrupt
+            r = real(cwd, *args)
+            if hit and len(seen) == nth:
+                raise KeyboardInterrupt
+            return r
+        with unittest.mock.patch.object(sync, 'git', git), self.assertRaises(KeyboardInterrupt):
+            self.sync(*mode)
+        return Path((self.ws / '.git' / sync.NAME).read_text().split('worktree=')[1].split('\n')[0])
+
+    def test_what_a_killed_sync_left_half_done_is_done_again(self):
+        ledger = Accounted.LEDGER
+        states = {'before a pick': ('cherry-pick', 2, False), 'during a pick': ('cherry-pick', 2, False),
+                  'after a clean pick': ('cherry-pick', 2, True), 'after a conflicted pick': ('cherry-pick', 1, True),
+                  'while a ledger is merged': ('add', 2, False), 'after a ledger is merged': ('add', 2, True),
+                  'before the soft reset': ('--soft', 1, False), 'between the soft reset and the commit': ('--soft', 1, True),
+                  'after the commit, before the record': ('commit', 2, True), 'before the first reset': ('--hard', 1, False)}
+        for name, point in states.items():
+            with self.subTest(name):
+                self.tearDown()
+                self.setUp()
+                self.theirs('theirs', **{ledger: '{"n": 1}\nm1\n'})
+                self.commit(self.ws, 'c0', **{ledger: '{"n": 1}\nm0\n', 'n0.md': 'n\n'})
+                self.commit(self.ws, 'c1', **{ledger: '{"n": 1}\nm0\nm1\n', 'n1.md': 'n\n'})
+                w = self.killed(*point)
+                if name == 'during a pick':
+                    (w / 'n1.md').write_text('half writ')
+                    Path(testenv.sh(w, 'git', 'rev-parse', '--absolute-git-dir').strip(), 'index.lock').write_text('')
+                code, text = self.sync('--continue')
+                self.assertEqual((code, self.level()), (0, True), text)
+                self.assertEqual((self.ws / ledger).read_text(), '{"n": 1}\nm1\nm0\n')
+                self.assertEqual(testenv.sh(self.ws, 'git', 'log', '--format=%s', '-3').split(), ['c1', 'c0', 'theirs'])
+                self.assertEqual((self.ws / 'n1.md').read_text(), 'n\n')
+
+    def test_a_kill_after_a_settled_conflict_keeps_what_was_settled(self):
+        self.settle(self.waiting())
+        self.killed('cherry-pick', 1, True, '--continue')
+        code, text = self.sync('--continue')
+        self.assertEqual((code, (self.ws / 'notes.md').read_text(), (self.ws / 'a.guard').read_text()), (0, 'both\n', 'one\n'), text)
+
+    def test_a_killed_stranding_run_starts_over_and_names_what_it_had_set_aside(self):
+        self.theirs('theirs', **{'notes.md': 'theirs\n'})
+        self.mine('notes.md', 'mine\n')
+        self.commit(self.ws, 'after it', **{'fine.md': 'fine\n'})
+        self.killed('cherry-pick', 2, False, '--strand')
+        code, text = self.sync('--continue')
+        self.assertEqual(code, 2, text)
+        self.assertRegex(text, 'commit: .*mine 1')
 
     def test_a_failure_after_a_settled_conflict_keeps_what_was_settled(self):
         w = self.waiting()

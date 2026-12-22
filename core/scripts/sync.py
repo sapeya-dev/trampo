@@ -160,7 +160,7 @@ class Sync:
         self.list = self.common_dir / f'{NAME}-stranded.txt'
         self.w, self.start, self.local, self.stranded = None, '', [], []
         self.carry, self.keep, self.picking = None, None, False
-        self.todo, self.at, self.moved = None, '', None
+        self.todo, self.at, self.moved, self.asked, self.stranding = None, '', None, '', False
         self.append_only = [EVENT_LOGS, *common.listed(common.config(self.ws), 'append_only')]
 
     # Every session's git shares one lock on origin's ref, so a fetch can lose a race it would win seconds later
@@ -193,10 +193,12 @@ class Sync:
             self.w, self.start = Path(pairs['worktree']) if pairs.get('worktree') else None, pairs.get('head', '')
             self.picking = pairs.get('picking') == 'yes'
             self.todo, self.at = pairs['todo'].split() if 'todo' in pairs else None, pairs.get('at', '')
+            self.asked, self.stranding = pairs.get('asked', ''), pairs.get('strand') == 'yes'
 
     def save(self):
         new = self.state.with_name(f'{NAME}.new')
-        new.write_text(f'worktree={self.w}\nhead={self.start}\npicking=yes\nat={self.at}\ntodo={" ".join(self.todo)}\n')
+        new.write_text(f'worktree={self.w}\nhead={self.start}\npicking=yes\nat={self.at}\ntodo={" ".join(self.todo)}\n'
+                       f'asked={self.asked}\nstrand={"yes" if self.strand else "no"}\n')
         os.replace(new, self.state)
 
     def remove_worktree(self):
@@ -335,52 +337,87 @@ class Sync:
             out(self.w, 'reset', '-q', '--hard', self.origin)
             self.at = self.head(self.w)
             self.save()
-        waiting, first, failed = self.git_dir() / 'CHERRY_PICK_HEAD', self.at, []
+        elif self.todo:
+            self.go_on()
+        first, failed = self.at, []
         merges = out(self.ws, 'rev-list', '--no-walk', '--min-parents=2', *self.todo).split() if self.todo else []
         while self.todo:
             c = self.todo[0]
             try:
-                self.pick(c, waiting, c in merges)
-                self.at = self.head(self.w)
+                self.pick(c, c in merges)
             except Stop as e:
                 if not self.strand:
+                    if e.code == 2:
+                        self.asked = c
+                        self.save()
                     raise
-                run(self.w, 'reset', '-q', '--hard', self.at)
-                if waiting.exists() or self.head(self.w) != self.at:
+                self.undo(run)
+                if self.picking_now() or self.head(self.w) != self.at:
                     raise
                 if e.code == 1:
                     failed.append(e)
                 self.stranded.append(c)
-            self.todo.pop(0)
-            self.save()
+            self.settled()
         if failed and len(failed) == len(self.stranded) and self.at == first:
             raise failed[0]
         for e in failed:
             say(f'set aside: {e}')
 
-    def pick(self, c, waiting, merge):
+    def picking_now(self):
+        return (self.git_dir() / 'CHERRY_PICK_HEAD').exists()
+
+    def settled(self):
+        self.todo.pop(0)
+        self.at = self.head(self.w)
+        self.save()
+
+    def undo(self, call):
+        call(self.w, 'reset', '-q', '--hard', self.at)
+        call(self.w, 'clean', '-ffdxq')
+
+    def found(self):
+        """What the replay folder holds at --continue; only what was handed to a person can hold a person's work."""
+        if self.asked != self.todo[0]:
+            return 'half done'
+        if self.picking_now():
+            return 'unsettled' if self.unmerged() else 'added'
+        return 'dropped' if self.head(self.w) == self.at else 'committed'
+
+    def go_on(self):
+        found, c = self.found(), self.todo[0]
+        if found == 'half done':
+            for name in ('index.lock', 'HEAD.lock'):
+                (self.git_dir() / name).unlink(missing_ok=True)
+            self.undo(out)
+        elif found == 'unsettled':
+            self.stop_on_conflict(c)
+        elif found != 'dropped':
+            if found == 'added':
+                self.commit(c)
+            self.settled()
+
+    def pick(self, c, merge):
         """Replay c, or skip and name it; raises when a person or git has to settle something first."""
-        here = not waiting.exists()
-        if here:
-            if self.head(self.w) != self.at:
-                return
-            r = git(self.w, *AS_IS, 'cherry-pick', '--allow-empty-message', *(['-m', '1'] if merge else []), c)
-            clean = r.returncode == 0
-            if not clean and not waiting.exists():
-                self.stop_on_failure(c, r)
-            if not self.merge_ledgers(c, clean) and clean:
-                return
-            if clean:
-                out(self.w, 'reset', '-q', '--soft', self.at)
+        r = git(self.w, *AS_IS, 'cherry-pick', '--allow-empty-message', *(['-m', '1'] if merge else []), c)
+        clean = r.returncode == 0
+        if not clean and not self.picking_now():
+            self.stop_on_failure(c, r)
+        if not self.merge_ledgers(c, clean) and clean:
+            return
+        if clean:
+            out(self.w, 'reset', '-q', '--soft', self.at)
         self.drop_shared_hunks()
         if self.unmerged():
             self.stop_on_conflict(c)
+        # git runs no commit hook that refuses for a clean pick, and runs them for a settled one
+        self.commit(c, *(['-n'] if clean else []))
+
+    def commit(self, c, *flags):
         if ok(self.w, 'diff', '--cached', '--quiet'):
             out(self.w, 'reset', '-q', '--hard')
             say(f'skipped, replaying it changes nothing: {self.row(c)}')
             return
-        # like a clean pick, a merge the sync made itself runs no commit hook that refuses
-        r = git(self.w, *AS_IS, 'commit', '-q', '--allow-empty-message', *(['-n'] if here else []), '-C', c)
+        r = git(self.w, *AS_IS, 'commit', '-q', '--allow-empty-message', *flags, '-C', c)
         if r.returncode:
             self.stop_on_failure(c, r)
 
@@ -393,12 +430,10 @@ class Sync:
         if self.local:
             self.remove_worktree()
             raise Stop(1, f'{text}sync.py {self.ws} again')
-        if not (self.git_dir() / 'CHERRY_PICK_HEAD').exists():
-            run(self.w, 'reset', '-q', '--hard')
         raise Stop(1, f'{text}sync.py {self.ws} --continue  (or --abort); worktree: {self.w}')
 
     def begin(self, todo):
-        self.todo, self.at, self.stranded = list(todo), '', []
+        self.todo, self.at, self.asked, self.stranded = list(todo), '', '', []
         self.save()
         self.replay()
 
@@ -665,7 +700,12 @@ class Sync:
                 if self.todo is None:
                     raise Stop(1, f'an older sync started the replay in {self.w} and did not record which commits are left; '
                                   'nothing was pushed: run --abort, then sync again')
-                self.replay()
+                if self.stranding:
+                    # what a killed --strand run set aside is on no record, and nobody settled anything in it
+                    self.local = self.to_send(self.start)
+                    self.begin(self.local)
+                else:
+                    self.replay()
             else:
                 self.start_replay()
             if self.w:
