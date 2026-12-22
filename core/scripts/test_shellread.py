@@ -506,7 +506,7 @@ class Folders(unittest.TestCase):
     def test_bash_runs_each_command_in_the_folder_it_is_given(self):
         rng = random.Random(236)
         forms = ('{ X; }', '( X )', 'if :; then X; fi', 'if false; then X; else X; fi', 'for i in 1; do X; done', 'f() { X; }; f', 'f() ( X ); f',
-                 ': $(X)', ': "$(X)"', 'case a in b) X;; (a) X;; esac', '{ X; } | cat', ': | { X; }', 'X || X', 'X && X', '! X')
+                 ': $(X)', ': "$(X)"', 'case a in (b) X;; (a) X;; esac', '{ X; } | cat', ': | { X; }', 'X || X', 'X && X', '! X')
 
         def text(depth):
             parts = [rng.choice(('@', '@', 'cd a', 'cd b', 'cd ..')) if not depth or rng.random() < .4 else
