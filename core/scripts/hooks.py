@@ -839,7 +839,9 @@ def gated_why(ws, cfg, data, cmd):
 
 def spawn_why(cmd, ws):
     """Why a command that starts a background worker is not the start dispatch prepared, or None."""
-    starts = (toks for toks in map(shellread.unwrapped, shellread.words(cmd)) if toks and toks[0].rsplit('/', 1)[-1] == 'claude')
+    # a split line is found joined and compared as written, so its first reading names the line to type
+    typed = (toks for form in {cmd, shellread.joined(cmd)} for toks in shellread.words(form))
+    starts = (toks for toks in map(shellread.unwrapped, typed) if toks and toks[0].rsplit('/', 1)[-1] == 'claude')
     if not any('--bg' in toks or '--background' in toks for toks in starts):
         return None
     import run

@@ -64,6 +64,7 @@ import mask
 import outward
 import reader
 import runtime
+import shellread
 from untrusted import held_text, shown, walked
 
 LADDER = ('Intake', 'Coding', 'Local checks', 'Review request', 'Waiting build', 'Reading build', 'Waiting review',
@@ -1278,7 +1279,7 @@ def start_why(ws, cmd):
              if os.path.realpath(str(b.get('workspace'))) == str(top)}
     bound = lines.get(cmd.strip())
     if not bound:
-        near = [line for line, b in lines.items() if f"/{b.get('run')}/workers/{b.get('item')}.settings.json" in cmd]
+        near = [line for line, b in lines.items() if f"/{b.get('run')}/workers/{b.get('item')}.settings.json" in shellread.joined(cmd)]
         return ('this starts a background worker without the line `run.py dispatch` printed for it, whole, unchanged and alone in its '
                 'command' + (':\n' + '\n'.join(near) if near else ': dispatch the item and type that line'))
     run_name, item, tree = bound['run'], bound['item'], bound['worktree']

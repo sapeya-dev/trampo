@@ -27,6 +27,7 @@ import doctor  # noqa: E402
 import event  # noqa: E402
 import hooks  # noqa: E402
 import outward  # noqa: E402
+import prepush  # noqa: E402
 import release_gate  # noqa: E402
 import run  # noqa: E402
 import runtime  # noqa: E402
@@ -582,6 +583,31 @@ class StartFolder(DispatchWorld):
                 self.assertIn('dispatch` printed', said)
                 self.assertEqual(self.gate(said.splitlines()[-1]), '')
         self.assertIn('dispatch` printed', self.gate('claude --bg "do the item"'))
+
+    def test_a_start_split_over_lines_is_refused_with_the_line_to_type(self):
+        command = self.go().strip()
+        more = command.replace(' )', f' --add-dir {self.top} )')
+        for start in (command, more):
+            for at in (' --bg', ' && env', ' --permission-mode', ' --settings', 'ttings.json', ' )'):
+                for split in (f'\\\n{at}', f'{at[0]}\\\n{at[1:]}'):
+                    with self.subTest(start='added' if start == more else 'as printed', at=at, split=split):
+                        said = self.gate(start.replace(at, split))
+                        if 'claude\\\n' in start.replace(at, split):
+                            self.assertIn('file that holds secrets', said)
+                            continue
+                        self.assertIn('dispatch` printed', said)
+                        self.assertEqual(said.splitlines()[-1], command)
+        self.assertEqual(self.gate(command), '')
+
+    def test_the_record_is_inside_one_workspace_wherever_the_checkout_lies(self):
+        self.go()
+        (self.tree / 'workspace.yaml').write_text('storage: git\n')
+        self.assertEqual([w.resolve() for w in common.workspaces_above(self.own)], [self.top])
+        self.assertEqual(hooks.also_asked(self.top, str(self.own)), [])
+        self.assertEqual({w.resolve() for w in hooks.also_asked(None, str(self.tree))}, {self.top, self.tree.resolve()})
+        hooks.start({'cwd': str(self.own), 'session_id': 'w1'})
+        named = prepush.RUNS_FOR.search((self.ws / '.git/hooks/pre-push').read_text())
+        self.assertEqual((named[1], named[2]), (repr(str(self.top)), None))
 
     def test_a_record_or_a_checkout_reached_through_a_link_starts_no_worker(self):
         self.own.symlink_to(self.top)
