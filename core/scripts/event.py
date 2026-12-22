@@ -713,7 +713,7 @@ STAGED_MAX = 64 * 1024
 
 def card_sid(ws, item, events=None):
     events = load_events(ws)[0] if events is None else events
-    return next((e['sid'] for e in reversed(events) if e.get('sid') and e.get('ev') == 'start' and e.get('subject') == item), f'runbooks-{item}')
+    return next((e['sid'] for e in reversed(events) if e.get('ev') == 'start' and e.get('subject') == item), f'runbooks-{item}')
 
 
 def staged_file(dfd, name):
@@ -890,7 +890,7 @@ def unshared_promotions(ws):
     for e in load_events(ws)[0]:
         if e.get('ev') == 'write' and str(e.get('note')).startswith(PROMOTION) and PROMOTED_FILE.fullmatch(str(e.get('path'))):
             made = writes.setdefault(e['path'], [])
-            made += [e] if all(isinstance(e.get(k), str) for k in ('sid', 'ts', 'text', 'prev_sha')) and SID_RE.fullmatch(e['sid']) else []
+            made += [e] if all(isinstance(e.get(k), str) for k in ('ts', 'text', 'prev_sha')) else []
     tracked, changed = (common.git(ws, *args, '-z', 'HEAD', '--', 'runbooks')
                         for args in (('ls-tree', '-r', '--name-only'), ('diff', '--relative', '--name-only')))
     in_head = set(tracked[1].split('\0'))

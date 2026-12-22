@@ -1275,6 +1275,20 @@ class OwnerValidation(Case):
         self.assertIn(f"approver's yes naming the review request {self.ref}", said)
         self.assertIn('already used', self.says(self.merge_call(), ('human', self.words())))
 
+    def test_a_yes_with_no_valid_session_name_merges_nothing(self):
+        self.assertIsNone(self.says(self.merge_call(), ('human', self.words())))
+        yes = self.merge_events()[-1]
+        f = self.ws / 'telemetry/events' / f'{yes["sid"]}.jsonl'
+        whole = [json.loads(l) for l in f.read_text().splitlines()]
+        for odd in ({}, {'sid': 7}, {'sid': ''}, {'sid': 'a b'}):
+            with self.subTest(odd=odd):
+                lines = [{**{k: v for k, v in e.items() if k != 'sid'}, **odd} if e['event_id'] == yes['event_id'] else e for e in whole]
+                f.write_text(''.join(json.dumps(e) + '\n' for e in lines))
+                self.assertEqual(self.merge_slot()[0], 2)
+                self.assertEqual(self.state_of(), 'open')
+        f.write_text(''.join(json.dumps(e) + '\n' for e in whole))
+        self.assertEqual(self.merge_slot()[0], 0)
+
     def test_an_adapter_merges_only_at_the_head_it_is_given(self):
         import subprocess
         r = subprocess.run([str(self.ws / 'slots' / 'code-host'), 'merge', self.ref, '0' * 40], cwd=self.ws, capture_output=True, text=True)

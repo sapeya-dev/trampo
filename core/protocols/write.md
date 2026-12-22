@@ -36,9 +36,10 @@ Where things are written, in what shape, and what is checked.
 ## The ledger
 
 One file per session, `telemetry/events/<sid>.jsonl`, appended and never rewritten, written only by `event.py` and the
-hooks. The fields and their lists are in `schemas/event.schema.json`. A line that is not a JSON object, or whose `ts` or
-`event_id` is not text or `ns` not a number, is left out when the ledger is loaded, and the health check fails on it by
-file and line until a person removes it.
+hooks. The fields and their lists are in `schemas/event.schema.json`. A session name (`sid`) is 1 to 80 letters,
+digits, `_`, `.` or `-`, and does not start with `.`. A line that is not a JSON object, that has no valid `sid`, or whose
+`ts` or `event_id` is not text or `ns` not a number, is left out when the ledger is loaded, and the health check fails on
+it by file and line until a person removes it.
 
 - `event.py open` starts a ledger or picks up the one left open; `close --park` writes a block and no end;
   `close --outcome` ends it. A `done` end needs `--goal-met`.
