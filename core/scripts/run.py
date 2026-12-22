@@ -541,50 +541,55 @@ def record_left(run, item):
 
 def worker_fate(run, item, listing):
     """(fate, why, session) of the item's worker: live, unsure (one may run), ended or unseen (no sign of one)."""
-    marks, last, here = marked(run.ws, item), last_dispatch(run.ws, item), claims.copy_of(run.ws)
-    theirs = [f'{claims.DIR}/{n}' for n, r in claims.shared(run.ws) if r.get('item') == item and r.get('copy') != here]
-    if theirs:
-        return 'unsure', ('another copy of the workspace holds a claim for it. Park the item from there, which releases it. When that '
-                          f"machine is gone, a person removes {' and '.join(theirs)} and commits and shares that"), None
+    marks, last, here, home = marked(run.ws, item), last_dispatch(run.ws, item), claims.copy_of(run.ws), runtime.config_home()
     cell = str(run.ledger().get(item, {}).get('worker') or '').strip().lower()
     known = [*marks, *([cell] if WORKER_ID.fullmatch(cell) else [])]
-    rows, why = listing() if known or last else ([], '')
-    if rows is None:
-        return 'unsure', f'{why}. Ask again once `claude agents --json --all` prints a list that can be read', None
+    rows, unread = listing() if known or last else ([], '')
     since, tree = last or (0, None)
     word = re.compile(rf'(?<!\w){re.escape(item.lower())}(?!\w)')
 
     def fits(r):
         name, cwd = r['name'].lower(), Path(os.path.realpath(r['cwd'] or '/'))
-        return bool(last) and r['started'] >= since and r['session'] != common.runtime_session_id() and (
-            bool(word.search(name)) or name == cell != '' or tree in (cwd, *cwd.parents))
+        if not last or r['started'] < since or r['session'] == common.runtime_session_id():
+            return False
+        if tree in (cwd, *cwd.parents):
+            return True
+        # another workspace may have an item of the same id
+        theirs = common.find_workspace(cwd) or common.bound_workspace(cwd) or common.sitting_workspace(r['session'])
+        return bool(word.search(name) or name == cell != '') and (not theirs or os.path.realpath(theirs) == os.path.realpath(run.ws))
     # a cleared session gets a new id, and its row keeps the short one of the session it was
-    named = {r['session'] for r in rows if any(r['session'].startswith(k) or r['id'] and k.startswith(r['id']) for k in known)}
+    named = {r['session'] for r in rows or () if any(r['session'].startswith(k) or r['id'] and k.startswith(r['id']) for k in known)}
     ended = []
-    for r in (r for r in rows if r['session'] in named or fits(r)):
+    for r in (r for r in rows or () if r['session'] in named or fits(r)):
         session = r['session']
         says = (f"the runtime lists session {session} as {shown(r['state'], 40) or 'open'}"
                 + ('' if session in named else ', and its name or folder is that of this item'))
         if r['kind'] != 'background':
-            return 'unsure', f'{says}, open at a terminal. Close it there and ask again', None
+            return 'unsure', f'{says}, open at a terminal. Close it there and ask again', session
         if r['process'] or r['state'] in runtime.RUNNING:
             return 'live', says + ('' if r['state'] in runtime.RUNNING else ', and its process still runs'), session
         if r['state'] not in runtime.ENDED:
-            return 'unsure', f'{says}, a word not known here. End it with `claude stop {session}` and ask again', None
+            return 'unsure', f'{says}, a word not known here. End it with `claude stop {session}` and ask again', session
         if max(r['started'], marks.get(session, (0,))[0]) >= since:
             ended.append((r['started'], says, session))
-    left = [(s, said) for s, (at, said) in marks.items() if at >= since and s not in named]
-    for session, said in left:
-        config = said.get('config', runtime.config_home())
-        where = ('in another copy of the workspace. Dispatch the item from there' if said.get('copy', here) != here else
-                 f'under another runtime folder. Ask again with `CLAUDE_CONFIG_DIR={shlex.quote(str(config))}`' if config != runtime.config_home() else '')
-        if where:
-            return 'unsure', (f'session {session} ran {where}. When that is gone, a person removes '
-                              f'{worker_marks(run.ws, item).resolve() / session} at their own terminal'), None
+    unchecked = ['another copy of the workspace holds a claim for it'] if any(
+        r.get('item') == item and r.get('copy') != here for _, r in claims.shared(run.ws)) else []
+    unchecked += [unread] if rows is None else []
+    left = []
+    for session, (at, said) in marks.items():
+        config = said.get('config', home)
+        if at < since or session in named:
+            continue
+        if said.get('copy', here) != here:
+            unchecked.append(f'session {session} ran in another copy of the workspace')
+        elif config != home:
+            unchecked.append(f'session {session} ran under another runtime folder (`CLAUDE_CONFIG_DIR={shlex.quote(str(config))}`)')
+        elif rows is not None:
+            left.append(f"session {session} is no longer in this machine's session list")
+    if unchecked or left:
+        return 'unsure' if unchecked else 'unseen', '; '.join(unchecked + left), None
     if ended:
         return 'ended', *max(ended)[1:]
-    if left:
-        return 'unseen', f"session {left[-1][0]} is no longer in this machine's session list", None
     return 'unseen', ('no session of it was seen since its last dispatch' if last else
                       'this machine did not dispatch it, so a worker elsewhere is not seen from here'), None
 
@@ -606,7 +611,7 @@ def worker_next(run, item, fate, why, session):
                 f'waits on). To replace it, end it first with `claude stop {session}`')
     unsure = f'whether its worker still runs cannot be told: {why}.'
     if fate == 'unsure':
-        return unsure
+        return unsure + ('' if session else ' Check that and ask again. Once it is known to have ended, park the item: a parked item is dispatched.')
     try:
         waiting, asked = outward.undelivered(run.ws, item), open_question(run.ws, item)
     except (outward.Unread, OSError, ValueError):
@@ -1248,9 +1253,9 @@ def dispatch(run, item, brief, worktree):
     if phase not in ('Open', 'parked', *WORKED):
         raise Refused(f'{item} is at {phase}: a worker already has it. Send it back to that worker')
     fate, found, session = worker_fate(run, item, runtime.listing)
-    if phase in WORKED or fate in ('live', 'unsure'):
+    if phase in WORKED or session and fate != 'ended':
         raise Refused(f'{item} is at {phase}: {worker_next(run, item, fate, found, session)}')
-    if fate == 'unseen' and phase == 'parked':
+    if fate == 'unsure' or fate == 'unseen' and phase == 'parked':
         print(f'{item}: whether an earlier worker of it still runs cannot be told: {found}', file=sys.stderr)
     waits = run.waiting_on(item)
     if waits:

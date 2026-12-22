@@ -748,6 +748,17 @@ class DeadWorker(DispatchWorld):
         self.park(self.refused())
         return self.go()
 
+    def unchecked(self, *words):
+        """Refused at Coding with no park command, and dispatched once a person parked it, with one line that says these words."""
+        self.to('Coding')
+        self.refused('W-1 is at Coding', 'cannot be told', *words, without=['"parked"', 'claude stop'])
+        self.to('parked')
+        said = [l for l in self.go().splitlines() if 'cannot be told' in l]
+        self.assertEqual(len(said), 1)
+        for w in words:
+            self.assertIn(w, said[0])
+        return said[0]
+
     def stop(self, said):
         """`claude stop <id>`, as the refusal names it: the row turns to stopped and loses its process."""
         ident = re.search(r'`claude stop (\S+)`', said)[1]
@@ -816,15 +827,15 @@ class DeadWorker(DispatchWorld):
             self.refused(f'lists session {sid(1)} as working', without=['"parked"'])
         self.held_until(self.stop)
 
-    def test_a_list_that_cannot_be_read_holds_the_item_until_it_can(self):
+    def test_a_list_that_cannot_be_read_holds_the_item_at_coding_and_not_a_parked_one(self):
         self.coding(1)
         for more in ({'state': 4}, {'state': {'phase': 'working'}}, {'sessionId': None}):
             self.listed({**self.row(1, 'failed'), **more})
             self.refused('cannot be told', without=['"parked"'])
         self.rows = {'sessions': []}
-        self.refused('Ask again once', 'claude agents --json --all')
+        self.refused('not in the shape expected')
         self.rows = None
-        self.held_until(lambda said: self.listed((1, 'failed')), 'no answer', 'Ask again once')
+        self.unchecked('no answer')
 
     def test_a_word_the_product_does_not_know_holds_the_item_until_the_session_is_stopped(self):
         self.coding(1)
@@ -880,68 +891,73 @@ class DeadWorker(DispatchWorld):
         self.assertNotIn('is gone', said)
         self.assertIn('A worker before you may have left work', (self.ws / 'sessions/export/workers/W-1.goal').read_text())
 
-    def test_a_claim_of_another_copy_holds_the_item_until_that_copy_parks_it(self):
+    def test_a_claim_of_another_copy_holds_the_item_at_coding_and_not_a_parked_one(self):
         self.coding(1)
         self.listed((1, 'failed'))
         with mock.patch.object(claims, 'copy_of', lambda ws: 'another-copy'):
             self.assertIsNone(claims.take(self.ws, 'area', 'app', 'W-1', 'run export'))
+        self.unchecked('another copy of the workspace holds a claim')
 
-        def parked_there(said):
-            with mock.patch.object(claims, 'copy_of', lambda ws: 'another-copy'):
-                self.to('parked')
-            self.to('Coding')
-        self.held_until(parked_there, 'another copy of the workspace holds a claim', 'Park the item from there')
-
-    def test_a_claim_of_a_machine_that_is_gone_is_removed_by_a_person(self):
+    def test_a_worker_that_runs_here_holds_a_parked_item_whatever_else_was_not_checked(self):
         self.coding(1)
+        with mock.patch.object(claims, 'copy_of', lambda ws: 'another-copy'):
+            self.assertIsNone(claims.take(self.ws, 'area', 'app', 'W-1', 'run export'))
+            self.prompt(2)
+        self.listed((1, 'working'))
+        self.to('parked')
+        self.refused(f'lists session {sid(1)} as working', 'Send it back to that worker')
+
+    def test_an_item_parked_in_one_copy_of_a_shared_folder_is_dispatched_from_another(self):
+        cfg = self.ws / 'workspace.yaml'
+        cfg.write_text(re.sub(r'(?m)^storage:.*\n', '', cfg.read_text()) + 'storage: files\n')
+        self.assertEqual(common.storage_of(self.ws), 'files')
+        with mock.patch.object(claims, 'copy_of', lambda ws: 'another-copy'):
+            self.coding(1)
+        for f in common.binding_files():
+            f.unlink()
+        self.listed()
+        self.unchecked(f'session {sid(1)} ran in another copy of the workspace')
+
+    def test_two_starts_under_two_runtime_folders_do_not_send_a_parked_item_from_one_to_the_other(self):
+        with mock.patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': '/one'}):
+            self.coding(1)
+            os.environ['CLAUDE_CONFIG_DIR'] = '/two'
+            self.prompt(2)
+            self.listed((2, 'failed'))
+            self.unchecked(f'session {sid(1)} ran under another runtime folder', '/one')
+
+    def test_a_worker_that_left_the_list_is_never_called_ended_for_another_that_did(self):
+        self.coding(1, 2)
         self.listed((1, 'failed'))
-        with mock.patch.object(claims, 'copy_of', lambda ws: 'another-copy'):
-            for kind, key in (('area', 'app'), ('ports', '4000')):
-                self.assertIsNone(claims.take(self.ws, kind, key, 'W-1', 'run export'))
+        gone = f"session {sid(2)} is no longer in this machine's session list"
+        self.assertNotIn('has ended', self.cmd('state'))
+        self.park(self.refused('cannot be told', gone, without=['has ended']))
+        self.assertIn(gone, self.go())
 
-        def removed(said):
-            files = re.findall(r'sessions/agents/claims/\w+\.json', said)
-            self.assertEqual(len(files), 2)
-            subprocess.run(['git', '-C', str(self.ws), 'rm', '-q', '--', *files], check=True)
-            subprocess.run(['git', '-C', str(self.ws), 'commit', '-q', '-m', 'claims of a machine that is gone', '--', *files], check=True)
-        self.held_until(removed, 'a person removes', 'and commits and shares that')
+    def test_a_worker_of_another_workspace_with_the_same_item_id_holds_nothing_and_is_never_offered_to_be_stopped(self):
+        other, tree = Path(self.tmp.name) / 'other-ws', Path(self.tmp.name) / 'other-tree'
+        for d in (other, tree):
+            d.mkdir()
+        (other / 'workspace.yaml').write_text('team: other\n')
+        self.coding(1)
+        run.bind(tree, other, 'export', 'W-1')
+        common.sitting_workspace(sid(7), other)
+        self.write({'op': 'item', 'item': 'W-1', 'set': {'worker': 'Export-Worker'}})
+        theirs = [self.row(5, 'working', name='w-1 worker brief', cwd=str(other)), self.row(6, 'working', name='export-worker', cwd=str(tree)),
+                  self.row(7, 'dreaming', name='w-1'), self.person(8, name='W-1', cwd=str(other / 'docs'))]
+        self.listed((1, 'failed'), *theirs)
+        self.park(self.refused(f'lists session {sid(1)} as failed', without=['claude stop', *map(sid, (5, 6, 7, 8))]))
+        self.assertNotIn('cannot be told', self.go())
+        self.listed(*theirs, self.row(9, 'working', name='w-1 worker brief', cwd=str(self.ws)))
+        self.refused(f'claude stop {sid(9)}')
 
-    def test_a_session_of_another_copy_holds_the_item_which_is_dispatched_from_there(self):
-        self.go()
-        with mock.patch.object(claims, 'copy_of', lambda ws: 'another-copy'):
-            self.prompt(1)
-            self.to('parked')
-            self.refused_here = mock.patch.object(claims, 'copy_of', lambda ws: 'this-copy')
-            with self.refused_here:
-                self.refused('ran in another copy of the workspace', 'Dispatch the item from there')
-            self.go()
-
-    def test_a_session_of_a_machine_or_runtime_folder_that_is_gone_is_let_go_by_a_person_alone(self):
-        for elsewhere in (mock.patch.object(claims, 'copy_of', lambda ws: 'another-copy'),
-                          mock.patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': '/gone'})):
-            self.go()
-            with elsewhere:
-                self.prompt(1)
-
-            def removed(said):
-                mark = re.search(r'removes (\S+) at their own terminal', said)[1]
-                self.assertFalse(self.session_may(f'rm {mark}'))
-                Path(mark).unlink()
-            self.held_until(removed, f'session {sid(1)} ran')
-
-    def test_a_session_under_another_runtime_folder_is_asked_for_there_and_two_spellings_of_one_folder_match(self):
+    def test_two_spellings_of_one_runtime_folder_match(self):
         home = Path(self.tmp.name).resolve() / 'home'
         (home / '.claude').mkdir(parents=True)
-        (home / 'other').mkdir()
         (home / 'linked').symlink_to(home / '.claude')
-        with mock.patch.object(Path, 'home', lambda: home), mock.patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(home / 'other')}):
-            self.go()
-            self.prompt(1)
-            os.environ['CLAUDE_CONFIG_DIR'] = str(home / '.claude')
-
-            def asked_there(said):
-                os.environ['CLAUDE_CONFIG_DIR'] = re.search(r'`CLAUDE_CONFIG_DIR=([^`]+)`', said)[1]
-            self.held_until(asked_there, 'ran under another runtime folder')
+        with mock.patch.object(Path, 'home', lambda: home), mock.patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(home / '.claude')}):
+            self.coding()
+            self.to('parked')
             for mine, asks in (('.claude', 'linked'), ('linked', None), ('.claude', '')):
                 os.environ['CLAUDE_CONFIG_DIR'] = str(home / mine)
                 self.prompt(1)
