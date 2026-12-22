@@ -6,6 +6,7 @@ docs/decisions.md lists the known ways around each one and the backstop a team k
 tell lets the call through; the boundary that refuses when unsure is git's pre-push hook (prepush.py).
 """
 import fnmatch
+import functools
 import json
 import os
 import re
@@ -963,6 +964,29 @@ SECRET_EXAMPLES = ('.env', '.env.local')
 SETTINGS_EXAMPLES = ('settings.json', 'settings.local.json', '.claude/settings.json', '.claude/settings.local.json',
                      'worker.settings.json')
 WALK_LIMIT = 5000
+UNKNOWN_FOLDER = 'what a search finds in a folder the command works out as it runs (name the folder)'
+TOO_LONG = 'a search on a line with more folders and commands than this check reads (split the line)'
+MOVES = {'cd', 'chdir', 'pushd', 'popd'}
+MOVE = re.compile(r'(?<![\w./-])(?:cd|chdir|pushd|popd)(?![\w./-])')
+SETS_WHERE_CD_GOES = re.compile(r'(?<![$\w{])(?:CDPATH|HOME|OLDPWD|PWD|DIRSTACK)\b')
+RUNS_AGAIN = re.compile(r'(?<![\w./-])(?:for|while|until|select|function)(?![\w./-])|\(\s*\)')
+OPENING = re.compile(r'^(?:[({!]\s*|(?:if|then|elif|else|while|until|do|time)\s+|[\w-]+\s*\(\)\s*)+')
+SEARCHES = re.compile(r'(?<![\w-])(?:[ef]?grep|rg)(?![\w-])')
+FOLDER_LIMIT = 16
+JUDGED_LIMIT = 1000
+# the one line a refusal may be lifted for: every word literal, every option listed, nothing for the shell to work out
+PLAIN = r'[\w./][\w./@+,:-]*'
+GLOB = r'\*?[\w.-]*\w'
+OPTION = rf"""(?:-[EFGHhinrlcovwxsI]+|-[ABCm] ?\d+|--include=(?:{GLOB}|'{GLOB}'|"{GLOB}"|\*\.\{{\w+(?:,\w+)+\}}))"""
+PATTERN = rf"""(?:'[^'\n-][^'\n]*'|"(?!-)(?:[^"$`\\!\n]|\\[^"$`\\\n])+"|{PLAIN})"""
+QUIET_ERRORS = r'(?: +2>(?: ?/dev/null|&1))?'
+SEARCH = rf'[ef]?grep(?: +{OPTION})* +{PATTERN}(?: +(?:{OPTION}|{PLAIN}))*'
+SHORTENS = r'(?:(?:head|tail)(?: -\d+| -[nc] ?\d+)?|wc(?: -[lwcm]+)?|sort(?: -[nrufbh]+)?|uniq(?: -[cdiu]+)?)'
+ONE_SEARCH = re.compile(rf"""(?:cd +(?P<folder>{PLAIN}|'[^'\n-][^'\n]*'|"[^"$`\\!\n-][^"$`\\!\n]*") *&& *)?"""
+                        rf'(?P<search>{SEARCH}){QUIET_ERRORS}(?: *\| *{SHORTENS}{QUIET_ERRORS})*')
+SECRET_NAMES = (*SECRET_EXAMPLES, 'settings.json', 'settings.local.json', 'worker.settings.json',
+                *(f'.env.{end}' for end in ('development', 'dev', 'production', 'prod', 'staging', 'stage', 'test', 'qa', 'uat', 'ci',
+                                            'preview', 'docker', 'backup', 'bak', 'old')))
 
 
 def secret_word(name):
@@ -1100,8 +1124,11 @@ def search_reaches_secret(toks, cwd):
     unrestricted = sum(t.count('u') for t in toks if re.fullmatch(r'-[A-Za-z.]+', t)) + toks.count('--unrestricted')
     hidden = prog != 'rg' or bool({'--hidden', '.'} & opts) or unrestricted >= 2
     paths = args if {'e', 'f', '--regexp', '--file'} & opts else args[1:]
-    for raw in paths or (['.'] if walks else []):
-        path = normal_path(raw, cwd)
+    named = [p for before, p in zip(['', *paths], paths) if not re.match(r'\d*[<>&]', p) and not re.fullmatch(r'\d*[<>&]+', before)]
+    for raw in paths + ([] if named or not walks else ['.']):
+        if cwd is None and walks and hidden and (raw in named or raw == '.') and not raw.startswith('/') and not EXPANDS.search(raw):
+            return True
+        path = normal_path(raw, cwd or '/')
         # a word the shell would still expand is left to the check of the whole text
         if not path or EXPANDS.search(raw) or not os.path.exists(path):
             continue
@@ -1131,6 +1158,7 @@ def substituted_leak(stage, cwd):
     return False
 
 
+@functools.lru_cache(maxsize=None)
 def stage_leak(stage, cwd):
     said, toks = words_of(stage)
     # env is a wrapper too: with no program after it, it is the dump
@@ -1177,12 +1205,13 @@ def glob_takes(glob, rel):
     return (not keep or any(hit(p) for p in keep)) and not any(hit(p[1:]) for p in pats if p.startswith('!'))
 
 
-def secrets_under(top, follow=False, assume_past_limit=True):
+@functools.lru_cache(maxsize=None)
+def secrets_under(top, follow=False, assume_past_limit=True, skip=('.git', 'node_modules')):
     """The secret files a search of top would read, relative to it. ponytail: a bounded walk; a tree past WALK_LIMIT
     folders is judged by the files seen so far, and by the representative names when assume_past_limit."""
     found, seen = [], 0
     for here, dirs, files in os.walk(top, followlinks=follow):
-        dirs[:] = [d for d in dirs if d not in ('.git', 'node_modules')]
+        dirs[:] = [d for d in dirs if d not in skip]
         found += [os.path.relpath(os.path.join(here, f), top) for f in files if secret_path(os.path.join(here, f))]
         seen += 1
         if seen > WALK_LIMIT:
@@ -1220,10 +1249,12 @@ def pipelines(cmd):
         elif ch == '\\':
             cur, i = cur + cmd[i:i + 2], i + 1
         elif ch == '|' and nxt != '|' and not cur.endswith('>'):
-            stages, cur = [*stages, cur], ''
+            stages.append(cur)
+            cur = ''
             i += nxt == '&'
         elif ch in ';\n|' or ch == '&' and not (nxt == '>' or cur.endswith('>')):
-            out, stages, cur = [*out, [*stages, cur]], [], ''
+            out.append([*stages, cur])
+            stages, cur = [], ''
             i += ch == nxt and ch in '&|'
         else:
             cur += ch
@@ -1245,6 +1276,97 @@ def shell_leak(cmd, cwd):
     return next(filter(None, (shell_leak(body, cwd) for body in inner if body != cmd)), None)
 
 
+def moved_to(stage, folders, moved):
+    """(the folders a cd in this stage may lead to, whether it holds one); None stands for a folder the text does not tell."""
+    words = words_of(stage)[0]
+    if {'eval', 'trap'} & set(words):
+        words = ' '.join(words).split()
+    at = next((i for i, w in enumerate(words) if w.lstrip('({') in MOVES), None)
+    if at is None or shellread.ONLY_READS.search(stage) or shellread.COMMIT.search(stage):
+        return [], False
+    names = [re.split('[<>]', w)[0].rstrip(')`') for w in words[at + 1:] if w == '-' or not w.startswith(('-', '+'))]
+    back = '-' in names or words[at].lstrip('({') == 'popd'
+    out = [None] if back and not moved else []
+    for name in [n for n in names if n not in ('', '-')] or ([] if back else ['~']):
+        name = re.sub(r'^(?:~|\$HOME|\$\{HOME\})(?=/|$)', lambda _: os.path.expanduser('~'), name)
+        out += [None] if EXPANDS.search(name) else []
+        for folder in folders:
+            path = os.path.join(folder or '/', name)
+            out += [p for p in (os.path.normpath(path), os.path.realpath(path)) if (folder or name.startswith('/')) and os.path.isdir(p)]
+    return out, True
+
+
+def leak_after_a_move(cmd, folders, judged):
+    """What the line would print from any folder a cd in it may lead to, a subshell's included. It only adds refusals."""
+    folders, moved, lines = list(folders), False, pipelines(cmd.replace('\\\n', ''))
+    astray = [None] if SETS_WHERE_CD_GOES.search(cmd) or os.environ.get('CDPATH') else []
+    for _ in range(2 if RUNS_AGAIN.search(cmd) else 1):
+        for stages in lines:
+            for stage in stages:
+                if MOVE.search(stage) and (stage, len(folders)) not in judged:
+                    judged.add((stage, len(folders)))
+                    to, moves = moved_to(stage, folders, moved)
+                    moved = moved or moves
+                    to += astray if moves else []
+                    folders += [f for f in dict.fromkeys(to) if f not in folders]
+                bare = OPENING.sub('', stage)
+                bare = bare.rstrip(') ') if bare.count(')') > bare.count('(') else bare
+                for folder in folders if len(folders) > 1 else ():
+                    if (bare, folder, stages[-1]) in judged:
+                        continue
+                    judged.add((bare, folder, stages[-1]))
+                    if len(judged) > JUDGED_LIMIT or len(folders) > FOLDER_LIMIT:
+                        return TOO_LONG if SEARCHES.search(cmd) else None
+                    found = stage_leak(bare, folder) if folder else unknown_folder_leak(bare)
+                    if found and not (len(stages) > 1 and safe_sink(stages[-1], folder or '/')):
+                        return found
+    inner = [next(g for g in m.groups() if g is not None) for m in SUBSTITUTION.finditer(cmd)] + [m.group(2) for m in SHELL_C.finditer(cmd)]
+    return next(filter(None, (leak_after_a_move(body, folders, judged) for body in dict.fromkeys(inner) if body != cmd)), None)
+
+
+def unknown_folder_leak(stage):
+    m = ONE_SEARCH.fullmatch(stage)
+    if m and included(shlex.split(m['search'])) and not takes_a_secret(shlex.split(m['search']), SECRET_NAMES):
+        return None
+    return UNKNOWN_FOLDER if search_reaches_secret(words_of(stage)[1], None) else None
+
+
+def included(toks):
+    globs = [t.split('=', 1)[1] for t in toks if t.startswith('--include=')]
+    return [f'*.{end}' for g in globs if '{' in g for end in g[3:-1].split(',')] + [g for g in globs if '{' not in g]
+
+
+def takes_a_secret(toks, names):
+    return any(fnmatch.fnmatchcase(os.path.basename(n).casefold(), g.casefold()) for g in included(toks) for n in names)
+
+
+def one_clean_search(cmd, cwd):
+    """Whether the whole line is one plain search, after one plain cd or limited by --include, that reads no secret file."""
+    m = ONE_SEARCH.fullmatch(cmd.strip(' \n'))
+    if not m or not (m['folder'] or '--include=' in m['search']) or os.environ.get('CDPATH') or os.environ.get('GREP_OPTIONS'):
+        return False
+    here = os.path.realpath(cwd)
+    if m['folder']:
+        to = os.path.join(cwd, shlex.split(m['folder'])[0])
+        here = os.path.realpath(to)
+        # the shell follows `..` by name and grep by the disk: a folder the two read differently is not a plain one
+        if os.path.realpath(os.path.normpath(to)) != here or not os.path.isdir(here) or not os.access(here, os.X_OK):
+            return False
+    toks = shlex.split(m['search'])
+    opts, args = grep_options(toks)
+    if SECRET_FILE.search(m['search']) or takes_a_secret(toks, SECRET_NAMES):
+        return False
+    for path in args[1:] or ['.']:
+        real = os.path.realpath(os.path.join(here, path))
+        if secret_path(real):
+            return False
+        if 'r' in opts and os.path.isdir(real):
+            found = secrets_under(real, skip=())
+            if found and (not included(toks) or takes_a_secret(toks, found)):
+                return False
+    return True
+
+
 def data_bodies_muted(cmd):
     """cmd with the substitution marks taken out of each heredoc body that is data: bash never expands those."""
     data = shellread.heredoc_data(cmd)
@@ -1261,7 +1383,12 @@ def secret_what(tool, given, cwd):
     """What a call would print that holds a secret, or None. Read from the call's text, never from its output."""
     cmd = shell_text(tool, given)
     if cmd:
-        return shell_leak(data_bodies_muted(cmd), cwd)
+        for read in (secrets_under, stage_leak):
+            read.cache_clear()
+        if one_clean_search(cmd, cwd):
+            return None
+        cmd = data_bodies_muted(cmd)
+        return shell_leak(cmd, cwd) or (leak_after_a_move(cmd, [cwd], set()) if MOVE.search(cmd) else None)
     low = tool.lower().rsplit('__', 1)[-1]
     path = normal_path(given.get('file_path') or given.get('path'), cwd) if isinstance(given, dict) else None
     if low in ('read', 'ctx_execute_file') and path and secret_path(path):
@@ -1282,7 +1409,8 @@ def secret_why(data, cwd):
         common.hook_log(ws, {'hook': 'secret-read', 'tool': tool, 'session': data.get('session_id'), 'what': what,
                              'blocked': mode == 'block'})
     return (f'this call would print {what} into the transcript: read one named non-secret key instead (jq \'.<key>\' <file>, '
-            f'grep \'^<NAME>=\' <file>), or pipe it through python3 -B {MASK}') if mode == 'block' else None
+            f'grep \'^<NAME>=\' <file>), or pipe that one command into python3 -B {MASK} as the last stage, with no '
+            '{ } group in front and nothing after') if mode == 'block' else None
 
 
 PENDING = []
