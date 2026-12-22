@@ -78,7 +78,7 @@ flowchart TD
 ## What the workspace holds after setup
 
 ```
-AGENTS.md  CLAUDE.md     the working rules, loaded at every turn
+AGENTS.md  CLAUDE.md     the working rules, loaded at every turn; each change waits for an approver's yes
 workspace.yaml           settings: storage, approvers, gated commands, backstops, caps, hook modes
 constitution.md          the team's own rules, added to the core's; CLAUDE.md imports it, so a session started here has them
 .claude/settings.json    keeps a session from taking instructions from the folders workers write

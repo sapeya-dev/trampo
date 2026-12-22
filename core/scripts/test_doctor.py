@@ -456,6 +456,7 @@ class TeamRules(Case):
         said = self.said({'CLAUDE.md': '@AGENTS.md\n', 'AGENTS.md': 'The team rules are in `constitution.md`.\n'})
         self.assertEqual(len(said), 1, said)
         self.assertIn('Add the line `@constitution.md` at the end of CLAUDE.md', said[0])
+        self.assertIn("with an approver's yes naming CLAUDE.md", said[0])
 
     def test_with_no_claude_md_the_warning_names_both_lines(self):
         said = self.said({'AGENTS.md': 'Rules.\n'})

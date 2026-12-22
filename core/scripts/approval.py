@@ -13,6 +13,7 @@ the subject and the sentences beside it, and the latest message with a verdict d
   approval.py check SUBJECT TEXT   how the gate reads TEXT as a typed answer about SUBJECT: yes, no or none, and the
                                    shortest yes. Run it on any approval line before asking a person to type it.
 """
+import functools
 import hashlib
 import json
 import os
@@ -38,7 +39,9 @@ REPLIES = ('answer', 'note', 'objection')
 
 # The paths that decide what the assistant may do. modes/ is left out: working instructions are edited directly.
 # A directory counts whole, but only as a path component: hooks-old is not hooks.
-CONTROL_FILES = ('workspace.yaml', 'constitution.md', '.trampo/records_check.py', 'memory/shared/grants.md', 'memory/shared/approval-gates.md',
+# what every session loads from the workspace's top; other repositories hold files of these names, so only the top one counts
+INSTRUCTIONS = ('AGENTS.md', 'CLAUDE.md')
+CONTROL_FILES = (*INSTRUCTIONS, 'workspace.yaml', 'constitution.md', '.trampo/records_check.py', 'memory/shared/grants.md', 'memory/shared/approval-gates.md',
                  '.claude/settings.json')
 CONTROL_DIRS = ('slots', 'agents', 'findings', '.claude/hooks', '.claude/agents')
 # each skill is approved under skills/<name>, never the bare name: a skill called notes is not opened by a yes about notes
@@ -62,6 +65,20 @@ def control_label(rel):
             first = rel[len(skills_dir) + 1:].split('/')[0]
             return 'skills/' + (first[:-3] if first.endswith('.md') else first)
     return None
+
+
+@functools.lru_cache(maxsize=8)
+def checkouts(ws):
+    """The workspace and every other checkout of its repository."""
+    listed_by_git = git(ws, 'worktree', 'list', '--porcelain')[1].splitlines()
+    return [os.path.realpath(ws), *(os.path.realpath(line[9:]) for line in listed_by_git if line.startswith('worktree '))]
+
+
+def control_at(ws, path):
+    """The control label of the file at this path, by the folder it is in: a link counts as itself."""
+    folder, name = os.path.split(path)
+    here = os.path.join(os.path.realpath(folder), name).casefold()
+    return next((label for top in checkouts(str(ws)) if (label := control_label(os.path.relpath(here, top.casefold())))), None)
 
 
 def skill_problem(label):
@@ -236,6 +253,28 @@ def verdict(text, key, also=(), action=()):
     return None
 
 
+PATH_IN_TEXT = re.compile(r"""[^\s"'`()\[\]{}<>*,;:]*/[^\s"'`()\[\]{}<>*,;:]*""")
+CONTROL_KEYS = {control_label(p) for p in (*CONTROL_FILES, *(f'{d}/x' for d in CONTROL_DIRS))}
+
+
+def read_yes(ws, text, key, also=(), action=()):
+    """verdict(), but a path that leads to another file is no yes to the control file of its name."""
+    said = verdict(text, key, also, action)
+    if said != 'yes' or not (key in CONTROL_KEYS or key.startswith('skills/')):
+        return said
+
+    def own(m):
+        word = re.split('[#\u2026\u2014\u2019\u201d]', m[0].lstrip('@\u201c\u2018'))[0].rstrip('.!?')
+        path = os.path.join(ws, os.path.expanduser(word))
+        return m[0] if word.casefold().startswith(key.casefold()) or control_at(ws, path + 'x' * path.endswith('/')) == key else '_'
+    # the workspace's own path is read first: a space in it would cut it in two
+    tops, home = {str(ws), *checkouts(str(ws))}, os.path.expanduser('~')
+    tops |= {'~' + top[len(h):] for top in tops for h in (home, os.path.realpath(home)) if top.startswith(h + '/')}
+    spelled = '|'.join(re.escape(top).replace('\\ ', r'\\?\ ') for top in tops)
+    text = re.sub(rf"""(?<![^\s"'`(\[<*:,;@\u201c\u2018])(?:{spelled})/""", './', text, flags=re.I)
+    return said if verdict(PATH_IN_TEXT.sub(own, text), key, also, action) == 'yes' else None
+
+
 def said_by_person(transcript):
     """Every message the runtime marks as a person's, once each; `turn` counts the ones sent between turns before it."""
     out, seen, turn = [], set(), 0
@@ -373,7 +412,7 @@ def decide(ws, key, transcript, text='', cfg=None, also=(), since=0, action=(), 
     approvers = listed(cfg if cfg is not None else approved_config(ws), 'approvers')
     me = common.identity(ws)
     mine = any(same(me, a) for a in approvers)
-    read = [(t, verdict(t['text'], key, (also if t['turn'] >= since else ()) or ((key,) if t['midturn'] else ()), action))
+    read = [(t, read_yes(ws, t['text'], key, (also if t['turn'] >= since else ()) or ((key,) if t['midturn'] else ()), action))
             for t in said_by_person(transcript)]
     unnamed = [t for t, v in read if t['midturn'] and v == 'yes' and verdict(t['text'], key, (), action) != 'yes']
     read = [(t, v) for t, v in read if t not in unnamed]
@@ -603,7 +642,7 @@ def proof_problem(ws, e, approvers, strict=True, transcripts=None):
                 f'{project_dirs(ws, transcripts)[0]})') if strict else None
     for t in (t for text in texts for t in said_by_person(text)):
         if t['sitting'] == sitting and sha(t['text']) == digest and e.get('msg_at', None if strict else t['stamp']) == t['stamp'] \
-                and verdict(t['text'], str(e.get('key') or '')) == 'yes':
+                and read_yes(ws, t['text'], str(e.get('key') or '')) == 'yes':
             return None
     return 'no message a person typed in that sitting matches the text and time in the approve line, so it is not a typed message'
 
@@ -639,17 +678,24 @@ def control_approval(ws, sid, rel, approval):
     return {'approval': approval, 'approval_sha': sha(text)}
 
 
+# the last version whose journal took the instruction files with no proposal
+LAST_WITHOUT = [0, 12, 0]
+
+
 def unapproved_control_writes(ws, events):
     """Journal lines that wrote a control file with no approval behind them: a ledger line someone wrote by hand, or an
     approve line the hook did not write."""
     approvers = listed(approved_config(ws), 'approvers')
     said = {(e.get('proposal'), e.get('text_sha')) for e in events if e.get('ev') == 'approve' and by_approver(e, approvers)
             and proof_problem(ws, e, approvers, strict=False) is None}
+    before = {e.get('sid') for e in events if e.get('ev') == 'start'
+              and [] < [int(n) for n in re.findall(r'\d+', str(e.get('core_version') or ''))] <= LAST_WITHOUT}
     return [f"{shown(e.get('path'), 120)} was written at {shown(e.get('ts'), 30)} with no approved proposal behind it, or one whose "
             'approve line is not tied to a typed message. It is a control file: a person reads the change and either restores '
             'the file or approves a proposal for it'
             for e in events if e.get('ev') in ('write', 'remove') and is_control(str(e.get('path', '')))
-            and (e.get('approval'), e.get('approval_sha')) not in said]
+            and (e.get('approval'), e.get('approval_sha')) not in said
+            and not (e.get('sid') in before and control_label(e.get('path')) in INSTRUCTIONS)]
 
 
 def shortest_yes(key):
@@ -660,7 +706,7 @@ def shortest_yes(key):
 
 def check(key, text):
     """(exit status, what to print) for `approval.py check`: 0 yes, 1 no or none."""
-    said = verdict(text, key)
+    said = read_yes(os.getcwd(), text, key)
     tail = f'. The shortest yes: "{shortest_yes(key)}", typed on its own line with nothing after it.'
     if said == 'yes':
         return 0, f'yes: the gate reads this as agreeing to {key}'
