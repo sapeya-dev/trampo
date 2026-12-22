@@ -612,8 +612,17 @@ def append(ws, sid, event, ts=None):
     return event
 
 
+# the checks already logged for a call the gate reads twice, or None
+LOGGED = None
+
+
 def hook_log(ws, row):
     """One line per hook decision, so a check's hit rate can be read before, and after, it is allowed to block."""
+    if LOGGED is not None:
+        check = (row.get('hook'), row.get('skipped'))
+        if check in LOGGED:
+            return
+        LOGGED.add(check)
     try:
         state_dir(ws).mkdir(parents=True, exist_ok=True)
         with (state_dir(ws) / 'hook-log.jsonl').open('a', encoding='utf-8') as fh:

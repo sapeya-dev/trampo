@@ -23,6 +23,17 @@ RUNS_INSIDE = re.compile(r'\$\(|`|--pre\b|--open-files-in-pager|\s-O')
 SEARCH = re.compile(r'^\s*(?:\w+=\S*\s+)*(?:\S*/)?(?:grep|egrep|fgrep|rg|git\s+(?:grep|log))\b')
 
 
+CONTINUED = re.compile(r'(?<!\\)((?:\\\\)*)\\\n')
+# what can make bash keep two lines apart that joined() joins
+CONFUSES = re.compile(r'[\'"#`$]|<<|[^\S \t\n]')
+
+
+def joined(text):
+    """The text with each line that ends in an odd number of backslashes joined to the next. It knows no quotes, comments
+    or heredocs, so it is exact only when CONFUSES finds nothing in it."""
+    return CONTINUED.sub(r'\1', text)
+
+
 def quoted(text, backticks=True):
     """([whether each character is quoted or escaped], whether the text ends inside a quote), by bash's rules: a backslash
     outside single quotes takes the next character, '...' takes everything to the next ', $'...' and "..." let a
@@ -598,7 +609,7 @@ DOUBLE_RUN = re.compile(r'[^"`$\\]+')
 PLAIN_PARAMETER = re.compile(r'''\$\{[^{}'"`$\\\n]*\}''')
 REDIRECT = re.compile(r'&>>?|<<<|[<>]+[|&]?')
 DESCRIPTOR = re.compile(r'\d+|\{\w+\}')
-HEREDOC_OPENER = re.compile(r'''<(?:\\\n)*<(?!(?:\\\n)*[<>])(?:\\\n)*(-?)(?:[ \t]|\\\n)*((?:\\.|\$'(?:[^'\\]|\\.)*'|'[^']*'|\$?"(?:[^"\\]|\\.)*"|[^\s;&|<>()'"\\`])+)''', re.S)
+HEREDOC_OPENER = re.compile(r'''<<(?![<>])(-?)[ \t]*((?:\\.|\$'(?:[^'\\]|\\.)*'|'[^']*'|\$?"(?:[^"\\]|\\.)*"|[^\s;&|<>()'"\\`])+)''', re.S)
 QUOTED_PIECE = re.compile(r'''\\\n|\\(.)|\$'((?:[^'\\]|\\.)*)'|'([^']*)'|\$?"((?:[^"\\]|\\.)*)"''', re.S)
 STDOUT_TO = re.compile(r'&>>?|>[>|&]?')
 
@@ -635,7 +646,7 @@ class Opener:
 
     def __init__(self, text, start, end, delimiter):
         self.text, self.start, self.end, self.delimiter = text, start, end, delimiter
-        self.quote = next((c for c in text[start:end].replace('\\\n', '') if c in '\'"\\'), '')
+        self.quote = next((c for c in text[start:end] if c in '\'"\\'), '')
 
     @property
     def before(self):
@@ -662,21 +673,18 @@ class Endings:
         return found[n] if n < len(found) else None
 
     def lines(self, tabs, expanded):
-        out, start, at, said = {}, 0, 0, ''
+        out, at, continued = {}, 0, False
         for line in self.text.split('\n'):
+            if not continued:
+                out.setdefault(line.lstrip('\t') if tabs else line, []).append((at, at + len(line)))
+            continued = expanded and (len(line) - len(line.rstrip('\\'))) % 2 == 1
             at += len(line) + 1
-            if expanded and (len(line) - len(line.rstrip('\\'))) % 2 == 1:
-                said += line[:-1]
-                continue
-            said += line
-            out.setdefault(said.lstrip('\t') if tabs else said, []).append((start, at - 1))
-            start, said = at, ''
         return out
 
 
 def read_shell(text):
-    """(its commands, its heredocs as (opener, body start, body end, end of the closing line), what joined() cuts as (start, end))."""
-    out, heredocs, cuts, outer, waiting, endings = [], [], [], [], deque(), Endings(text)
+    """(its commands, its heredocs as (opener, where the body starts and ends, where the closing line ends)), by bash's rules."""
+    out, heredocs, outer, waiting, endings = [], [], [], deque(), Endings(text)
     toks, word, start, to_file, sums = Command(), None, 0, None, False
     in_body = in_double = isinstance(text, Expanded)
     limit, i = len(text), 0
@@ -729,9 +737,7 @@ def read_shell(text):
             continue
         ch, two = text[i], text[i:i + 2]
         if ch == '\\':
-            if two == '\\\n':
-                cuts.append((i, i + 2))
-            else:
+            if two != '\\\n':
                 add(two if in_double and two[1:] not in ('"', '`', '$', '\\') else two[1:])
             i += 2
         elif ch == '"' and not in_body:
@@ -775,7 +781,6 @@ def read_shell(text):
                 word = None
             end_word()
             if opener:
-                cuts += [(i + m.start(), i + m.end()) for m in QUOTED_PIECE.finditer(run.group(0)) if m.group(0) == '\\\n']
                 waiting.append((Opener(text, start if described else i, run.end(), unquoted_word(opener.group(2))), bool(opener.group(1))))
             else:
                 stdout = STDOUT_TO.fullmatch(run.group(0)) and (not described or joined == '1')
@@ -799,7 +804,6 @@ def read_shell(text):
             if closing and closing[0] < limit:
                 if limit == len(text):
                     heredocs.append((opener, i + 1, *closing))
-                cuts += [(n, n + 2) for n in range(closing[0], closing[1] - 1) if text[n:n + 2] == '\\\n']
                 if opener.quote:
                     i = closing[1]
                 else:
@@ -816,9 +820,7 @@ def read_shell(text):
             i = run.end()
         elif ch == '#' and word is None:
             end = text.find('\n', i, limit)
-            end = limit if end < 0 else end
-            cuts.append((i + len(text[i:end].rstrip('\\')), end))
-            i = end
+            i = limit if end < 0 else end
         else:
             run = PLAIN_PARAMETER.match(text, i, limit) or BARE_RUN.match(text, i, limit)
             if two != '$"':
@@ -826,23 +828,7 @@ def read_shell(text):
             i = run.end() if run else i + 1
     if not in_body:
         end_command()
-    return out, heredocs, cuts
-
-
-# where read_shell may lose track of the quotes, so a # it calls quoted may start a comment
-MISREAD = re.compile(r'\bcase\b|[^\S \t\n]')
-
-
-def joined(text):
-    """The text with each line that bash continues joined to the next, and no backslash left at the end of a comment."""
-    if '\\\n' not in text:
-        return text
-    out, at, unsure = [], 0, MISREAD.search(text)
-    for start, end in sorted(read_shell(text)[2]):
-        if not (unsure and '#' in text[text.rfind('\n', 0, start) + 1:start]):
-            out.append(text[at:start])
-            at = end
-    return ''.join([*out, text[at:]])
+    return out, heredocs
 
 
 def commands(text):

@@ -134,20 +134,22 @@ def where(deadline, ws, repo):
     return 'own' if os.path.realpath(top) == os.path.realpath(ws) else 'repo'
 
 
-def run(ws, subject, cmd, cwd, deadline=None, mode='log'):
-    """Write what each push in `cmd` earns to the card's push log. Returns the refusals, which are empty unless `mode` is
+def run(ws, subject, cmds, cwd, deadline=None, mode='log'):
+    """Write what each push in `cmds`, the forms one command is read in, earns to the card's push log. Returns the refusals, which are empty unless `mode` is
     block (`push-proof`) or `card-check` is block and the card check is not PASS. Nothing in it raises."""
     rel = f'sessions/{subject}/push-log.md'
     deadline = time.monotonic() + BUDGET if deadline is None else deadline
     refused = []
     if common.path_problem(ws, rel):
         return refused
-    try:
-        found = pushes(cmd, cwd)
-    except Unread as e:
-        found = [(None, None, Unread(str(e)))]
-    except Exception as e:
-        found = [(None, None, Unread(type(e).__name__))]
+    found, said = {}, set()
+    for cmd in cmds:
+        try:
+            read = pushes(cmd, cwd)
+        except Exception as e:
+            read = [(None, None, Unread(str(e) if isinstance(e, Unread) else type(e).__name__))]
+        found.update((repr(push), push) for push in read)
+    found = list(found.values())
     card = common.hook_mode(ws, 'card-check', 'log')
     problem = card_check.refusal(ws, subject) if card != 'off' and found else None
     for repo, remote, specs in found:
@@ -169,13 +171,16 @@ def run(ws, subject, cmd, cwd, deadline=None, mode='log'):
                 text.append(f'Pushed with no check read: {e if isinstance(e, Unread) else type(e).__name__}.')
         for t in text:
             f = Path(ws) / rel
+            if t in said:
+                continue
+            said.add(t)
             if once(t) and f.is_file() and t in f.read_text(encoding='utf-8').splitlines():
                 continue
             f.parent.mkdir(parents=True, exist_ok=True)
             with f.open('a', encoding='utf-8') as fh:
                 fh.write(t + '\n')
             common.hook_log(ws, {'hook': 'push-check', 'subject': subject, 'what': t[:200]})
-    return refused
+    return list(dict.fromkeys(refused))
 
 
 def proof(ws, subject, sha):
