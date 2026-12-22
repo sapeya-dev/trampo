@@ -520,7 +520,7 @@ def message(ws, args):
                                   capture_output=True, text=True).stdout.strip() if not replay else ''
             if not replay and body:
                 sid, kind = here
-                kind = kind or next((e.get('kind') for e in common.session_events(ws, sid) if e.get('kind')), '')
+                kind = kind or common.ledger_kind(common.session_events(ws, sid)) or ''
                 subprocess.run(['git', 'interpret-trailers', '--in-place', '--if-exists', 'doNothing', '--trailer',
                                 f'Session: {sid} {kind}'.strip(), args[0]], capture_output=True)
     except Exception:

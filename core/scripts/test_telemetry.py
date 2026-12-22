@@ -175,6 +175,17 @@ class Preview(Case):
         self.assertFalse(any('preview' in w for w in doctor.check(self.ws)[1]))
 
 
+class Kinds(Case):
+    def test_a_run_counts_as_a_run_in_a_week_that_opens_with_its_reviewers_spawn(self):
+        at = lambda ts, **e: common.append(self.ws, 'r1', e, ts=ts)
+        at('2026-01-05T09:00:00Z', ev='start', kind='run', subject='billing')
+        at('2026-02-03T09:00:00Z', ev='spawn', kind='review', worker='h1')
+        at('2026-02-04T09:00:00Z', ev='end', kind='run', outcome='done')
+        got = telemetry.counts(self.ws, *telemetry.week(datetime(2026, 2, 10, tzinfo=timezone.utc).timestamp())[1:])
+        self.assertEqual(got['trampo.sessions'], {(('kind', 'run'),): 1})
+        self.assertEqual(got['trampo.outcomes'], {(('kind', 'run'), ('outcome', 'done')): 1})
+
+
 class AllowList(Case):
     def test_a_ledger_full_of_names_sends_only_counts(self):
         ledger(self.ws)

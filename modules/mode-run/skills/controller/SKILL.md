@@ -11,4 +11,12 @@ Run `state` each tick and after each wake: a worker that dies writes no event an
 
 You never implement, and your workers write no outward state: `run.py publish <item>` shares, deploys under the test environment's lock, posts a proof that ends with `Status: final` and asks, from the files the worker left. It says what it posts and where first, and names a proof it did not post, or one older than the newest shared commit, which moves no item to Ready. Production reads follow the rule in `AGENTS.md`: the redacting monitoring slot only, from this session or its read-only helper, never from a worker. Briefs come from `${CLAUDE_PLUGIN_ROOT}/modules/mode-run/templates/brief.md`; the plan from `templates/plan.md`; run-only overrides from `templates/run-rules.md`.
 
+When `run.py confirm <item>` prints that no review by another session is on record at the head, say so to the person, also when it passes: no open findings then means nobody looked. `run: review_required: true` in `workspace.yaml` makes it refuse instead. A fresh helper of yours that reviewed the change opens and closes no ledger. Once it has reported, record its review in the run's own, with the sid `open` printed and the review as the run's ledger names it:
+
+`python3 ${CLAUDE_PLUGIN_ROOT}/core/scripts/event.py emit --ws . --sid <the run's sid> --kind review --ev spawn --worker <the helper's id> --outcome done --refs <review>,<the full head commit the helper reported>`
+
+Type the head the helper read, never the newest one. Recording a review does not say that it was clean: open findings are a separate check of `confirm`.
+
+Never close the run's ledger to record a review. A review by the worker or a helper of it does not count, and neither does one recorded in the item's own ledger. A person can review in a session of their own through the `review` skill.
+
 Every turn of yours ends with a "Needs you" block, the decisions you wait on or "Needs you: nothing"; the Stop hook sends a turn without one back once.
