@@ -6305,8 +6305,7 @@ class VerifierRules(unittest.TestCase):
         self.assertFalse(self.dropped('intended', quote='nearby hunk words are these', line=19)[0])
 
     def test_a_finding_in_no_known_lens_is_kept_as_general_and_counted_and_only_a_non_dict_is_set_aside(self):
-        kept, said = self.verify(self.found(lens='failure-path'), self.found(line=13, lens=None),
-                                 self.found(line=14, category='security', lens=None))
+        kept, said = self.verify(self.found(lens='failure-path'), self.found(lens=None), self.found(category='security', lens=None))
         self.assertEqual([f['lens'] for f in kept], ['general', 'general', 'security'])
         self.assertIn('3 findings named no known lens', ' '.join(said))
         kept, _ = review_agent.verified([self.found(), 'text'], self.DIFF, [], self.MARKS)
