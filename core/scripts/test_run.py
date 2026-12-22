@@ -2,6 +2,8 @@
 """An epic run: the plan from the tracker's own links, one writer for the run's three files, a dispatch that
 refuses a worker the run is not ready for, and the checks that follow a worker into its worktree."""
 import contextlib
+import errno
+import fcntl
 import io
 import itertools
 import json
@@ -9,6 +11,7 @@ import shutil
 import os
 import random
 import re
+import resource
 import shlex
 import subprocess
 import sys
@@ -100,6 +103,42 @@ class Case(unittest.TestCase):
         f = Path(self.tmp.name) / 'brief.md'
         f.write_text(text)
         return str(f)
+
+
+@contextlib.contextmanager
+def broken(ws, what):
+    """One thing `record_spawns` needs, out of order for the time of the block."""
+    state, ledger = common.state_dir(ws), ws / 'telemetry/events/lead.jsonl'
+    if what in ('the state folder is read-only', 'the ledger is read-only'):
+        f, mode = (state, 0o500) if 'folder' in what else (ledger, 0o400)
+        (state / 'spawns.lock').unlink(missing_ok=True)
+        was = f.stat().st_mode
+        f.chmod(mode)
+        try:
+            yield
+        finally:
+            f.chmod(was)
+    elif what == 'the disk is full in the middle of the line':
+        soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (ledger.stat().st_size + 20, hard))
+        try:
+            yield
+        finally:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+    elif what == 'another call holds the lock':
+        with (state / 'spawns.lock').open('a') as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            yield
+    else:
+        target, name, error = {'the file system has no locks': (fcntl, 'flock', OSError(errno.ENOTSUP, 'no locks here')),
+                               'the ledger is refused': (event, 'append', SystemExit('reached through a link')),
+                               'a fault nobody listed': (event, 'replies', RuntimeError('odd'))}[what]
+        with mock.patch.object(target, name, side_effect=error):
+            yield
+
+
+BROKEN = ('the state folder is read-only', 'the ledger is read-only', 'the disk is full in the middle of the line',
+          'another call holds the lock', 'the file system has no locks', 'the ledger is refused', 'a fault nobody listed')
 
 
 class Plan(Case):
@@ -195,6 +234,15 @@ class Records(Case):
         self.write({'op': 'move', 'item': 'W-1', 'to': 'Done', 'why': 'a person merged and released it'})
         self.assertIn('already agrees', self.cmd('follow'))
         self.assertEqual(self.slot('tracker', 'read', 'W-1')[0]['state'], 'in review')
+
+
+class Texts(unittest.TestCase):
+    def test_the_skill_and_the_brief_name_the_default_dispatch_uses_for_every_helper(self):
+        model, effort = run.worker_model({})
+        for rel in ('skills/controller/SKILL.md', 'templates/brief.md'):
+            text = ' '.join((HERE.parent.parent / 'modules/mode-run' / rel).read_text().split())
+            self.assertIn(f'model `{model}` and effort `{effort}`', text, rel)
+            self.assertIn('`run:` in `workspace.yaml`', text, rel)
 
 
 class DispatchWorld(Case):
@@ -673,6 +721,77 @@ class StartFolder(DispatchWorld):
         self.assertEqual(self.gate(command), '')
 
 
+class ModelAndEffort(DispatchWorld):
+    """What a worker is started on: the team's `run: model` and `effort`, or Opus at medium."""
+    PLAIN = '--model opus --effort medium --permission-mode'
+    REFUSED = {'an unknown effort': ('  effort: heroic\n', 'low, medium, high, xhigh, max'),
+               'an effort in capitals': ('  effort: Medium\n', 'low, medium, high, xhigh, max'),
+               'an empty effort': ('  effort:\n', 'low, medium, high, xhigh, max'),
+               'a number': ('  effort: 3\n', 'low, medium, high, xhigh, max'),
+               'a list': ('  effort:\n    - high\n', 'low, medium, high, xhigh, max'),
+               'an empty model': ('  model:\n', 'fable, opus, sonnet, haiku'),
+               'an empty model in quotes': ("  model: ''\n", 'fable, opus, sonnet, haiku'),
+               'a model number': ('  model: 5\n', 'fable, opus, sonnet, haiku'),
+               'a model list': ('  model:\n    - opus\n', 'fable, opus, sonnet, haiku'),
+               'a misspelled alias': ('  model: opuss\n', 'fable, opus, sonnet, haiku'),
+               'the account default': ('  model: default\n', 'fable, opus, sonnet, haiku'),
+               'a space': ('  model: claude-opus-5-6 --bare\n', 'fable, opus, sonnet, haiku'),
+               'a semicolon': ('  effort: high; touch x\n', 'low, medium, high, xhigh, max'),
+               'a quote': ("  model: claude-o'pus\n", 'fable, opus, sonnet, haiku'),
+               'a substitution': ('  model: claude-$(touch x)\n', 'fable, opus, sonnet, haiku'),
+               'a leading dash': ('  model: -claude-opus-5-6\n', 'fable, opus, sonnet, haiku'),
+               'a list for the block': ('  - model: opus\n', 'run: is not a block'),
+               'a word for the block': (None, 'run: is not a block')}
+    TAKEN = {'no block': ('', PLAIN), 'an empty block': ('run:\n', PLAIN), 'no keys': ('run:\n  pool: 3\n', PLAIN), 'empty braces': ('run: {}\n', PLAIN), 'a null': ('run: null\n', PLAIN),
+             'an effort only': ('run:\n  effort: high\n', '--model opus --effort high '),
+             'a model only': ('run:\n  model: sonnet\n', '--model sonnet --effort medium '),
+             'both': ('run:\n  model: fable\n  effort: "max"\n', '--model fable --effort max '),
+             'a full name': ('run:\n  model: claude-opus-5-6\n', '--model claude-opus-5-6 --effort medium '),
+             'a provider name': ('run:\n  model: us.anthropic.claude-opus-5-6-v1:0\n', '--model us.anthropic.claude-opus-5-6-v1:0 '),
+             'a long context': ('run:\n  model: opus[1m]\n', "--model 'opus[1m]' --effort medium ")}
+
+    def setUp(self):
+        super().setUp()
+        self.ready()
+        self.cfg = self.ws / 'workspace.yaml'
+        self.base = self.cfg.read_text()
+
+    def gate(self, command):
+        return hooks.gate_why({'tool_name': 'Bash', 'tool_input': {'command': command}, 'cwd': str(self.ws), 'session_id': 'c1'}) or ''
+
+    def test_every_valid_setting_is_in_the_line_and_the_line_passes_the_start_check(self):
+        for name, (block, want) in self.TAKEN.items():
+            with self.subTest(name):
+                self.cfg.write_text(self.base + block)
+                command = self.go()
+                self.assertIn(f' {want}', command)
+                self.assertEqual(self.gate(command), '')
+
+    def test_a_setting_that_is_not_valid_starts_nothing_and_names_the_valid_words(self):
+        for name, (lines, said) in self.REFUSED.items():
+            with self.subTest(name):
+                self.cfg.write_text(self.base + ('run: opus\n' if lines is None else 'run:\n' + lines))
+                self.assertIn(said, self.go(status=1))
+                self.assertIsNone(run.last_dispatch(self.ws, 'W-1'))
+                self.assertTrue(any(said in f for f in doctor.check(self.ws)[0]))
+
+    def test_an_item_keeps_the_line_it_was_dispatched_with_when_the_setting_changes(self):
+        command = self.go()
+        for block in ('run:\n  model: sonnet\n  effort: high\n', 'run:\n  effort: heroic\n'):
+            self.cfg.write_text(self.base + block)
+            self.assertEqual(self.gate(command), '')
+            self.assertIn('dispatch` printed', self.gate(command.replace('--effort medium', '--effort high')))
+        self.assertIn('dispatch` printed', self.gate(command.replace('--model opus --effort medium ', '')))
+
+    def test_an_item_dispatched_before_the_upgrade_starts_with_its_own_line_only(self):
+        command = self.go()
+        binding = next(f for f in common.binding_files() if (common.read_binding(f) or {}).get('workspace') == str(self.ws.resolve()))
+        old = {k: v for k, v in json.loads(binding.read_text()).items() if k not in ('model', 'effort')}
+        binding.write_text(json.dumps(old))
+        self.assertIn('dispatch` printed', self.gate(command))
+        self.assertEqual(self.gate(command.replace('--model opus --effort medium ', '')), '')
+
+
 class OddPath(DispatchWorld):
     folder = "the team's $HOME (1) "
 
@@ -838,6 +957,9 @@ def sid(n):
     return f'{n:08x}-0000-4000-8000-0000000000a1'
 
 
+OPUS = 'claude-opus-5-6'
+
+
 class DeadWorker(DispatchWorld):
     """An item whose worker is gone is given a new one, and one whose worker may still run never is."""
 
@@ -906,6 +1028,142 @@ class DeadWorker(DispatchWorld):
         r = subprocess.run(command, shell=True, capture_output=True, text=True, cwd=self.tmp.name)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(run.Run(self.ws, 'export').phases()['W-1'], 'parked')
+
+    def says(self, n, *replies, **more):
+        """The transcript of session n as the runtime writes it: one assistant line per (model, effort)."""
+        f = Path(self.tmp.name) / f'{sid(n)}.jsonl'
+        f.write_text(''.join(json.dumps({'type': 'assistant', **({'effort': effort} if effort else {}), **more,
+                                         'message': {'id': f'm{i}', 'model': model}}) + '\n' for i, (model, effort) in enumerate(replies)))
+        common.pin_transcript(sid(n), str(f))
+
+    def spawns(self):
+        return [(e['subject'], e['worker'], e['model'], e['effort'], e.get('note')) for e in common.load_events(self.ws)[0] if e['ev'] == 'spawn']
+
+    def test_a_worker_that_ended_gets_one_spawn_line_with_what_it_really_used(self):
+        common.append(self.ws, 'lead', {'kind': 'run', 'ev': 'start', 'subject': 'export'})
+        self.coding(1)
+        self.listed((1, 'busy'))
+        self.says(1, (OPUS, 'high'))
+        self.cmd('state')
+        self.assertEqual(self.spawns(), [])
+        self.listed((1, 'done'))
+        self.assertIn(f'W-1: worker {sid(1)} ran on {OPUS} at high', self.cmd('state'))
+        self.assertEqual(self.spawns(), [('W-1', sid(1), OPUS, 'high', None)])
+        self.says(1, ('claude-sonnet-5-6', 'low'))
+        self.prompt(1)
+        self.cmd('state', 'W-1')
+        self.assertEqual(len(self.spawns()), 1)
+        self.prompt(2)
+        self.says(2, (OPUS, 'medium'))
+        self.listed((1, 'done'), (2, 'stopped'))
+        self.cmd('state')
+        self.assertEqual([s[1] for s in self.spawns()], [sid(1), sid(2)])
+        line = [e for e in common.load_events(self.ws)[0] if e['ev'] == 'spawn'][0]
+        self.assertEqual((line['sid'], line['kind'], line['bound'], 'outcome' in line), ('lead', 'run', '', False))
+        self.assertEqual(common.ledger_kind(common.session_events(self.ws, 'lead')), 'run')
+
+    def test_what_a_transcript_does_not_say_is_unknown_and_never_the_value_asked_for(self):
+        common.append(self.ws, 'lead', {'kind': 'run', 'ev': 'start', 'subject': 'export'})
+        self.coding(1, 2, 3, 4, 5)
+        self.says(1, (OPUS, None))
+        self.says(2, ('<synthetic>', None))
+        self.says(3, (OPUS, 'medium'), isSidechain=True)
+        self.says(4, ('x; rm', 'heroic'))
+        self.listed(*((n, 'done') for n in range(1, 6)))
+        self.cmd('state')
+        self.assertEqual({s[1]: s[2:4] for s in self.spawns()}, {
+            sid(1): (OPUS, 'unknown'), **{sid(n): ('unknown', 'unknown') for n in (2, 3, 4, 5)}})
+
+    def test_a_change_in_the_middle_is_in_the_note_and_the_fields_say_what_most_replies_used(self):
+        common.append(self.ws, 'lead', {'kind': 'run', 'ev': 'start', 'subject': 'export'})
+        self.coding(1)
+        self.says(1, ('claude-opus-5-5', 'medium'), (OPUS, 'medium'), (OPUS, 'medium'), (OPUS, 'high'))
+        self.listed((1, 'done'))
+        self.cmd('state')
+        self.assertEqual(self.spawns(), [('W-1', sid(1), OPUS, 'medium', f'also claude-opus-5-5 at medium, {OPUS} at high')])
+
+    def test_nothing_is_written_while_it_cannot_be_told_that_a_worker_ended(self):
+        self.coding(1)
+        self.says(1, (OPUS, 'medium'))
+        self.listed((1, 'done'))
+        self.assertIn('no ledger is open for the run', self.cmd('state'))
+        common.append(self.ws, 'lead', {'kind': 'run', 'ev': 'start', 'subject': 'export'})
+        self.rows = None
+        self.cmd('state')
+        self.listed(self.row(1, 'done', pid=7))
+        self.cmd('state')
+        self.says(1)
+        self.listed()
+        self.cmd('state')
+        with mock.patch.dict(os.environ, {run.WORKER_ENV: 'W-1'}):
+            self.listed((1, 'done'))
+            self.cmd('state')
+        self.assertEqual(self.spawns(), [])
+
+    def test_a_recording_that_fails_adds_one_line_to_state_and_the_next_one_records_it(self):
+        common.append(self.ws, 'lead', {'kind': 'run', 'ev': 'start', 'subject': 'export'})
+        self.coding(1)
+        self.says(1, (OPUS, 'medium'))
+        self.listed((1, 'done'))
+        with mock.patch.object(run, 'record_spawns', return_value=[]):
+            plain = self.cmd('state').splitlines()
+        ledger = self.ws / 'telemetry/events/lead.jsonl'
+        before = ledger.read_bytes()
+        for what in BROKEN:
+            with self.subTest(what):
+                with broken(self.ws, what):
+                    said = self.cmd('state').splitlines()
+                self.assertEqual([l for l in said if 'is not recorded now' not in l], plain)
+                self.assertEqual(len(said), len(plain) + 1)
+                self.assertEqual(ledger.read_bytes(), before)
+                self.cmd('state')
+                self.assertEqual(self.spawns(), [('W-1', sid(1), OPUS, 'medium', None)])
+                ledger.write_bytes(before)
+
+    def test_a_transcript_that_cannot_be_read_whole_costs_only_what_it_does_not_say(self):
+        common.append(self.ws, 'lead', {'kind': 'run', 'ev': 'start', 'subject': 'export'})
+        self.coding(*range(1, 7))
+        for n in range(1, 7):
+            self.says(n, (OPUS, 'medium'))
+        f = lambda n: Path(self.tmp.name) / f'{sid(n)}.jsonl'
+        good = f(1).read_text()
+        f(1).unlink()
+        f(2).unlink()
+        f(2).mkdir()
+        f(3).write_text(good + good[:40])
+        f(4).write_text('[' * 200000 + '\n' + good)
+        f(5).write_text(json.dumps({'type': 'user', 'text': 'x' * 20_000_000}) + '\n' + good)
+        self.listed(*((n, 'done') for n in range(1, 7)))
+        self.cmd('state')
+        self.assertEqual({s[1]: s[2:4] for s in self.spawns()}, {
+            **{sid(n): ('unknown', 'unknown') for n in (1, 2)}, **{sid(n): (OPUS, 'medium') for n in (3, 4, 5, 6)}})
+
+    def test_a_session_marked_for_two_items_gets_one_line_for_each(self):
+        common.append(self.ws, 'lead', {'kind': 'run', 'ev': 'start', 'subject': 'export'})
+        self.coding(1)
+        common.write_record(self.mark(1, 'W-2'), self.mark(1).read_text())
+        self.says(1, (OPUS, 'medium'))
+        self.listed((1, 'done'))
+        self.cmd('state')
+        self.cmd('state')
+        self.assertEqual(self.spawns(), [(i, sid(1), OPUS, 'medium', None) for i in ('W-1', 'W-2')])
+
+    def test_a_line_written_by_hand_does_not_stand_for_the_recorded_one(self):
+        common.append(self.ws, 'lead', {'kind': 'run', 'ev': 'start', 'subject': 'export'})
+        self.coding(1)
+        self.says(1, (OPUS, 'medium'))
+        self.listed((1, 'done'))
+        event.emit(self.ws, event.emit_args(sid='lead', kind='run', ev='spawn', subject='W-1', worker=sid(1), model='opus', effort='low'))
+        self.cmd('state')
+        self.assertEqual([s[2:4] for s in self.spawns()], [('opus', 'low'), (OPUS, 'medium')])
+
+    def test_a_worker_no_longer_listed_is_recorded_from_its_transcript(self):
+        common.append(self.ws, 'lead', {'kind': 'run', 'ev': 'start', 'subject': 'export'})
+        self.coding(1)
+        self.says(1, (OPUS, 'medium'))
+        self.listed()
+        self.cmd('state')
+        self.assertEqual(self.spawns(), [('W-1', sid(1), OPUS, 'medium', None)])
 
     def test_a_planted_workspace_file_neither_takes_nor_hides_the_mark_of_a_worker(self):
         self.go()
@@ -1572,7 +1830,7 @@ class Confirm(Case):
                 lead = common.active(self.ws, 'c1')[0]
                 self.assertIn('no review by another session', self.cmd('confirm', 'W-1'))
                 given = {"the review's id, with - for # and /": ref, 'review': ref, 'full head commit': head, 'the full head commit the helper reported': head, 'how it was checked': 'read whole',
-                         "the run's sid": lead, "the helper's id": '9a8b7c6d'}
+                         "the run's sid": lead, "the helper's id": '9a8b7c6d', 'its model': 'opus', 'its effort': 'medium'}
                 if who == 'person':
                     self.typed('mode-review/skills/review', 'open', given, 'p1')
                     self.typed('mode-review/skills/review', 'close', given, 'p1')
@@ -1646,6 +1904,59 @@ class Confirm(Case):
             out = self.cmd('confirm', 'W-1', status=1 if said else 0)
             self.assertNotIn('only by the session that wrote it', out)
             self.assertTrue(said is None or said in out, out)
+
+    def test_confirm_records_the_worker_and_its_spawn_line_never_makes_it_a_second_pair_of_eyes(self):
+        point = 'Acceptance 2: PROVEN, the button shows. Evidence: screenshot a.png. Console errors: 0. Seen by: {}.\n'
+        ref = self.reviewed('Committed 3f9c2ab on w-1-export.\n')
+        self.slot('code-host', 'sim-check', ref, 'build', 'passed')
+        self.review_finished(ref)
+        common.append(self.ws, 'lead', {'kind': 'run', 'ev': 'start', 'subject': 'export'})
+        for item in ('W-1', 'W-2'):
+            common.write_record(run.worker_marks(self.ws, item) / f'{item}-worker', '{}')
+        self.assertIn('W-1: worker W-1-worker ran on unknown at unknown', self.cmd('confirm', 'W-1'))
+        self.cmd('confirm', 'W-1')
+        self.assertEqual([e['worker'] for e in common.load_events(self.ws)[0] if e['ev'] == 'spawn' and e['kind'] == 'run'], ['W-1-worker'])
+        self.assertIn('W-2-worker ran on', '\n'.join(run.record_spawns(run.Run(self.ws, 'export'), ['W-2'], closing=True)))
+        report = self.ws / 'sessions/W-1/report.md'
+        for seer, said in (('W-1-worker', 'proven only by the session that wrote it'), ('W-2-worker', 'a session the records do not show')):
+            report.write_text('Committed 3f9c2ab on w-1-export.\n' + point.format(seer))
+            self.assertIn(said, self.cmd('confirm', 'W-1', status=1))
+
+    def test_a_helper_recorded_by_hand_with_the_item_as_its_subject_is_another_reader(self):
+        ref = self.reviewed('Committed 3f9c2ab on w-1-export.\nAcceptance 2: PROVEN, the button shows. Evidence: screenshot a.png. '
+                            'Console errors: 0. Seen by: h1.\n')
+        self.slot('code-host', 'sim-check', ref, 'build', 'passed')
+        self.review_finished(ref)
+        with contextlib.redirect_stdout(io.StringIO()):
+            event.main(['emit', '--ws', str(self.ws), '--sid', 'lead', '--kind', 'run', '--ev', 'spawn', '--subject', 'W-1', '--worker', 'h1'])
+        self.assertIn('every row', self.cmd('confirm', 'W-1'))
+
+    def test_a_recording_that_fails_adds_one_line_to_confirm_and_leaves_its_verdict(self):
+        ref = self.reviewed('Committed 3f9c2ab on w-1-export.\n')
+        self.slot('code-host', 'sim-check', ref, 'build', 'passed')
+        self.review_finished(ref)
+        common.append(self.ws, 'lead', {'kind': 'run', 'ev': 'start', 'subject': 'export'})
+        plain = self.cmd('confirm', 'W-1').splitlines()
+        common.write_record(run.worker_marks(self.ws, 'W-1') / 'w1-session', '{}')
+        ledger = self.ws / 'telemetry/events/lead.jsonl'
+        before = ledger.read_bytes()
+        common.state_dir(self.ws).mkdir(parents=True, exist_ok=True)
+        real = run.record_spawns
+
+        def failing(what):
+            # the mock code host needs locks and the disk for its own answer
+            def record(*args, **more):
+                with broken(self.ws, what):
+                    return real(*args, **more)
+            return record
+        for what in BROKEN:
+            with self.subTest(what):
+                with mock.patch.object(run, 'record_spawns', failing(what)):
+                    said = self.cmd('confirm', 'W-1').splitlines()
+                self.assertEqual(said[:-1], plain)
+                self.assertIn('is not recorded now', said[-1])
+                self.assertEqual(ledger.read_bytes(), before)
+        self.assertIn('w1-session ran on', self.cmd('confirm', 'W-1'))
 
     def test_once_qa_passed_confirm_promotes_the_system_facts_the_worker_staged(self):
         (self.ws / 'runbooks/systems').mkdir(parents=True)
