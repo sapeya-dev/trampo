@@ -47,7 +47,8 @@ Setting it up:
    in `sessions/<item>/`, and a start that differs is refused with the line to type. It names the worker's model and effort: `run: model`
    and `run: effort` in `workspace.yaml`, or Opus at `medium`. Record the move with `run.py write`.
 7. Each tick: `run.py state`, which also marks an item whose worker has ended and prints the command that parks it so
-   it can be dispatched again (a session whose folder is `sessions/<item>/` or the item's worktree counts as its worker)
+   it can be dispatched again (a session whose folder is `sessions/<item>/` or the item's worktree counts as its worker),
+   asks for the session's id or for word that the worker is gone when it cannot tell,
    and records in the run's ledger the model and effort each ended worker really used,
    read reports, `run.py publish <item>` for each worker that handed something over,
    `run.py confirm <item>` when a worker reports, `run.py follow` to move

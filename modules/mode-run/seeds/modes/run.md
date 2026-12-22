@@ -55,7 +55,9 @@ command that parks the item, with its open question as a blocker. Run it, then d
 worktree, where the old worker's work still is. `state` also writes one `spawn` line in the run's ledger for each worker
 that ended, with the model and effort it really used (`unknown` when its transcript does not say), and `confirm` does so
 for an item that passes; a worker continued after that gets no second line. When it prints no such command, a worker may still run: do what it
-names, and put what only a person can do to the person. Read the phase log. Read each worker's report, and `run.py publish` each one that handed something
+names, and put what only a person can do to the person. When it cannot tell, it asks for a fact and dispatch refuses until it has it,
+also for a parked item. Find the worker's session and write its id in the item's worker cell with the printed command. Only when you know
+that none runs, type the printed command that says it is gone: the ledger keeps who said so and when. When you do not know, ask the person. At its end `state` lists the worktrees of finished items with what each holds and the command that removes it: show the person the list when space is low, and remove none unasked. Read the phase log. Read each worker's report, and `run.py publish` each one that handed something
 over. Read the items from the tracker. Sweep the open review requests in a helper that returns a digest. Update the register and dispatch what is now free. When nothing is free and nothing changed, the tick is over: do not poll by hand, the background wait wakes you.
 
 ## After a restart of this session
@@ -66,7 +68,7 @@ A restarted session has a new address, and a worker follows only the address tha
 
 `run.py confirm <item>` reads the item's own records: a session ended done with how its goal was checked, a last QA verdict of PASS in `sessions/<item>/qa-report.md` (or a recorded skip with an approver's yes to closing the item that way), a report with a commit id and no NOT PROVEN, checks passed and no open findings on its review request, and, when the workspace keeps a review agent, its review finished at the request's head. With no review agent, `confirm` prints one line naming the review request and its head when no review by another session is on record at that head, also when it passes, and `run: review_required: true` in `workspace.yaml` makes it refuse until one is. That review is by a fresh helper of yours, recorded in the run's ledger with the one `spawn` line the `controller` skill gives, or by a session of kind `review` that closed done with `--refs <review>,<head>`; one by the item's session, a helper it started or a session under the worker's binding does not count, and neither does one the records cannot place. With no review agent the release gate raises the item to Amber and a person signs it before release. It is not re-run by hand. Workers commit their code in their own worktree and report; their sandbox cannot write the workspace's git, so you commit the worker's records under `sessions/<item>/` and share with the sync script.
 
-The worker's rows in `sessions/<item>/review-findings.md`, and a row for each finding of the review after the push, are copied into `memory/review/findings.md` at close-out, with whether the self review caught each.
+The worker's rows in `sessions/<item>/review-findings.md`, and a row for each finding of the review after the push, are copied into `memory/review/findings.md` at close-out, with whether the self review caught each. The review agent writes a finding's family in square brackets before its title: copy it into the Family column.
 
 ## Production reads and shared test environments
 

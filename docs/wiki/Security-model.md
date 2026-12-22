@@ -101,11 +101,21 @@ Every commit in the push is read, the first commit of a merged branch included, 
 deletion, a rename, a file mode, a link or a submodule in place of a file or of a whole control folder. A name counts in
 any letter case and with any characters in it. After a push the check allows, each control file reads as the team last
 shared it, or as an approver said yes to in a commit that already had the team's last change to that file in its history.
-A file whose name differs only in letter case from a control file is an exception on a disk that ignores case (#234).
+Names that differ only in the case of the letters a to z count as one file here, since a clone on a disk that ignores case
+holds only one of them. What is left: names that such a disk takes for one by any other letter (`É` and `é`, or the long
+`ſ` and `s`) each count as a file of their own, so an approved change to one can come in beside a later change to the
+other. And when the team's copy already holds two spellings, a change to one needs a yes and says nothing about the other,
+so after an approved deletion of one, such a clone reads the other in its place.
 So a merge needs its own yes when its version is in no parent, or when it replaces what the team reads now by a version
 written without it: an approver the team removed doesn't come back through an edit approved on a branch that had not seen
 the removal. A merge needs none for bringing in approved changes, or for settling a conflict with the team's version,
 also when the team changes the file again before the push.
+
+A branch whose name differs from the team branch only in letter case, any letter's, or in how an accent is stored may
+be the same branch to the remote, and the check can't see the remote's disk. A push that creates or deletes such a
+branch is refused. One that updates it is checked as a push to the team branch, against the team's copy as this clone
+last fetched it. So once the team changes a control file, that branch has to take the team branch in before its next
+push, and it can still undo a control-file change that the clone has not fetched.
 
 Known limits: a copy that reached the team branch before this rule, or past the hook, with another time or none cannot
 be told from a second message.
@@ -303,13 +313,30 @@ These are stated in `core/protocols/gates.md` as known ways past the hooks.
   is given to a shell, or in a `case` inside a substitution that is an argument (`cat "$(case a in a) ...;; esac)"`,
   `cat <(case a in a) ...;; esac)`); a control file written, or a push piped, in backticks or a quoted substitution; and
   zsh's own forms `repeat 3 { }`, `=( )`, `{x}` with no spaces and `if [[ ]] { }`.
+- **A `cd` or `pushd` that fails leaves the shell where it was.** When its folder can't be entered at the moment the gate
+  looks, what follows is judged in both folders and the stricter answer counts. What only runs when the `cd` worked is not:
+  the commands tied to it by `&&`, and those after `|| exit` or `|| { echo ...; exit 1; }` with nothing but `echo` and
+  `printf` before the `exit`. Every folder that `..` leaves has to be there too, as in the shell: `cd nope/../sub` fails.
+  So a line that makes a folder first (`mkdir x; cd x; ...`), one that relies on `set -e`, `if cd x; then ...; fi`,
+  `if ! cd x; then exit 1; fi; ...` and `cd x && a || exit 1; ...` are judged in the first folder too, and so is a `cd`
+  over a link where the text and the disk lead to different folders and one of them is missing.
+  The refusal names what works: `cd <folder> && ...`, or full paths. Still read as if the `cd` had worked: a folder with
+  `$`, a backtick, a pattern or `{` in its name, a `cd` that may not have run (`true || cd sub; ...`,
+  `if cd nope; then cd sub; fi; ...`), one in a function that is called, a `cd` with a word too many, a folder removed
+  between the look and the run, a line that mixes a folder it makes first with a `cd` that fails, and a line that gives
+  `exit`, `echo` or `printf` another meaning first.
 - A hook that reads a command is passed by rewording it: quoting, a variable, a wrapper script, a function,
   command substitution, a tool the wiring does not list.
 - A shell write to the workspace's own `AGENTS.md` or `CLAUDE.md` passes the gate hook when the text can't tell which
-  file it is, such as `echo x > "$DIR/CLAUDE.md"`; the pre-push check still refuses its commit. A file one of them imports
-  or links to, other than `constitution.md`, and the other files the runtime loads (`CLAUDE.local.md`,
+  file it is, such as `echo x > "$DIR/CLAUDE.md"`; the pre-push check still refuses its commit. After a `cd` whose path has
+  4,096 characters or more and stays long without its `./` and `sub/..`, such a write is refused by the file's name. A file
+  one of them imports or links to, other than `constitution.md`, and the other files the runtime loads (`CLAUDE.local.md`,
   `.claude/CLAUDE.md`, `.claude/rules/`) change with no yes: a reviewer reads those.
 - A hook that times out or throws lets the call through. Every hook lets the call through when it cannot tell.
+  The gate hook has 15 seconds. The time it takes grows with the
+  length of a command and not with its square, so 200 KB in any shape measured is answered in a few seconds. What can still
+  outlast its limit: a command of a megabyte or more, and a pattern of the team's own under `gated_commands` that is slow on
+  long text.
   Inside the gate, each check runs on its own: one that throws is skipped, and the checks after it still run and may
   refuse. The skip is logged by name in the workspace's `.trampo/state/hook-log.jsonl` when the call is in a workspace
   the hook can find; outside one, nothing is logged.

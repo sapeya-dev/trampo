@@ -80,8 +80,9 @@ Write `sessions/<run>/readiness.md` from `${CLAUDE_PLUGIN_ROOT}/core/templates/r
 Under `## Hosts`, one line per item names the hosts its work dials and no more (`- <item>: <host>, <host>`, or
 `- <item>: none`): dispatch gives each worker exactly its line and refuses an item that has none.
 Under `## Domain values`, one line per item settles each value its criteria left open (`- <item>: <value>: <answer>`,
-several apart by `; `, or on lines indented under it, or `- <item>: none`): dispatch refuses an item with no line, or with a
-value whose whole answer is TBC, TBD, to confirm, assumed, unknown, `?` or empty.
+several apart by `; `, or on lines indented under it, or `- <item>: none`): dispatch refuses an item with no line, or with an
+answer that is empty, `?` or unknown, or that starts with TBC, TBD, to confirm, to be confirmed or assumed (a hyphen or
+slash that joins the marker to the next word, as in `assumed-role`, makes it an ordinary word).
 `run.py dispatch` refuses a worker without READY for its item. A run is named for its epic, never for one of its
 items: each worker may write its own item's folder, so `run.py` refuses that name.
 

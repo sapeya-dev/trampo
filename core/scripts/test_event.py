@@ -242,6 +242,23 @@ class OpenClose(Case):
         self.assertIn('2 untagged', self.run_cmd('close', '--session', 'c1', '--outcome', 'abandoned'))
 
 
+class BadLedgerFile(Case):
+    open = OpenClose.open
+
+    def test_open_goes_on_beside_a_file_that_cannot_be_read_and_resumes_no_session_whose_own_file_is_skipped(self):
+        for n, how in enumerate(testenv.BAD_LEDGERS):
+            with self.subTest(how):
+                mend = testenv.spoil(Path(self.ws) / 'telemetry/events/odd.jsonl', how)
+                sid = self.open(f'export-{n}', 'adhoc', f'a{n}').split()[1]
+                self.assertEqual(self.open(f'export-{n}', 'adhoc', f'b{n}').split()[:2], ['resumed', sid])
+                mend()
+                f = Path(self.ws) / 'telemetry/events' / f'{sid}.jsonl'
+                (f.parent / 'copy.jsonl').write_text(f.read_text())
+                testenv.spoil(f, how)
+                with mock.patch.object(event, 'stamp', return_value='20990101T0000'):
+                    self.assertEqual(self.open(f'export-{n}', 'adhoc', f'c{n}').split()[:2], ['opened', f'export-{n}-20990101T0000'])
+
+
 class IncidentClose(Case):
     open = OpenClose.open
     SUBJECT = '2027-01-05-double-charge'
@@ -839,6 +856,18 @@ class CardClose(Case):
         self.assertEqual(event.promote_runbooks(self.ws, 'item-12'), ([], {}, []))
         self.assertEqual(flow.read_text(), text)
         self.assertEqual(len([e for e in common.load_events(self.ws)[0] if e.get('path') == 'runbooks/flows/checkout.md']), 1)
+
+    def test_a_promotion_whose_ledger_line_cannot_be_written_leaves_the_runbook_as_it_was(self):
+        self.card('runbook: runbooks/systems/billing.md')
+        self.run_cmd(*self.DONE)
+        self.stage('billing.md', '- the export moved\n')
+        self.stage('ledger.md', '- closes at midnight\n')
+        systems = Path(self.ws) / 'runbooks/systems'
+        with mock.patch.object(event, 'append', side_effect=PermissionError('no')):
+            for _ in range(3):
+                self.assertEqual(event.promote_runbooks(self.ws, 'item-12')[0], [])
+        self.assertEqual({f.name: f.read_text() for f in systems.iterdir()}, {'billing.md': '# billing\n'})
+        self.assertEqual(len(event.promote_runbooks(self.ws, 'item-12')[0]), 2)
 
     def notices(self):
         import agent
@@ -2035,6 +2064,59 @@ class Journal(Case):
         (Path(self.ws) / 'memory/shared/tools.md').write_text('lost\n')
         self.journal('--path', 'memory/shared/tools.md', '--restore')
         self.assertEqual((Path(self.ws) / 'memory/shared/tools.md').read_text(), 'one\nby hand\n')
+
+    def test_a_write_or_a_removal_whose_line_cannot_be_written_keeps_what_others_saved_and_leaves_nothing_behind(self):
+        f = Path(self.ws) / 'memory/shared/tools.md'
+        f.parent.mkdir(parents=True)
+
+        def fails(*_):
+            f.write_text('saved by another\n')
+            raise OSError(28, 'No space left on device')
+        for text in ('new\n', None):
+            f.write_text('old\n')
+            with self.subTest(text), mock.patch.object(event, 'append', fails), self.assertRaises(OSError):
+                event.journal_write(self.ws, 's1', 'memory/shared/tools.md', text)
+            self.assertEqual([(p.name, p.read_text()) for p in f.parent.iterdir()], [('tools.md', 'saved by another\n')])
+
+    def test_a_text_that_does_not_fit_on_the_disk_leaves_the_old_one_whole_and_no_line(self):
+        f = Path(self.ws) / 'memory/shared/tools.md'
+        f.parent.mkdir(parents=True)
+        f.write_text('old\n')
+        real = Path.write_text
+
+        def full(p, text, **kw):
+            real(p, text[:1], **kw)
+            raise OSError(28, 'No space left on device')
+        with mock.patch.object(Path, 'write_text', full), self.assertRaises(OSError):
+            event.journal_write(self.ws, 's1', 'memory/shared/tools.md', 'new\n')
+        self.assertEqual([(p.name, p.read_text()) for p in f.parent.iterdir()], [('tools.md', 'old\n')])
+        self.assertEqual(self.events(), [])
+
+    def test_a_write_keeps_the_files_mode_and_never_replaces_one_nobody_may_write(self):
+        f = Path(self.ws) / 'memory/shared/tools.md'
+        f.parent.mkdir(parents=True)
+        f.write_text('old\n')
+        f.chmod(0o640)
+        self.write('memory/shared/tools.md', 'new\n')
+        self.assertEqual((f.read_text(), f.stat().st_mode & 0o777), ('new\n', 0o640))
+        if os.geteuid():
+            f.chmod(0o440)
+            with self.assertRaises(PermissionError):
+                self.write('memory/shared/tools.md', 'newer\n')
+            self.assertEqual((f.read_text(), len(self.events())), ('new\n', 1))
+
+    def test_a_restore_an_adopt_and_a_diff_wait_for_the_whole_ledger_and_a_plain_write_does_not(self):
+        rel = 'memory/shared/tools.md'
+        self.write(rel, 'one\n')
+        testenv.spoil(Path(self.ws) / 'telemetry/events/s2.jsonl', 'folder')
+        (Path(self.ws) / rel).write_text('by hand\n')
+        for args in (('--restore',), ('--adopt', '--accepted-by', 'Sam Okoro'), ('--diff',)):
+            with self.subTest(args), self.assertRaises(SystemExit) as cm:
+                self.journal('--path', rel, *args)
+            self.assertIn('s2.jsonl', str(cm.exception.code))
+        self.assertEqual((Path(self.ws) / rel).read_text(), 'by hand\n')
+        self.write(rel, 'two\n')
+        self.assertEqual((Path(self.ws) / rel).read_text(), 'two\n')
 
     def test_on_git_there_is_no_journal(self):
         ws = str(testenv.workspace(Path(self.tmp.name) / 'g', 'git'))

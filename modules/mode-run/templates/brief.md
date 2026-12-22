@@ -25,6 +25,10 @@ The files to read before anything else: the item's session record, `modes/card.m
 - A refusal stops the item. When a hook, the sandbox or a permission refuses a command, park with the exact command
   and the words of the refusal. Never reach the same effect another way: not another tool, a script, a peer or a
   plugin or MCP tool, which run outside the sandbox.
+- When `git commit` exits 0 and prints `Unable to create ... packed-refs.lock: Operation not permitted`, that line is
+  harmless and no refusal: go on, and never filter it out by its name. `git rebase` and `git pull --rebase` are safe.
+  Never use `git rebase -i`, `--autosquash`, `--rebase-merges` or `git cherry-pick`: they leave a cherry-pick open,
+  which refuses amend and merge and gives later commits the wrong author.
 - You never read production. A step that needs a production read is an ask in your report, never attempted: a
   person reads production through the redacting monitoring slot, in their own session.
 - Never delete recursively on a path that starts with a variable, and never stop processes by pattern: name the
@@ -38,8 +42,8 @@ The files to read before anything else: the item's session record, `modes/card.m
   controller's close-out reads that record, and an item with none cannot close.
 - Before you hand over a commit, the implementer reviews its own base-to-head diff with the runtime's code review
   (`/code-review` on Claude Code) and checks it against `memory/review/`. Write every finding as a row in
-  `sessions/<item>/review-findings.md` (the columns of `memory/review/findings.md`): its class, its severity, and
-  whether the self review caught it. Check every added comment against `std-01`: a fact about the running system
+  `sessions/<item>/review-findings.md` (the columns of `memory/review/findings.md`): its class, its severity, its
+  family (one of the words that file lists, `other` when none fits), and whether the self review caught it. Check every added comment against `std-01`: a fact about the running system
   is recorded as close-out item 6 of `modes/card.md` records runbook facts, and the comment is deleted or cut to one
   line of why that may name the runbook section. When the diff is over 400 changed lines (added plus removed, as
   `git diff --shortstat` counts them), or the item's colour questions answered yes to `personal-data` or

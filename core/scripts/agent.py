@@ -462,6 +462,7 @@ def begin(ws, name, now, dry=False):
             return cfg, 'paused'
         if not dry:
             release_held(ws, name, now)
+            tell_skipped(ws, name)
             opened = load(ws, name, 'opened')
             for unit in set(load(ws, name, 'sessions')) - set(opened):  # started by an earlier version
                 record(ws, name, unit, recorded(ws, name, unit))
@@ -471,6 +472,17 @@ def begin(ws, name, now, dry=False):
                                                 ' '.join(bad)):
         mark(ws, name, 'damaged', stamp(now))
     return cfg, 'damaged'
+
+
+def tell_skipped(ws, name):
+    """Tell a person of each skipped ledger file once for all agents here, and again when it was mended and breaks anew."""
+    skipped, f = set(common.skipped_files(common.load_events(ws)[1])), kept(ws) / 'ledger-skipped'
+    told = set(f.read_text(encoding='utf-8').splitlines()) if f.is_file() else set()
+    if skipped - told and not notify(ws, name, 'a ledger file cannot be read and is skipped. Until a person mends it no runbook text is '
+                                     'promoted and no merge yes counts. The health check names the file and what to do.', min(skipped - told)):
+        skipped &= told
+    if skipped != told:
+        f.write_text('\n'.join(sorted(skipped)), encoding='utf-8')
 
 
 def start(ws, cfg, pool, unit, now, lane=None, brief=None):
@@ -1169,12 +1181,20 @@ def ledger(ws, sid, kind, ev, **fields):
 
 
 def day_file(ws, name, now):
-    return Path(ws) / 'telemetry' / 'events' / f'{name}-{datetime.fromtimestamp(now, timezone.utc):%Y%m%d}.jsonl'
+    return Path(ws) / 'telemetry' / 'events' / f'{day_sid(ws, name, now)}.jsonl'
+
+
+def day_sid(ws, name, now):
+    """The name of the agent's ledger of the day, with an x added while a file of that name cannot be read."""
+    sid = f'{name}-{datetime.fromtimestamp(now, timezone.utc):%Y%m%d}'
+    while common.skipped_files(common.session_ledger(ws, sid)[1]):
+        sid += 'x'
+    return sid
 
 
 def day_ledger(ws, name, kind, now):
     """The sid of the agent's ledger of the day, opened with its start line when the caller has a line to write."""
-    sid = f'{name}-{datetime.fromtimestamp(now, timezone.utc):%Y%m%d}'
+    sid = day_sid(ws, name, now)
     if not any(e.get('ev') == 'start' for e in common.session_events(ws, sid)):
         ledger(ws, sid, kind, 'start', subject=name)
     return sid
@@ -1730,9 +1750,15 @@ def resumed(ws, name, cfg, unit, old, pool, now):
     if ok:
         spawned(ws, cfg, unit, out, now)
     else:
-        if any(runtime.named(r, old) and (r['who'] == 'person' or r['state'] in runtime.RUNNING) for r in listed(ws)[0] or []):
+        rows = listed(ws)[0]
+        if rows is None or any(runtime.named(r, old) and (r['who'] == 'person' or r['state'] in runtime.RUNNING) for r in rows):
             record(ws, name, unit, old)
-            return not_resumed(ws, name, unit, old, now)
+            why = not_resumed(ws, name, unit, old, now)
+            if why is None:
+                why = Held(f'{unit}: its resume failed and its old session has ended since. The next tick tries again. If this comes '
+                           'back, check why the launch program fails.')
+                tell(ws, name, [f'left:resumed:{unit}'], why, now, research=f'session: {old}; launch program: {shown(out, 120) or "printed nothing"}')
+            return why
         how = f'its resume failed ({shown(out, 120)}), a new worker started from its records'
         ok, out = start(ws, cfg, pool, unit, now, lane='item')
         if isinstance(out, Held):

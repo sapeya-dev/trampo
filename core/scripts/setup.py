@@ -171,7 +171,10 @@ def answers_of(path):
     f = Path(path)
     if not f.is_file():
         raise Refused(f'{path} is not a file: the setup skill writes the interview\'s answers there first')
-    a = common.parse_yaml(f.read_text(encoding='utf-8'))
+    aside = []
+    a = common.parse_yaml(f.read_text(encoding='utf-8'), aside)
+    if aside:
+        raise Refused(f'line {aside[0][0]} of the answers fits nothing above it or names a setting again: write it where it belongs')
     if a.get('setup') == 'lite':
         a = lite(a)
     a['storage'] = a.get('storage') or 'git'

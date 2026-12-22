@@ -212,6 +212,12 @@ name does not say its effect is made strong by listing its name under `strong_ga
   neither had, and one that would drop a change of the team's that git does not see. Git compares the files at the split
   and now, so it misses a change the team made and took back, made on both sides, or chose in a merge with a yes.
 
+  Two names of a control file that differ only in the case of the letters a to z are one file to these rules. So a
+  merge that brings in `SLOTS/x` after the team changed or deleted `slots/x` answers for it. A branch whose name
+  differs from the team branch only in letter case, any letter's, or in how an accent is stored counts as the team
+  branch. A push that creates one is refused with the right name, one that deletes it is refused, and one that updates
+  it is checked against the team's copy as last fetched.
+
   A merge yes is used once for each review it names, by the message's hash or the reply's id, whatever time its record
   carries: a merge does not read the transcript, so the time proves nothing there. The same words typed again are no new
   yes for that review, whoever types them: the approver types it in other words, such as with the full head commit. A
@@ -319,21 +325,38 @@ stop one that is trying. Known ways past, all confirmed on the system these hook
   is given to a shell, or in a `case` inside a substitution that is an argument (`cat "$(case a in a) ...;; esac)"`,
   `cat <(case a in a) ...;; esac)`); a control file written, or a push piped, in backticks or a quoted substitution; and
   zsh's own forms `repeat 3 { }`, `=( )`, `{x}` with no spaces and `if [[ ]] { }`.
+- **A `cd` or `pushd` that fails leaves the shell where it was.** When its folder can't be entered at the moment the gate
+  looks, what follows is judged in both folders and the stricter answer counts. What only runs when the `cd` worked is not:
+  the commands tied to it by `&&`, and those after `|| exit` or `|| { echo ...; exit 1; }` with nothing but `echo` and
+  `printf` before the `exit`. Every folder that `..` leaves has to be there too, as in the shell: `cd nope/../sub` fails.
+  So a line that makes a folder first (`mkdir x; cd x; ...`), one that relies on `set -e`, `if cd x; then ...; fi`,
+  `if ! cd x; then exit 1; fi; ...` and `cd x && a || exit 1; ...` are judged in the first folder too, and so is a `cd`
+  over a link where the text and the disk lead to different folders and one of them is missing.
+  The refusal names what works: `cd <folder> && ...`, or full paths. Still read as if the `cd` had worked: a folder with
+  `$`, a backtick, a pattern or `{` in its name, a `cd` that may not have run (`true || cd sub; ...`,
+  `if cd nope; then cd sub; fi; ...`), one in a function that is called, a `cd` with a word too many, a folder removed
+  between the look and the run, a line that mixes a folder it makes first with a `cd` that fails, and a line that gives
+  `exit`, `echo` or `printf` another meaning first.
 - A hook that reads a command is passed by rewording it: quoting, a variable, a wrapper script, a function, command
   substitution, a tool the wiring does not list.
 - A shell write to the workspace's own `AGENTS.md` or `CLAUDE.md` passes the gate hook when the text can't tell which
-  file it is: a folder in a variable the line does not set to plain text (`"$DIR/CLAUDE.md"`), after any `cd` to a variable,
-  after `cd -` or a `cd` that may not have run (`cd x || ...`, `false && cd x; ...`), a name spelled by a pattern
-  (`[C]LAUDE.md`, `~+/CLAUDE.md`), a redirect after a `{ }` group that changed folder, or in another language that
-  changes folder first. A write to another file one of them imports or links to is not asked about either, except
-  `constitution.md`, nor is one to the other files the runtime loads (`CLAUDE.local.md`, `.claude/CLAUDE.md`,
-  `.claude/rules/`). The pre-push check reads the commit, so it refuses every one of the first kind and none of the second.
+  file it is: a folder in a variable the line does not set to plain text (`"$DIR/CLAUDE.md"`), after any `cd` to a
+  variable, after `cd -` or a `cd` that may not have run (`cd x || ...`, `false && cd x; ...`), a name spelled by a
+  pattern (`[C]LAUDE.md`, `~+/CLAUDE.md`), a redirect after a `{ }` group that changed folder, or in another language
+  that changes folder first. After a `cd` whose path has 4,096 characters or more and stays long without its `./` and
+  `sub/..`, such a write is refused by the file's name. A write to another file one of them imports or links to is not
+  asked about either, except `constitution.md`, nor is one to the other files the runtime loads (`CLAUDE.local.md`,
+  `.claude/CLAUDE.md`, `.claude/rules/`). The pre-push check reads the commit, so it refuses every one of the first kind
+  and none of the second.
 - The stop hook sees files written with a file tool, the session's own ledger, and changed files that one of the
   session's shell commands, as the hook reads it, wrote onto. A file written in a way the reader does not
   recognise is not seen.
 - A yes that names a control file and gives the other folder apart from the name (`yes, change AGENTS.md in code/app`,
   `yes, change code/app/ AGENTS.md`) counts as a yes for the workspace's own file.
-- A hook that times out or throws lets the call through.
+- A hook that times out or throws lets the call through. The gate hook has 15 seconds. The time it takes grows with the
+  length of a command and not with its square, so 200 KB in any shape measured is answered in a few seconds. What can still
+  outlast its limit: a command of a megabyte or more, and a pattern of the team's own under `gated_commands` that is slow on
+  long text.
 - Setup reads the founding yes only from the transcript the session start pinned for its sitting. Anything that can
   run the hook with a payload of its own before that sitting's first hook ran could pin a file of its own choosing; the
   pin stays once made, and a later path replaces it only from a folder no session writes to.

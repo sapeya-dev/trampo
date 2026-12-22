@@ -3,7 +3,7 @@
 
   run.py --ws W --run R plan ITEM...            read each item from the tracker slot, write the run ledger, print the lanes
   run.py --ws W --run R state [ITEM]            open blockers, where every item is, what can be dispatched now, and whose
-                                                worker has ended, with what to do about it
+                                                worker has ended, with what to do about it, and the finished worktrees
   run.py --ws W --run R write FILE|-            apply a batch to the three files, as one commit of those files
   run.py --ws W --run R dispatch ITEM --brief F --worktree DIR
                                                 check the item may start, bind its worktree, write its sandbox
@@ -31,6 +31,7 @@ A batch is JSON, {"message": "<commit subject>", "records": [...]}, each record 
   {"op": "edit", "id": "3", "status": "cleared", "note": .., "owner": .., ...}       any cell of a row
   {"op": "move", "item": "W-4", "to": "Coding", "why": .., "from": ..}                "from" defaults to the last move
   {"op": "item", "item": "W-4", "set": {"worker": .., "branch": .., "review": .., "next": ..}}
+                                                  worker is its session's id, or gone when it is known that none runs
 Nothing is written unless the whole batch passes. The clock stamps every line.
 
 A blocker is keyed by the missing thing, never by the item: one row names every item that waits on it. A move
@@ -215,6 +216,11 @@ class Run:
         self.ws, self.name, self.dir = Path(ws), run, Path(ws) / 'sessions' / run
         self.files = {n: self.dir / f'{n}.md' for n in ('run-ledger', 'phase-log', 'blockers')}
 
+    @functools.cached_property
+    def shared(self):
+        """The shared claims, read once, so the command a text prints carries exactly the claims that text names."""
+        return claims.shared(self.ws)
+
     def text(self, name):
         f = self.files[name]
         return f.read_text(encoding='utf-8') if f.is_file() else ''
@@ -264,9 +270,8 @@ class Run:
             self.files[name].write_text(text, encoding='utf-8')
         if common.storage_of(self.ws) == 'git':
             paths = [str(f.relative_to(self.ws)) for f in self.files.values()]
-            common.git(self.ws, 'add', '--', *paths)
-            ok, out = common.git(self.ws, 'commit', '-q', '-m', message, '--', *paths)
-            return ok or 'nothing to commit' in out
+            return common.git(self.ws, 'add', '--', *paths)[0] and (common.git(self.ws, 'diff', '--cached', '--quiet', '--', *paths)[0]
+                                                                    or common.git(self.ws, 'commit', '-q', '-m', message, '--', *paths)[0])
         return True
 
 
@@ -364,7 +369,10 @@ def apply(run, batch):
             unnamed = given.get('review') and common.review_unnamed(approval.approved_config(run.ws), cell(given['review']))
             if unnamed:
                 raise Refused(f'{where}: {unnamed}')
-            ledger.setdefault(item, dict.fromkeys(LEDGER_CELLS, '')).update({k: cell(v) for k, v in given.items()})
+            given = {k: cell(v) for k, v in given.items()}
+            if given.get('worker', '').lower().split()[:1] == ['gone']:
+                given['worker'] = said_gone(run, item, given['worker'].lower())
+            ledger.setdefault(item, dict.fromkeys(LEDGER_CELLS, '')).update(given)
         else:
             raise Refused(f'record {n}: op is one of block, edit, move, item')
     if any(isinstance(r, dict) and r.get('op') == 'item' for r in batch['records']):
@@ -533,7 +541,83 @@ def state(run, item=None):
         lines += [f'  {i}: {deaf}'] if deaf else []
         old = phase in PROVEN and outdated(run, i)
         lines += [f'  {i}: {old}'] if old else []
-    return lines
+    return lines + finished_worktrees(run, listing)
+
+
+LOOK_SECONDS = 10  # for all worktrees of one `state` together
+# each of these, set otherwise, had `git worktree remove` delete a change without refusing
+SURE = [a for s in ('status.showUntrackedFiles=normal', 'core.fsmonitor=false', 'core.fileMode=true', 'core.trustctime=true',
+                    'core.checkStat=default') for a in ('-c', s)]
+
+
+def low_space(folder):
+    with contextlib.suppress(OSError):
+        free = shutil.disk_usage(folder).free / 1e9
+        if free < 10:
+            return [f'warning: only {free:.1f} GB is free on the disk of {folder}: before another worktree, see the finished ones `run.py state` lists']
+    return []
+
+
+def size_of(tree, seconds):
+    try:
+        r = subprocess.run(['du', '-sk', tree], capture_output=True, text=True, errors='replace', timeout=max(seconds, 0))
+        return f'{int(r.stdout.split()[0]) * 1024 / 1e9:.1f} GB'
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return 'size not measured'
+
+
+def finished(run, tree, users, listing, until):
+    """What to say of a worktree nobody needs, with the command that removes it; Refused says why it may still be needed."""
+    def ask(at, *args):
+        left = until - time.monotonic()
+        said = left > 0 and common.git(at, *args, timeout=left)
+        if time.monotonic() >= until:
+            raise Refused('not looked at, the time for this list is used up')
+        return said
+    git = git_folders(tree, ask)
+    for its, item in ((run if name == run.name else Run(run.ws, name), item) for name, item in users):
+        if its.phases().get(item) not in CLOSED or worker_fate(its, item, listing)[0] not in ('ended', 'gone'):
+            raise Refused(f'{item} is not closed, or its worker runs or may run')
+    if any(not b or os.path.realpath(str(b.get('worktree'))) == tree for b in map(common.read_binding, common.binding_files())):
+        raise Refused('a dispatch holds it, or a binding cannot be read')
+    if not git or git[0] == git[1]:
+        raise Refused('it is a clone, or git cannot tell whose worktree it is')
+    ok, ref = ask(tree, 'symbolic-ref', '-q', 'HEAD')
+    if not ok:
+        # a commit made there after this look would go with the worktree, and git would not refuse
+        raise Refused('no branch is checked out in it')
+    branch = ref.removeprefix('refs/heads/')
+    if ask(tree, 'rev-list', '--count', 'HEAD', '--not', f'--exclude={branch}', '--branches', '--remotes') != (True, '0'):
+        raise Refused(f'commits may be on {branch} only')
+    (ok, marks), (ok2, out) = (ask(tree, *SURE, '-c', 'core.quotePath=true', *a) for a in (('ls-files', '-v'), ('status', '--porcelain', '--ignored')))
+    if not (ok and ok2):
+        raise Refused('git cannot read its files')
+    if re.search('(?m)^[a-zS] ', marks):
+        raise Refused('git skips changes in some files (skip-worktree, assume-unchanged or a sparse checkout)')
+    ignored = [line[3:] for line in out.splitlines() if line.startswith('!!')]
+    names = ', '.join(shown(n, 60) for n in ignored[:5]) + (f' and {len(ignored) - 5} more' if ignored[5:] else '')
+    return (f'{size_of(tree, until - time.monotonic())}, {len(out.splitlines()) - len(ignored)} changed or untracked and {len(ignored)} ignored entries'
+            + (f' ({names})' if names else '') + f"\n    {shlex.join(['git', *SURE, '-C', git[1], 'worktree', 'remove', tree])}")
+
+
+def finished_worktrees(run, listing):
+    """The worktrees of this run's closed items, for a person to remove, found by the settings dispatch wrote: closing removes the binding."""
+    trees, lines, until = {}, [], time.monotonic() + LOOK_SECONDS
+    for f in sorted((Path(run.ws) / 'sessions').glob('*/workers/*.settings.json')):
+        with contextlib.suppress(OSError, ValueError, LookupError, TypeError):
+            tree = os.path.realpath(json.loads(f.read_text(encoding='utf-8'))['sandbox']['filesystem']['allowWrite'][0])
+            trees.setdefault(tree, []).append((f.parent.parent.name, f.name.removesuffix('.settings.json')))
+    for tree, users in trees.items():
+        mine = [i for name, i in users if name == run.name and run.phases().get(i) in CLOSED]
+        if mine and os.path.isdir(tree):
+            try:
+                said = finished(run, tree, users, listing, until)
+            except Refused as why:
+                said = f'not listed as finished: {why}'
+            lines.append(f"  {', '.join(mine)}: {shown(tree, 200)}: {said}")
+    head = ('worktrees of closed items, which only a person removes: git refuses the command while changed or untracked entries are there. '
+            'It deletes ignored ones without asking.')
+    return low_space(run.ws) + ([head] + lines if lines else [])
 
 
 def worker_marks(ws, item):
@@ -573,19 +657,82 @@ def record_left(run, item):
     return {'end': 'closed', 'block': 'parked'}.get(said)
 
 
+GONE = re.compile(r'gone (\S+) by (.+?)(?: \(claims seen: ([0-9a-f ]+)\))?')
+
+
+def seconds(stamped):
+    """A stamp of the records as seconds, or 0 when it is not one."""
+    try:
+        return datetime.fromisoformat(str(stamped).replace('Z', '+00:00')).timestamp()
+    except ValueError:
+        return 0
+
+
+def started(ws, item, since):
+    """Whether the hooks marked a session of the item since then."""
+    return any(at >= since for at, _ in marked(ws, item).values())
+
+
+def last_word(run, item):
+    """(when, who, the claims of other copies seen then) of the word in the worker cell that the item's worker is gone, or zeros."""
+    said = GONE.fullmatch(run.ledger().get(item, {}).get('worker') or '')
+    return (seconds(said[1]), said[2], set((said[3] or '').split())) if said else (0, '', set())
+
+
+def claimed_away(run, item):
+    """{digest of the whole claim: (file, what it says)} of what other copies hold for the item: two machines' clocks say no order."""
+    here = claims.copy_of(run.ws)
+    return {hashlib.sha256(f'{n} {json.dumps(r, sort_keys=True)}'.encode()).hexdigest()[:8]:
+            (n, '{} {}, by {} in copy {} at {}'.format(*(shown(r.get(k), 60).replace('`', "'") for k in ('kind', 'key', 'holder', 'copy', 'at'))))
+            for n, r in run.shared if r.get('item') == item and r.get('copy') != here}
+
+
+def said_gone(run, item, typed):
+    """The worker cell that records who says the item's worker is gone, and when; refused while a session of it is seen."""
+    if os.environ.get(WORKER_ENV) or os.environ.get('TRAMPO_AGENT'):
+        raise Refused('only a person or the controller says that a worker is gone')
+    fate, why, session = worker_fate(run, item, runtime.listing)
+    if session and fate != 'ended':
+        raise Refused(f'{item} is not said to be gone: {worker_next(run, item, fate, why, session)}')
+    who = cell(shown(common.identity(run.ws), 40)).replace('`', "'")
+    seen = typed[5:] if re.fullmatch(r'gone( [0-9a-f]{8})+', typed) else ''
+    return f"gone {now_stamp()} by {who or 'someone with no name set'}" + (f' (claims seen: {seen})' if seen else '')
+
+
+def cell_command(run, item, worker):
+    """The command that writes the item's worker cell."""
+    batch = {'message': f'run {run.name}: worker of {item}', 'records': [{'op': 'item', 'item': item, 'set': {'worker': worker}}]}
+    return f'`printf %s {shlex.quote(json.dumps(batch))} | {typed(run)} write -`'
+
+
+def others(run, item, ident):
+    """(the other item whose worker the hooks marked the session as, the other item whose worker cell names it), or None each."""
+    marks = [(f.parent.name, f.name) for f in worker_marks(run.ws, item).parent.glob('*/[!.]*')]
+    cells = [(i, r['worker'].lower()) for i, r in run.ledger().items() if WORKER_ID.fullmatch(r['worker'].lower())]
+    hit = [[i for i, s in named if ident and (s.startswith(ident) or ident.startswith(s))] for named in (marks, cells)]
+    return None if item in hit[0] else next(iter(hit[0]), None), next((i for i in hit[1] if i != item), None)
+
+
 def worker_fate(run, item, listing):
-    """(fate, why, session) of the item's worker: live, unsure (one may run), ended or unseen (no sign of one)."""
+    """(fate, why, session) of the item's worker: none (never had one), live, ended, gone (somebody said so), or not known: unsure
+    (something was not checked) or unseen (no session of it was found)."""
     marks, last, here, home = marked(run.ws, item), last_dispatch(run.ws, item), claims.copy_of(run.ws), runtime.config_home()
     cell = str(run.ledger().get(item, {}).get('worker') or '').strip().lower()
-    known = [*marks, *([cell] if WORKER_ID.fullmatch(cell) else [])]
-    rows, unread = listing() if known or last else ([], '')
-    since, tree = last or (0, None)
+    ident = cell if WORKER_ID.fullmatch(cell) else ''
+    other, shared = others(run, item, ident)
+    known = [*marks, *([ident] if ident and not other else [])]
+    # closing an item removes its binding, and its goal file still says that it was dispatched
+    since, tree = last or (max((f.stat().st_mtime for f in (Path(run.ws) / 'sessions').glob(f'*/workers/{item}.goal')), default=0), None)
+    begun = max([since, *(seconds(at) for at, i, _, to, _ in run.moves() if i == item and to in WORKED)])
+    said, who, seen = last_word(run, item)
+    gone = said >= begun and not any(at > said for at, _ in marks.values()) and said
+    rows, unread = listing() if known or since else ([], '')
     record = Path(os.path.realpath(Path(run.ws) / 'sessions' / item))
     word = re.compile(rf'(?<!\w){re.escape(item.lower())}(?!\w)')
 
     def fits(r):
         name, cwd = r['name'].lower(), Path(os.path.realpath(r['cwd'] or '/'))
-        if not last or r['started'] < since or r['session'] == common.runtime_session_id():
+        if not since or r['started'] < since or r['session'] == common.runtime_session_id():
             return False
         if {tree, record} & {cwd, *cwd.parents}:
             return True
@@ -599,21 +746,32 @@ def worker_fate(run, item, listing):
         session = r['session']
         says = (f"the runtime lists session {session} as {shown(r['state'], 40) or 'open'}"
                 + ('' if session in named else ', and its name or folder is that of this item'))
+        if r['process'] or r['state'] not in runtime.ENDED:
+            twin = others(run, item, session)[1]
+            mine = session in marks or fits(r)
+            if twin:
+                clear = [(i, cell_command(run, i, '')) for i in ((twin,) if mine else (item, twin))]
+                return 'unsure', (f'{says}, and the worker cell of {twin} names it too. Clear the wrong cell and ask again'
+                                  + ''.join(f'. When it is not the worker of {i}: {c}' for i, c in clear)), session
+            if not mine:
+                says += f' (only its worker cell says that it is its worker; if that is wrong, clear the cell: {cell_command(run, item, "")})'
         if r['kind'] != 'background':
             return 'unsure', f'{says}, open at a terminal. Close it there and ask again', session
         if r['process'] or r['state'] in runtime.RUNNING:
             return 'live', says + ('' if r['state'] in runtime.RUNNING else ', and its process still runs'), session
         if r['state'] not in runtime.ENDED:
             return 'unsure', f'{says}, a word not known here. End it with `claude stop {session}` and ask again', session
-        if max(r['started'], marks.get(session, (0,))[0]) >= since:
+        if max(r['started'], marks.get(session, (0,))[0]) >= since and (not shared or session in marks or fits(r)):
             ended.append((r['started'], says, session))
-    unchecked = ['another copy of the workspace holds a claim for it'] if any(
-        r.get('item') == item and r.get('copy') != here for _, r in claims.shared(run.ws)) else []
+    unchecked = [f'another copy of the workspace holds a claim for it ({what})' for digest, (_, what) in claimed_away(run, item).items()
+                 if not gone or digest not in seen]
+    if gone and not unchecked:
+        return 'gone', f'{who} said so at {datetime.fromtimestamp(said, timezone.utc).strftime(common.TS)}', None
     unchecked += [unread] if rows is None else []
     left = []
     for session, (at, said) in marks.items():
         config = said.get('config', home)
-        if at < since or session in named:
+        if at < since or session in named or any(r['id'] and session.startswith(r['id']) for r in rows or ()):
             continue
         if said.get('copy', here) != here:
             unchecked.append(f'session {session} ran in another copy of the workspace')
@@ -621,12 +779,22 @@ def worker_fate(run, item, listing):
             unchecked.append(f'session {session} ran under another runtime folder (`CLAUDE_CONFIG_DIR={shlex.quote(str(config))}`)')
         elif rows is not None:
             left.append(f"session {session} is no longer in this machine's session list")
-    if unchecked or left:
-        return 'unsure' if unchecked else 'unseen', '; '.join(unchecked + left), None
-    if ended:
-        return 'ended', *max(ended)[1:]
-    return 'unseen', ('no session of it was seen since its last dispatch' if last else
-                      'this machine did not dispatch it, so a worker elsewhere is not seen from here'), None
+    if unchecked:
+        return 'unsure', '; '.join(unchecked), None
+    # the runtime lists background sessions that ended too, and takes one off the list only once it has exited
+    if ended or left:
+        return 'ended', *(max(ended)[1:] if ended else ('; '.join(left), None))
+    if not begun:
+        return 'none', '', None
+    why = ('no session of it was seen since its last dispatch' if last else
+           'this machine did not dispatch it, so a worker elsewhere is not seen from here')
+    if ident:
+        why += f', and the session {ident} in its worker cell ' + (
+            f'is a worker of {other or shared}' if other or shared else 'started before that dispatch' if named else 'is not in the list')
+    maybe = [f"{r['session']} ({shown(r['name'], 40)}, {shown(r['state'], 40) or 'open'}, in {shown(r['cwd'], 120)})"
+             for r in sorted(rows or (), key=lambda r: -r['started']) if since and r['started'] >= since and r['kind'] == 'background'
+             and r['session'] != common.runtime_session_id() and not any(others(run, item, r['session']))]
+    return 'unseen', why + (f". Sessions started since then: {'; '.join(maybe[:5])}" if maybe else ''), None
 
 
 def open_question(ws, item):
@@ -644,24 +812,28 @@ def worker_next(run, item, fate, why, session):
     if fate == 'live':
         return (f'its worker still runs: {why}. Send it back to that worker (`claude attach {session}` opens it, also at a prompt it '
                 f'waits on). To replace it, end it first with `claude stop {session}`. {unheard(run, item, session)}').rstrip()
-    unsure = f'whether its worker still runs cannot be told: {why}.'
-    if fate == 'unsure':
-        return unsure + ('' if session else ' Check that and ask again. Once it is known to have ended, park the item: a parked item is dispatched.')
+    me = typed(run)
+    if fate in ('unsure', 'unseen'):
+        find = ('Find its session: `claude agents --json --all` lists them, and `claude logs` with an id shows what one works on. Write '
+                f'its id in place of SESSION_ID, and ask again: {cell_command(run, item, "SESSION_ID")}.') if fate == 'unseen' else 'Check that and ask again.'
+        return f'whether its worker still runs cannot be told: {why}.' + ('' if session else (
+            f' {find} Only when you know that none runs, since it never started, it ended or its machine is gone, say so, which records '
+            f'your name and the time, and ask again: {cell_command(run, item, " ".join(["gone", *claimed_away(run, item)]))}. If you do not know, ask the person.'))
     try:
         waiting, asked = outward.undelivered(run.ws, item), open_question(run.ws, item)
     except (outward.Unread, OSError, ValueError):
         waiting = asked = True
-    records, answer = [{'op': 'move', 'item': item, 'to': 'parked', 'why': why}], f'the answer to the question in sessions/{item}/ask.md'
+    records, answer = [{'op': 'move', 'item': item, 'to': 'parked', 'why': why[:120]}], f'the answer to the question in sessions/{item}/ask.md'
     if asked and not any(b['missing'] == answer and b['status'].startswith('open') for b in run.blockers()):
         records.append({'op': 'block', 'missing': answer, 'items': item, 'owner': 'an approver', 'resume': 'an approver answered it',
                         'ask': 'direction'})
-    me = typed(run)
     batch, last = json.dumps({'message': f'run {run.name}: {item} parked', 'records': records}), last_dispatch(run.ws, item)
+    known = f'its worker is gone: {why}.'
     if fate == 'ended':
         left = {'closed': 'and closed its record', 'parked': f'with its record parked: read why in sessions/{item}/ first'}
-        unsure = (f"its worker has ended: {why}, and it ended {left.get(record_left(run, item), 'without closing its record')}."
-                  + (f' `claude attach {session}` can still send it on.' if ' as done' in why else ''))
-    return (unsure + (f' First send out what it handed over: `{me} publish {item}`.' if waiting else '')
+        known = (f"its worker has ended: {why}, and it ended {left.get(record_left(run, item), 'without closing its record')}."
+                 + (f' `claude attach {session}` can still send it on.' if ' as done' in why else ''))
+    return (known + (f' First send out what it handed over: `{me} publish {item}`.' if waiting else '')
             + ' To dispatch it again, park the item, which frees what it holds' + (' and puts its open question on the register' if asked else '')
             + f': `printf %s {shlex.quote(batch)} | {me} write -`.'
             + (f' Its work, committed or not, is in {last[1]}: leave it there and dispatch the item into it again.' if last else ''))
@@ -689,9 +861,10 @@ def worker_seen(run, item, row):
     a prompt nobody saw, so only a session opened for the item says one is there."""
     opened = any(e.get('ev') == 'start' and e.get('subject') == item for e in common.load_events(run.ws)[0])
     last = last_dispatch(run.ws, item)
-    started = last and any(at >= last[0] for at, _ in marked(run.ws, item).values())
-    if row.get('worker') or opened or started:
-        return f" (worker {row.get('worker') or ('session open' if opened else 'session started')}, {gates_seen(run.ws, item, row.get('worker'))})"
+    begun = last and started(run.ws, item, last[0])
+    named = '' if GONE.fullmatch(row.get('worker') or '') else row.get('worker')
+    if named or opened or begun:
+        return f" (worker {named or ('session open' if opened else 'session started')}, {gates_seen(run.ws, item, row.get('worker'))})"
     if (run.dir / 'workers' / f'{item}.goal').is_file():
         return ' (start command printed, no worker session has opened for it: look at the runtime\'s own list of background sessions)'
     return ''
@@ -755,12 +928,12 @@ def unbind(ws, run_name, item):
     return left, unread
 
 
-def git_folders(tree):
+def git_folders(tree, git=common.git):
     """[the checkout's own git folder, the repository's shared one]: a linked worktree's folder under the shared one's
     worktrees/, or a lone clone's one folder twice. [] when git cannot name them, the git folder the worktree's .git
     file names does not point back at it, or other worktrees share the clone's git folder."""
-    ok, gitdir = common.git(tree, 'rev-parse', '--path-format=absolute', '--git-dir')
-    ok2, shared = common.git(tree, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+    ok, gitdir = git(tree, 'rev-parse', '--path-format=absolute', '--git-dir')
+    ok2, shared = git(tree, 'rev-parse', '--path-format=absolute', '--git-common-dir')
     if not (ok and ok2 and gitdir and shared):
         return []
     gitdir, shared = os.path.realpath(gitdir), os.path.realpath(shared)
@@ -826,7 +999,7 @@ def host_problems(cfg):
     return out
 
 
-CREDENTIAL_VAR = re.compile(r'([A-Za-z_]\w*)=(.*)')
+CREDENTIAL_VAR = re.compile(r'([A-Za-z_]\w*)=(.*)', re.ASCII)
 PROBE_SECONDS = 60
 
 
@@ -835,21 +1008,20 @@ def ported(ports):
     return {'TRAMPO_PORTS': f'{ports[0]}-{ports[1]}'} if ports else {}
 
 
-def before_value(line):
-    """What a refusal may show of a line that can hold a credential: the text before its value."""
-    return shown(re.split(r'[=:\s]', line.strip(' {\'"'), maxsplit=1)[0].strip('\'"'), 60)
+def refused_entry(key, n, why):
+    """Takes no text of the entry: a person may have pasted a secret where a name belongs."""
+    return f'run: {key}, entry {n}, {why}: no worker starts until a person fixes it'
 
 
 def credential_env(cfg):
     """(the variables every worker starts with, the lines under run: credential_env that are not NAME=value)."""
     env, bad = {}, []
-    for n, line in enumerate(common.listed(cfg, 'credential_env'), 1):
+    for n, line in common.entries(cfg, 'credential_env'):
         m = CREDENTIAL_VAR.fullmatch(line.strip())
         if m:
             env[m.group(1)] = m.group(2)
-        else:
-            named = f' ("{before_value(line)}")' if re.search(r'[=:\s]', line.strip()) else ''
-            bad.append(f'run: credential_env, entry {n}{named}, is not NAME=value: no worker starts until a person fixes it')
+        elif line:
+            bad.append(refused_entry('credential_env', n, 'is not NAME=value'))
     return env, bad
 
 
@@ -866,6 +1038,13 @@ def set_env(item, ports, cache):
     return {**ported(ports), WORKER_ENV: item, **({'XDG_CACHE_HOME': cache, 'PIP_CACHE_DIR': str(Path(cache) / 'pip')} if cache else {})}
 
 
+def rebase_env(env):
+    """git's settings in `env` and one more: the default backend deletes CHERRY_PICK_HEAD, which the sandbox refuses, and
+    the next commit then takes the rebased commit's author."""
+    n = int(env.get('GIT_CONFIG_COUNT') or 0) if str(env.get('GIT_CONFIG_COUNT') or 0).isdecimal() else 0
+    return {'GIT_CONFIG_COUNT': str(n + 1), f'GIT_CONFIG_KEY_{n}': 'rebase.backend', f'GIT_CONFIG_VALUE_{n}': 'apply'}
+
+
 def needed():
     return {*WORKER_NEEDS, *set_env('', (0, 0), '/'), *reader.set_env('')}
 
@@ -873,15 +1052,13 @@ def needed():
 def denied_env(cfg):
     """(the variables no worker's command starts with, why a name under run: denied_env starts no worker)."""
     names, bad, given = list(common.DENIED_ENV), [], credential_env(cfg)[0]
-    if cfg.get('denied_env') is not None and not isinstance(cfg['denied_env'], list):
-        bad.append('run: denied_env is not a list of names: no worker starts until a person fixes it')
     needs = needed()
-    for name in common.listed(cfg, 'denied_env'):
+    for n, name in ((n, v) for n, v in common.entries(cfg, 'denied_env') if v):
         why = ('is not a variable name (the list takes names only)' if not ENV_NAME.fullmatch(name)
-               else 'is also under run: credential_env, which gives it to every worker' if name in given
-               else 'a worker needs' if name in needs else None)
+               else f'lists {name}, which is also under run: credential_env, which gives it to every worker' if name in given
+               else f'lists {name}, which a worker needs' if name in needs else None)
         if why:
-            bad.append(f'run: denied_env lists "{before_value(name)}", which {why}: no worker starts until a person fixes it')
+            bad.append(refused_entry('denied_env', n, why))
         elif name not in names:
             names.append(name)
     return names, bad
@@ -907,6 +1084,10 @@ def team_problems(cfg):
     """What in the team's worker settings no worker may start under. The one check dispatch, an agent's start and the
     health check share."""
     env, bad = credential_env(cfg)
+    for key in common.GUARD_LISTS:
+        bad += [refused_entry(key, n, 'is not filled in') for n, v in common.entries(cfg, key) if not v]
+        if cfg.get(key) is not None and not isinstance(cfg[key], list):
+            bad.append(f'run: {key} is not a list, one "- item" per line ([] for none): no worker starts until a person fixes it')
     if env and not (common.listed(cfg, 'probe_must_pass') and common.listed(cfg, 'probe_must_fail')):
         bad.append('run: credential_env is proven by nothing: list a probe under run: probe_must_pass (the worker credentials '
                    'reach the test account) and one under run: probe_must_fail (they do not reach a production one)')
@@ -921,7 +1102,9 @@ def credentials_unproven(ws):
     workspace with the worker's credential environment: a must-pass one exits 0, a must-fail one exits non-zero, and
     one that cannot run proves neither."""
     cfg = worker_config(ws)
-    bad = team_problems(cfg)
+    agreed, here = approval.approved_text(ws, 'workspace.yaml'), Path(ws) / 'workspace.yaml'
+    same = here.is_file() and here.read_text(encoding='utf-8').strip() == agreed.strip()
+    bad = common.unplaced(agreed, '' if same else " as the team's branch holds it (the copy here differs: share the fix)") + team_problems(cfg)
     if bad:
         return bad
     env = {**os.environ, **credential_env(cfg)[0]}
@@ -958,7 +1141,9 @@ def item_hosts(run, item):
 DOMAIN = '## Domain values'
 
 
-OPEN_ANSWERS = ('tbc', 'tbd', 'to confirm', 'to be confirmed', 'assumed', 'unknown')
+OPEN_RULE = ('that is empty, `?` or unknown, or that starts with TBC, TBD, to confirm, to be confirmed or assumed (a hyphen or '
+             'slash that joins the marker to the next word, as in `assumed-role`, makes it an ordinary word)')
+OPEN_START = re.compile(r'[\W_]*(?:TBC|TBD|to\s+confirm|to\s+be\s+confirmed|assumed)(?![-/_]?[^\W_])', re.I)
 
 
 def item_entries(run, item):
@@ -986,10 +1171,10 @@ def item_entries(run, item):
 
 
 def left_open(entry):
-    """Whether the entry's whole answer is a marker or nothing: the same word inside an answer is part of the answer."""
+    """Whether the entry's answer is open under OPEN_RULE."""
     answer = re.sub(r'^[^:]*:(?!//)', '', entry, count=1).strip()
     answer = re.sub(r'(?<=\S)(?:\s*[(\[][^()\[\]]*[)\]])+[\s.,*_]*$', '', answer)
-    return not answer.strip(' ?.,-') or ' '.join(re.sub(r'^\W+|\W+$', '', answer).lower().split()) in OPEN_ANSWERS
+    return not answer.strip(' ?.,-') or bool(OPEN_START.match(answer)) or re.sub(r'^\W+|\W+$', '', answer).lower() == 'unknown'
 
 
 def domain_problem(run, item):
@@ -1001,7 +1186,7 @@ def domain_problem(run, item):
                 f'<value>: <answer>; <value>: <answer>" for each value its criteria leave open, or "- {item}: none"')
     loose = next((e for e in entries if left_open(e)), None)
     return loose and (f'the domain values of {item} under {DOMAIN} leave "{shown(loose, 80)}" open: answer it in the readiness '
-                      'ask or state its default')
+                      f'ask or state its default. Open is an answer {OPEN_RULE}')
 
 
 PROBES = '## Probes'
@@ -1203,7 +1388,9 @@ def worker_cache(tree, git=None):
 
 def settings(ws, item, tree, hosts=(), ports=(), controller=None, git=None):
     """The whole settings file of a worker's start. The spawn check compares the file with this, key for key."""
+    team = team_settings(ws)
     env = {**credential_env(worker_config(ws))[0], **set_env(item, ports, worker_cache(tree, git))}
+    env.update(rebase_env({**handover.value(team, 'env'), **env}))
     # the runtime's background guard holds file writes to the workspace's checkout; the gate fences them to the
     # sandbox's own folders instead (hooks.worker_reach_why), so the worker can write its record. The runtime holds
     # messages between sessions of different permission modes, and the controller prompts while the worker does not;
@@ -1215,7 +1402,7 @@ def settings(ws, item, tree, hosts=(), ports=(), controller=None, git=None):
            'env': env, 'worktree': {'bgIsolation': 'none'}}
     if controller:
         out['crossSessionInbound'] = 'accept'
-    return handover.settings(ws, out, team_settings(ws))
+    return handover.settings(ws, out, team)
 
 
 def dispatcher():
@@ -1353,6 +1540,11 @@ def start_why(ws, cmd):
         return ('this starts a background worker without the line `run.py dispatch` printed for it, whole, unchanged and alone in its '
                 'command' + (':\n' + '\n'.join(near) if near else ': dispatch the item and type that line'))
     run_name, item, tree = bound['run'], bound['item'], bound['worktree']
+    # the hooks' marks and the ledger are enough here, and the runtime's list could outlast the gate's time
+    since = last_dispatch(top, item)[0]
+    if started(top, item, since) or last_word(Run(top, run_name), item)[0] >= since:
+        return (f'this line has done its work: a session started from it, or its worker was said to be gone. See '
+                f'`{typed(Run(top, run_name))} state {item}`, then dispatch {item} again and type the line that prints')
     git = bound.get('git') if isinstance(bound.get('git'), list) else None
     want = settings(top, item, tree, bound.get('hosts') or [], bound.get('ports') or [], bound.get('controller'), git)
     # ponytail: either file can still change between this read and the runtime's own
@@ -1370,6 +1562,23 @@ def unplanted(ws, item):
     if found:
         raise Refused(f'sessions/{item}/{found[0]}' + (f' and {len(found) - 1} more' if len(found) > 1 else '') + ' is '
                       f'{instructions.STEERS}, in a folder a worker writes: a person reads it and removes it first')
+
+
+def by_hand(run, item):
+    """The step for a person that removes other copies' claims for the item, once the word `gone` covers every one, or ''."""
+    # read again: taking the ports brought this copy level
+    away, top = claimed_away(Run(run.ws, run.name), item), str(Path(run.ws).resolve())
+    if not away or away.keys() - last_word(run, item)[2]:
+        return ''
+    files, git = [f'{claims.DIR}/{n}' for n, _ in away.values()], ['git', '--literal-pathspecs', '-C', top]
+    steps = [[*git, 'rm', '-q', '--', *files], [*git, 'commit', '-q', '-m', f'claims for {item} removed: its worker is gone', '--', *files],
+             ['python3', '-B', str(Path(__file__).resolve().with_name('sync.py')), top]]
+    steps = steps if claims.on_git(run.ws) else [['rm', '--', *(f'{top}/{f}' for f in files)]]
+    return (f"its worker is said to be gone, and claims of another copy for {item} still stand: {'; '.join(f'{n} ({what})' for n, what in away.values())}. "
+            f'If some time has passed, or a claim no longer says the time shown here, dispatch {item} again instead of typing this step: a '
+            'renewed claim can keep its time, and the step would remove it. '
+            f"A person removes them and shares that: `{' && '.join(map(shlex.join, steps if claims.store(run.ws) != 'HEAD' else steps[:2]))}`. "
+            f'Then dispatch {item} again')
 
 
 def dispatch(run, item, brief, worktree):
@@ -1394,10 +1603,8 @@ def dispatch(run, item, brief, worktree):
     if phase not in ('Open', 'parked', *WORKED):
         raise Refused(f'{item} is at {phase}: a worker already has it. Send it back to that worker')
     fate, found, session = worker_fate(run, item, runtime.listing)
-    if phase in WORKED or session and fate != 'ended':
+    if phase in WORKED or fate not in ('none', 'ended', 'gone'):
         raise Refused(f'{item} is at {phase}: {worker_next(run, item, fate, found, session)}')
-    if fate == 'unsure' or fate == 'unseen' and phase == 'parked':
-        print(f'{item}: whether an earlier worker of it still runs cannot be told: {found}', file=sys.stderr)
     waits = run.waiting_on(item)
     if waits:
         raise Refused(f"{item} cannot start: {'; '.join(waits)}")
@@ -1415,7 +1622,7 @@ def dispatch(run, item, brief, worktree):
         raise Refused('; '.join(unproven))
     ports = claims.ports(run.ws, item, f'run {run.name}') if claims.port_range(worker_config(run.ws)) else ()
     if ports is None:
-        raise Refused(f'no block of ports under run: ports is free and shared for {item} yet: dispatch it again once one is')
+        raise Refused(by_hand(run, item) or f'no block of ports under run: ports is free and shared for {item} yet: dispatch it again once one is')
     controller, (model, effort) = dispatcher(), worker_model(approval.approved_config(run.ws))
     # worked out before the binding, which replaces the item's running one, so a refusal here leaves that one as it was
     start, rules = settings(run.ws, item, tree, hosts, ports, controller), handover.rules(run.ws)
@@ -1628,7 +1835,7 @@ def write_spawns(run, items, closing, out):
     common.state_dir(run.ws).mkdir(parents=True, exist_ok=True)
     with (common.state_dir(run.ws) / 'spawns.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        events = common.load_events(run.ws)[0]
+        events = common.whole_ledger(run.ws)
         opened = [e for e in events if (e.get('ev'), e.get('kind'), e.get('subject')) == ('start', 'run', run.name)]
         since = event.epoch(opened[0].get('ts')) or 0 if opened else 0
         known = {(e.get('worker'), e.get('subject')) for e in events if e.get('dispatched')}
@@ -1716,7 +1923,7 @@ def confirm(run, item):
         unplanted(run.ws, item)
     except Refused as e:
         lacks.append(str(e))
-    events = common.load_events(run.ws)[0]
+    events = common.whole_ledger(run.ws)
     started_sids = {s.get('sid') for s in events if s.get('ev') == 'start' and s.get('subject') == item}
     ends = [e for e in events if e.get('ev') == 'end' and e.get('outcome') == 'done' and e.get('sid') in started_sids]
     if not ends:
@@ -1916,8 +2123,7 @@ def main(argv=None):
             print('\n'.join(merge(run, a.item)))
         elif a.cmd == 'dispatch':
             print(dispatch(run, a.item, a.brief, a.worktree))
-            warning = env_warning(worker_config(run.ws))
-            if warning:
+            for warning in filter(None, [*low_space(a.worktree), env_warning(worker_config(run.ws))]):
                 print(warning, file=sys.stderr)
         elif a.cmd == 'probe':
             rows = probe(run, a.item, a.worktree)
