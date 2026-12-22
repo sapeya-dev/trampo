@@ -2159,6 +2159,10 @@ class NothingReachedTheCheck(MachineWideHooksWorld):
         self.assertIn(self.SAID, lines[0])
         return lines
 
+    def paste(self, line):
+        env = {k: v for k, v in os.environ.items() if k not in prepush.SESSION_MARKS}
+        return subprocess.run(line.partition(' runs: ')[2], shell=True, cwd='/', env=env, capture_output=True, text=True, timeout=60)
+
     def refuses(self, r):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn('changes workspace.yaml, a control file', r.stderr)
@@ -2175,9 +2179,7 @@ class NothingReachedTheCheck(MachineWideHooksWorld):
     def test_the_printed_command_puts_ours_first_and_ends_the_message(self):
         self.first(f'cat > /dev/null; "{self.stub}" "$@"')
         self.unapproved()
-        command = self.goes_on(self.push())[1].partition(' runs: ')[2]
-        env = {k: v for k, v in os.environ.items() if k not in prepush.SESSION_MARKS}
-        ran = subprocess.run(command, shell=True, cwd='/', env=env, capture_output=True, text=True, timeout=60)
+        ran = self.paste(self.goes_on(self.push())[1])
         self.assertEqual(ran.returncode, 0, ran.stderr)
         self.unapproved()
         self.refuses(self.push())
@@ -2210,15 +2212,17 @@ class NothingReachedTheCheck(MachineWideHooksWorld):
         self.assertIn('push without the core.hooksPath setting', said[1])
         self.assertNotIn('install', said[1])
 
-    def test_a_folder_the_repository_itself_names_is_unset_by_the_printed_command(self):
+    def test_a_folder_the_repository_itself_names_is_unset_first_as_the_message_says(self):
         testenv.sh(self.ws, 'git', 'config', 'core.hooksPath', str(self.shared))
         self.first(f'cat > /dev/null; "{self.stub}" "$@"')
         self.unapproved()
-        fix = self.goes_on(self.push())[1]
-        self.assertIn(f'into {self.own.resolve()}', fix)
-        env = {k: v for k, v in os.environ.items() if k not in prepush.SESSION_MARKS}
-        ran = subprocess.run(fix.partition(' runs: ')[2], shell=True, cwd='/', env=env, capture_output=True, text=True, timeout=60)
-        self.assertEqual(ran.returncode, 0, ran.stderr)
+        said = self.goes_on(self.push())[1]
+        self.assertIn('unsets any core.hooksPath this repository sets itself', said)
+        ran = self.paste(said)
+        self.assertNotEqual(ran.returncode, 0)
+        self.assertIn('git config --local --unset core.hooksPath and install again', ran.stderr)
+        testenv.sh(self.ws, 'git', 'config', '--local', '--unset', 'core.hooksPath')
+        self.assertEqual(self.paste(said).returncode, 0)
         self.unapproved()
         self.refuses(self.push())
 
@@ -2230,23 +2234,20 @@ class NothingReachedTheCheck(MachineWideHooksWorld):
             asked = []
 
             def ran(args, **how):
-                if 'config' in args:
-                    asked.append(how.get('timeout'))
-                    if failure:
-                        raise failure
+                asked.append((args, how.get('timeout')))
+                if failure:
+                    raise failure
                 return real(args, **how)
             err = io.StringIO()
             with contextlib.chdir(self.ws), contextlib.redirect_stderr(err), mock.patch.object(sys, 'stdin', io.StringIO('')), \
-                    mock.patch.object(subprocess, 'run', ran):
+                    mock.patch.object(prepush, 'then', return_value=0), mock.patch.object(subprocess, 'run', ran):
                 self.assertEqual(prepush.main(['run', str(self.ws), 'origin']), 0)
+                self.assertEqual((len(asked), self.SAID in err.getvalue()), (1, failure is None))
+                self.assertLessEqual(asked[0][1], 5)
+                err.truncate(0)
+                asked.clear()
+                prepush.say_unjudged(linked)
             self.assertEqual((len(asked), self.SAID in err.getvalue()), (1, failure is None))
-            self.assertLessEqual(asked[0], 5)
-        calls = []
-        with mock.patch.object(subprocess, 'run', lambda args, **how: calls.append(args) or real(args, **how)):
-            prepush.common_git_dir(linked)
-            calls.clear()
-            self.assertIn(self.SAID, prepush.unjudged(linked))
-        self.assertEqual(len(calls), 1)
 
 
 if __name__ == '__main__':

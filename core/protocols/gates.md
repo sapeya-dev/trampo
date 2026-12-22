@@ -395,6 +395,9 @@ stop one that is trying. Known ways past, all confirmed on the system these hook
   renamed is not asked until a session starts in it again.
 - The hook is installed only in the workspace repository's own hooks folder. A repository whose own `core.hooksPath`
   a person set to another folder gets no hook until they unset it, and the session start says so.
+- Where git runs another hook first and that hook keeps the pushed refs to itself, the check has nothing to judge and the
+  push goes on. It then says that it judged nothing, which hook runs first and what puts the check first: a command a
+  person pastes, or to push without the `core.hooksPath` setting given to that push. This stays a gap: it is told, not refused.
 
 So each gated action names a **backstop outside the hook**, under `backstops:` in `workspace.yaml`. Setup asks for
 one per gate, and the health check warns while one is missing.
