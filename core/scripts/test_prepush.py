@@ -2126,5 +2126,128 @@ class MachineWideHooks6(MachineWideHooksWorld):
             (self.shared / f'{name}.next').rename(self.shared / name)
         self.assertEqual([w for w in doctor.check(self.ws)[1] if 'hooks folder outside' in w], [])
 
+class NothingReachedTheCheck(MachineWideHooksWorld):
+    """The machine's hooks folder was set after the install, so its hook runs first and calls the repository's own."""
+
+    SAID = 'was handed no refs, so it judged nothing'
+
+    def setUp(self):
+        super().setUp()
+        self.point_at(None)
+        prepush.install(self.ws)
+        self.assertEqual(self.commit_and_push().returncode, 0)
+        self.point_at(self.shared)
+        self.stub = self.own / 'pre-push'
+
+    def first(self, text, folder=None):
+        self.hook('pre-push', f'#!/bin/sh\n{text}\n', folder)
+
+    def push(self, *options):
+        return subprocess.run(['git', *options, 'push', '-q', 'origin', 'main'], cwd=self.ws, capture_output=True, text=True, timeout=60)
+
+    def unapproved(self):
+        with (self.ws / 'workspace.yaml').open('a') as f:
+            f.write('# changed with no yes\n')
+        testenv.sh(self.ws, 'git', 'commit', '-q', '-m', 'no yes', 'workspace.yaml')
+
+    def goes_on(self, r):
+        """The two lines the check says while the push reaches the remote."""
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(testenv.sh(self.origin, 'git', 'rev-parse', 'main'), testenv.sh(self.ws, 'git', 'rev-parse', 'main'))
+        lines = r.stderr.splitlines()
+        self.assertEqual(len(lines), 2, r.stderr)
+        self.assertIn(self.SAID, lines[0])
+        return lines
+
+    def refuses(self, r):
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('changes workspace.yaml, a control file', r.stderr)
+        self.assertNotIn(self.SAID, r.stderr)
+
+    def test_an_eaten_or_closed_input_goes_on_and_says_so(self):
+        for text in (f'cat > /dev/null; "{self.stub}" "$@"', f'"{self.stub}" "$@" <&-', f'TRAMPO_PASS_PRE_PUSH=1 "{self.stub}" "$@" <&-',
+                     f'cd / && TRAMPO_PASS_PRE_PUSH=1 "{self.stub}" "$@" <&-'):
+            with self.subTest(text):
+                self.first(text)
+                self.unapproved()
+                self.assertIn(str(self.shared / 'pre-push'), self.goes_on(self.push())[0])
+
+    def test_the_printed_command_puts_ours_first_and_ends_the_message(self):
+        self.first(f'cat > /dev/null; "{self.stub}" "$@"')
+        self.unapproved()
+        command = self.goes_on(self.push())[1].partition(' runs: ')[2]
+        env = {k: v for k, v in os.environ.items() if k not in prepush.SESSION_MARKS}
+        ran = subprocess.run(command, shell=True, cwd='/', env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.unapproved()
+        self.refuses(self.push())
+        testenv.sh(self.ws, 'git', 'reset', '-q', '--hard', 'origin/main')
+        for r in (self.push(), self.commit_and_push()):
+            self.assertEqual((r.returncode, r.stderr), (0, ''))
+
+    def test_an_input_passed_on_is_judged_as_before_and_an_empty_one_says_so(self):
+        self.first(f'exec "{self.stub}" "$@"')
+        r = self.commit_and_push()
+        self.assertEqual((r.returncode, r.stderr), (0, ''))
+        self.goes_on(self.push())
+        self.unapproved()
+        self.refuses(self.push())
+
+    def test_nothing_is_said_when_ours_runs_first(self):
+        self.first(f'cat > /dev/null; "{self.stub}" "$@" <&-')
+        self.hook('pre-push.next', f'#!/bin/sh\n"{self.stub}" "$@" <&-\n', self.own)
+        prepush.install(self.ws)
+        for r in (self.push(), self.commit_and_push()):
+            self.assertEqual((r.returncode, r.stderr), (0, ''))
+
+    def test_a_folder_given_to_one_push_is_named_and_not_the_install(self):
+        prepush.install(self.ws)
+        other = Path(self.tmp.name) / 'other hooks'
+        other.mkdir()
+        self.first(f'cat > /dev/null; "{self.stub}" "$@"', other)
+        self.unapproved()
+        said = self.goes_on(self.push('-c', f'core.hooksPath={other}'))
+        self.assertIn('push without the core.hooksPath setting', said[1])
+        self.assertNotIn('install', said[1])
+
+    def test_a_folder_the_repository_itself_names_is_unset_by_the_printed_command(self):
+        testenv.sh(self.ws, 'git', 'config', 'core.hooksPath', str(self.shared))
+        self.first(f'cat > /dev/null; "{self.stub}" "$@"')
+        self.unapproved()
+        fix = self.goes_on(self.push())[1]
+        self.assertIn(f'into {self.own.resolve()}', fix)
+        env = {k: v for k, v in os.environ.items() if k not in prepush.SESSION_MARKS}
+        ran = subprocess.run(fix.partition(' runs: ')[2], shell=True, cwd='/', env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.unapproved()
+        self.refuses(self.push())
+
+    def test_it_asks_git_once_and_says_nothing_when_git_fails_or_is_slow(self):
+        real = subprocess.run
+        linked = Path(self.tmp.name) / 'linked'
+        testenv.sh(self.ws, 'git', 'worktree', 'add', '-q', '-b', 'side', str(linked))
+        for failure in (None, subprocess.TimeoutExpired('git', 5), OSError('no git')):
+            asked = []
+
+            def ran(args, **how):
+                if 'config' in args:
+                    asked.append(how.get('timeout'))
+                    if failure:
+                        raise failure
+                return real(args, **how)
+            err = io.StringIO()
+            with contextlib.chdir(self.ws), contextlib.redirect_stderr(err), mock.patch.object(sys, 'stdin', io.StringIO('')), \
+                    mock.patch.object(subprocess, 'run', ran):
+                self.assertEqual(prepush.main(['run', str(self.ws), 'origin']), 0)
+            self.assertEqual((len(asked), self.SAID in err.getvalue()), (1, failure is None))
+            self.assertLessEqual(asked[0], 5)
+        calls = []
+        with mock.patch.object(subprocess, 'run', lambda args, **how: calls.append(args) or real(args, **how)):
+            prepush.common_git_dir(linked)
+            calls.clear()
+            self.assertIn(self.SAID, prepush.unjudged(linked))
+        self.assertEqual(len(calls), 1)
+
+
 if __name__ == '__main__':
     unittest.main()
