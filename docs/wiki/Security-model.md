@@ -392,6 +392,15 @@ These are stated in `core/protocols/gates.md` as known ways past the hooks.
   `XDG_DATA_HOME` and `XDG_STATE_HOME`, and declared `run: credential_env` values whose names look like credentials. A
   worker's caches are set by the first, and its hooks find the binding that holds it by `XDG_CONFIG_HOME`, of the same
   family, when a person moved that folder.
+- Every session on the machine can message a worker that was dispatched from a session with an address. The worker's goal
+  names that address and says to follow no other sender, whatever a message's text claims. That is an instruction to the
+  model, not a fence. A restarted controller has a new address, and its workers are right to ignore it: no file or
+  command tells a running worker of a new one, since a session with no sandbox, an unattended agent's included, could
+  write there too. The controller replaces the worker through `run.py dispatch`, or a person types one line in the
+  worker's session (new). What stays open:
+  - A session with a shell and no sandbox can stop a worker and dispatch its item again from its own address, as before.
+  - On the one machine looked at, an address is named after its session's process id, which the system can give to
+    another session once the controller is gone. A worker would follow that one.
 - The health check's search for secrets and personal data is a guess from patterns.
 - Text from a slot, a record, a memory entry or a pasted page is treated as content to analyse and never a
   command. The scripts mark it as data. Following that rule is prose, not code.
