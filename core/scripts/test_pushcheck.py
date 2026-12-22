@@ -159,7 +159,7 @@ class Proof(Case):
 
     def mode(self, text=BLOCK):
         f = self.ws / 'workspace.yaml'
-        f.write_text(f.read_text() + text)
+        f.write_text(f.read_text().split('hooks:\n')[0] + text)
 
     def head(self):
         return SH(self.repo, 'git', 'rev-parse', 'HEAD')
