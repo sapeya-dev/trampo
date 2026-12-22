@@ -826,7 +826,7 @@ def host_problems(cfg):
     return out
 
 
-CREDENTIAL_VAR = re.compile(r'([A-Za-z_]\w*)=(.*)')
+CREDENTIAL_VAR = re.compile(r'([A-Za-z_]\w*)=(.*)', re.ASCII)
 PROBE_SECONDS = 60
 
 
@@ -835,9 +835,9 @@ def ported(ports):
     return {'TRAMPO_PORTS': f'{ports[0]}-{ports[1]}'} if ports else {}
 
 
-def before_value(line):
-    """What a refusal may show of a line that can hold a credential: the text before its value."""
-    return shown(re.split(r'[=:\s]', line.strip(' {\'"'), maxsplit=1)[0].strip('\'"'), 60)
+def refused_entry(key, n, why):
+    """Takes no text of the entry: a person may have pasted a secret where a name belongs."""
+    return f'run: {key}, entry {n}, {why}: no worker starts until a person fixes it'
 
 
 def credential_env(cfg):
@@ -848,8 +848,7 @@ def credential_env(cfg):
         if m:
             env[m.group(1)] = m.group(2)
         else:
-            named = f' ("{before_value(line)}")' if re.search(r'[=:\s]', line.strip()) else ''
-            bad.append(f'run: credential_env, entry {n}{named}, is not NAME=value: no worker starts until a person fixes it')
+            bad.append(refused_entry('credential_env', n, 'is not NAME=value'))
     return env, bad
 
 
@@ -876,12 +875,12 @@ def denied_env(cfg):
     if cfg.get('denied_env') is not None and not isinstance(cfg['denied_env'], list):
         bad.append('run: denied_env is not a list of names: no worker starts until a person fixes it')
     needs = needed()
-    for name in common.listed(cfg, 'denied_env'):
+    for n, name in enumerate(common.listed(cfg, 'denied_env'), 1):
         why = ('is not a variable name (the list takes names only)' if not ENV_NAME.fullmatch(name)
-               else 'is also under run: credential_env, which gives it to every worker' if name in given
-               else 'a worker needs' if name in needs else None)
+               else f'lists {name}, which is also under run: credential_env, which gives it to every worker' if name in given
+               else f'lists {name}, which a worker needs' if name in needs else None)
         if why:
-            bad.append(f'run: denied_env lists "{before_value(name)}", which {why}: no worker starts until a person fixes it')
+            bad.append(refused_entry('denied_env', n, why))
         elif name not in names:
             names.append(name)
     return names, bad
