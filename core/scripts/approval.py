@@ -571,6 +571,11 @@ def yes_of(e):
     return tuple(map(str, (e.get('via'), *told, e.get('gate'), e.get('key'))))
 
 
+def marks_of(e):
+    """The ids and hash of this line's yes. Its time is left out: a reader without the transcript cannot prove it."""
+    return {(k, str(e[k])) for k in ('event_id', 'msg_sha', 'ref') if e.get(k) not in (None, '')}
+
+
 def proof_problem(ws, e, approvers, strict=True, transcripts=None):
     """Why this approve line cannot be tied to a person's yes, or None. A line stands only on what the hook read: the
     message a person typed, found by its hash and time in the runtime's transcript of the line's sitting, or the bridge
