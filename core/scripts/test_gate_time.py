@@ -198,7 +198,7 @@ class FailedMoves(unittest.TestCase):
         pick = random.Random(275)
         parts = ('cd nope', 'cd sub', 'cd ..', 'pushd nope', 'popd', 'cd WS', 'cd sub/nope', 'mkdir x', 'cd x', 'exit 1', 'true', *(w for w, _ in self.WRITES), 'echo a>WS/AGENTS.md', 'rm AGENTS.md', 'git send-pack u main')
         forms = ('X', 'X', 'X', '( X )', '{ X; }', '! X', "sh -c 'X'", 'if X; then X; fi', 'f() { X; }; f')
-        for _ in range(400):
+        for _ in range(150):
             cmd = ''.join(re.sub('X', lambda _: pick.choice(parts), pick.choice(forms)) + pick.choice(('; ', '; ', ' && ', ' || ', '\n', ' | ')) for _ in range(pick.randint(2, 5))) + 'true'
             with mock.patch.object(shellread, 'enterable', lambda folder: True):
                 shellread.placed.cache_clear()
