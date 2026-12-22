@@ -11,7 +11,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from untrusted import SID_RE, clean
+from untrusted import SID_RE, clean, shown
 
 HERE = Path(__file__).resolve().parent
 TS = '%Y-%m-%dT%H:%M:%SZ'
@@ -61,7 +61,7 @@ def parse_yaml(text):
             k, _, v = line.partition(':')
             key, sub, v = k.strip(), None, v.strip()
             out[key] = scalar(v) if v else None
-        elif line.strip().startswith('- '):
+        elif line.strip().startswith('- ') or line.strip() == '-' and takes_items(out.get(key), sub):
             item = scalar(line.strip()[2:].strip())
             nested = out.get(key) if isinstance(out.get(key), dict) else {}
             if sub in nested and (nested[sub] == '' or isinstance(nested[sub], list)):
@@ -78,6 +78,11 @@ def parse_yaml(text):
             sub = k.strip()
             out[key][sub] = scalar(v.strip())
     return out
+
+
+def takes_items(value, sub):
+    """Whether a bare `-` is an empty item here: an item among a table's settings would replace the whole table."""
+    return not isinstance(value, dict) or sub != '-' and (value.get(sub) == '' or isinstance(value.get(sub), list))
 
 
 def scalar(v):
@@ -295,9 +300,14 @@ def branch_of(ws):
     return str(config(ws).get('branch') or 'main')
 
 
-def listed(cfg, key):
+def entries(cfg, key):
+    """[(position, text or '' for an empty item)] of a list setting; a setting in another form has none."""
     value = cfg.get(key)
-    return [str(v) for v in value] if isinstance(value, list) else []
+    return [(n, str(v) if str(v).strip() else '') for n, v in enumerate(value, 1)] if isinstance(value, list) else []
+
+
+def listed(cfg, key):
+    return [v for _, v in entries(cfg, key) if v]
 
 
 # named one by one because the sandbox takes no pattern; the key agent's socket is here since it lends the person's keys
@@ -558,8 +568,27 @@ def active(ws, session=None):
 
 
 def ledger_files(ws):
-    return [f for f in sorted((Path(ws) / 'telemetry' / 'events').glob('*.jsonl'))
-            if not path_problem(ws, f'telemetry/events/{f.name}')]
+    return sorted((Path(ws) / 'telemetry' / 'events').glob('*.jsonl'))
+
+
+class SkippedFile(str):
+    """What load_events reports for a ledger file it did not read: its name, why, and what a person does."""
+
+
+def skipped_files(bad):
+    return [b for b in bad if isinstance(b, SkippedFile)]
+
+
+def ledger_text(ws, f):
+    """The text of a ledger file, or the SkippedFile that stands for it."""
+    why = 'it is a link, is in a linked folder or is not a file'
+    try:
+        if not path_problem(ws, f'telemetry/events/{f.name}') and stat.S_ISREG(f.stat().st_mode):
+            return f.read_bytes().decode('utf-8', 'replace')
+    except OSError as e:
+        why = f'it could not be read ({e.strerror})'
+    return SkippedFile(shown(f'{f.name}: {why}. A person makes it a ledger this account can read again, with all its lines (from git '
+                             'or a copy), and takes it away only if no ledger ever had this name', 800))
 
 
 EVENT_TYPES = {'ts': str, 'ns': (int, float), 'event_id': str}
@@ -587,15 +616,20 @@ def ledger_event(line):
 
 
 def load_events(ws, files=None):
-    """(events in time order, unreadable lines). A line a sync client copied twice counts once, by its event_id."""
+    """(events in time order, what was not read: a line as `<file>:<line>`, a file as a SkippedFile). A line a sync client
+    copied twice counts once, by its event_id."""
     events, bad, seen = [], [], set()
     for f in (ledger_files(ws) if files is None else files):
-        for n, line in enumerate(f.read_bytes().decode('utf-8', 'replace').splitlines(), 1):
+        text = ledger_text(ws, f)
+        if isinstance(text, SkippedFile):
+            bad.append(text)
+            continue
+        for n, line in enumerate(text.splitlines(), 1):
             if not line.strip():
                 continue
             e = ledger_event(line)
             if e is None:
-                bad.append(f'{f.name}:{n}')
+                bad.append(f'{shown(f.name)}:{n}')
                 continue
             if e.get('event_id') and e['event_id'] in seen:
                 continue
@@ -605,13 +639,21 @@ def load_events(ws, files=None):
     return events, bad
 
 
+def whole_ledger(ws):
+    """The events, for a reader that allows or repeats something when a line is missing: SystemExit when a file was skipped."""
+    events, bad = load_events(ws)
+    for skipped in skipped_files(bad):
+        raise SystemExit(f'a ledger file was skipped, so what it records is unknown: {skipped}')
+    return events
+
+
 def session_ledger(ws, sid):
-    """(the events of a session, the unreadable lines of the files they come from)."""
+    """(the events of a session, what was not read of the files they come from)."""
     if not sid:
         return [], []
     direct = Path(ws) / 'telemetry' / 'events' / f'{sid}.jsonl'
     if storage_of(ws) != 'files':
-        files = [direct] if direct.is_file() and not path_problem(ws, f'telemetry/events/{sid}.jsonl') else []
+        files = [direct] if os.path.lexists(direct) else []
     else:
         files = [f for f in ledger_files(ws) if str(sid) in f.stem]
     events, bad = load_events(ws, files)

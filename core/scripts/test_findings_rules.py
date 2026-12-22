@@ -170,6 +170,9 @@ class Workspace(unittest.TestCase):
         common.append(ws, 's-1', {'ev': 'approve', 'gate': 'proposal', 'by': 'robin vale', 'via': 'typed', 'proposal': 'proposals/rules.md',
                                   'text_sha': 'a' * 64, 'msg_sha': 'b' * 64, 'sitting': 's-1'})
         self.assertEqual(approval.approver(ws, 'findings/deps.yaml'), 'Robin Vale')
+        mend = testenv.spoil(ws / 'telemetry/events/s-2.jsonl', 'folder')
+        self.assertIsNone(approval.approver(ws, 'findings/deps.yaml'), 'a skipped ledger file may hold a later write')
+        mend()
         (ws / 'findings/deps.yaml').write_text(SETUP + '# changed by hand\n')
         self.assertIsNone(approval.approver(ws, 'findings/deps.yaml'), 'a file changed outside the journal has no record')
 

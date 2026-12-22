@@ -486,7 +486,9 @@ def promote(ws, name, now):
     if done.is_file() and done.read_text(encoding='utf-8') == day:
         return []
     import review_judge
-    events, out = load_events(ws)[0], review_judge.subjects(ws)
+    (events, bad), out = load_events(ws), review_judge.subjects(ws)
+    if common.skipped_files(bad):
+        return []
     by = {}
     for e in event.settled(events):
         if e.get('ev') == 'finding' and e.get('verdict') in LABELLED and e.get('category') not in (None, '', GAP) and e.get('subject') not in out:
@@ -738,11 +740,9 @@ def day_spend(ws, name, now):
     import review_judge
     sid = f'{name}-{datetime.fromtimestamp(now, timezone.utc):%Y%m%d}'
     try:
-        rel = f'telemetry/events/{sid}.jsonl'
-        if os.path.lexists(Path(ws) / rel) and (common.path_problem(ws, rel) or not (Path(ws) / rel).is_file()):
-            return math.inf
         events, bad = common.session_ledger(ws, sid)
-        if bad:
+        # agent.day_sid adds an x for each file of the day that could not be read
+        if bad or any((Path(ws) / 'telemetry' / 'events').glob(f'{sid}x*.jsonl')):
             return math.inf
         costs = [review_judge.session_cost(ws, e['worker']) if e.get('worker') else None for e in events if e.get('ev') == 'spawn']
     except Exception:

@@ -406,6 +406,9 @@ def merge_check(ws, args):
         return f'merge of {review}: {unnamed}. Nothing was merged', None, None
     given = event.merge_yes(ws, review)
     if given is None:
+        skipped = common.skipped_files(common.load_events(ws)[1])
+        if skipped:
+            return f'merge of {review}: a ledger file was skipped, and it may hold a used yes: {skipped[0]}. Nothing was merged', None, None
         again = (f'. A yes for it is on record and used, and the same words are the same yes, whoever types them: the approver types it '
                  f'in other words, for example "Yes, merge {review} at <the full head commit>"') if event.approvals_of(ws, event.MERGE_GATE, review) else ''
         return (f"merge needs an approver's yes naming the review request {review} that no merge has used yet: they type it in a "
