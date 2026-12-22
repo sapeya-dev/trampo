@@ -707,7 +707,8 @@ def gated_why(ws, cfg, data, cmd):
 def spawn_why(cmd, ws, cwd):
     """Why a command that starts a background worker lacks a rail, or None. The command typed from a template drops
     rails the template had; this reads the command as typed, behind the few wrappers a start is commonly put in."""
-    for toks in shellread.words(cmd):
+    typed = shellread.words(cmd)
+    for before, toks in zip([[], *typed], typed):
         toks = shellread.unwrapped(toks)
         if not toks or toks[0].rsplit('/', 1)[-1] != 'claude' or '--bg' not in toks and '--background' not in toks:
             continue
@@ -717,7 +718,7 @@ def spawn_why(cmd, ws, cwd):
             lacks.append('--disallowed-tools AskUserQuestion (nobody is there to answer a worker)')
         named = [toks[i + 1] if t == '--settings' else t.split('=', 1)[1] for i, t in enumerate(toks)
                  if (t == '--settings' and i + 1 < len(toks)) or t.startswith('--settings=')]
-        lacks += [w for w in [settings_why(named[0] if named else '', ws, cwd, cmd) if len(named) < 2
+        lacks += [w for w in [settings_why(named[0] if named else '', ws, cwd, cmd, before) if len(named) < 2
                               else 'one --settings flag and no more: a later one would be read over the one dispatch wrote'] if w]
         if lacks:
             return ('this starts a background worker without ' + '; '.join(lacks) + '. Start a worker with the command '
@@ -725,7 +726,7 @@ def spawn_why(cmd, ws, cwd):
     return None
 
 
-def settings_why(value, ws, cwd, cmd=''):
+def settings_why(value, ws, cwd, cmd='', before=()):
     """Why the settings a background start names are not the ones dispatch wrote for a bound item, or None."""
     wrote = '--settings naming the one dispatch wrote under sessions/<run>/workers/, with a sandbox that is on'
     if not value or value.lstrip().startswith('{'):
@@ -745,12 +746,17 @@ def settings_why(value, ws, cwd, cmd=''):
         return wrote
     import run
     git = bound.get('git') if isinstance(bound.get('git'), list) else None
-    if have != run.settings(top, item, tree, bound.get('hosts') or [], bound.get('ports') or [], bound.get('controller'), git):
+    try:
+        want = run.settings(top, item, tree, bound.get('hosts') or [], bound.get('ports') or [], bound.get('controller'), git)
+        elsewhere = run.start_why(top, run_name, item, before, cmd)
+    except Exception as e:
+        return f'settings to compare: what dispatch would write for {item} cannot be worked out ({e or type(e).__name__})'
+    if have != want:
         return f'settings that are the ones dispatch wrote: {value} differs from what dispatch writes for {item}'
     # ponytail: a command-reading check; the file can still change between this read and the runtime's own
     if shellread.shell_write(cmd, [name]) or re.search(rf'(?<![\w-])(?:rm|touch|chmod|unlink)\b[^;&|\n]*{re.escape(name)}', cmd):
         return f'a command that leaves the settings alone: this one also writes the settings file {name}'
-    return None
+    return elsewhere
 
 
 areas = common.areas

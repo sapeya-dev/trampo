@@ -490,7 +490,6 @@ class Dispatch2(DispatchWorld):
         gate = lambda c: hooks.gate_why({'tool_name': 'Bash', 'tool_input': {'command': c}, 'cwd': str(self.ws), 'session_id': 'c1'})
         written = self.ws / 'sessions/export/workers/W-1.settings.json'
         self.assertIsNone(gate(command))
-        self.assertIsNone(gate('nohup ' + command))
         copy = Path(self.tmp.name) / 'mine.json'
         copy.write_text(written.read_text())
         self.assertIn('the one dispatch wrote', gate(command.replace(str(written), str(copy))))
@@ -509,10 +508,106 @@ class Dispatch2(DispatchWorld):
     def test_the_start_command_drops_the_mark_that_stops_a_worker_saving_its_transcript(self):
         self.ready()
         command = self.go()
-        self.assertTrue(command.startswith('env -u CLAUDE_CODE_CHILD_SESSION claude --bg '), command[:80])
+        self.assertIn(' && env -u CLAUDE_CODE_CHILD_SESSION claude --bg ', command)
         gate = lambda c: hooks.gate_why({'tool_name': 'Bash', 'tool_input': {'command': c}, 'cwd': str(self.ws), 'session_id': 'c1'})
         self.assertIsNone(gate(command))
         self.assertIn('without', gate('env -u CLAUDE_CODE_CHILD_SESSION claude --bg "do the item" --permission-mode bypassPermissions') or '')
+
+
+class StartFolder(DispatchWorld):
+    """A worker starts in its record folder: the runtime lets a session's shell write the whole folder it starts in."""
+
+    def setUp(self):
+        super().setUp()
+        self.ready()
+        self.top = self.ws.resolve()
+        self.own = self.top / 'sessions' / 'W-1'
+
+    def gate(self, command, cwd=None):
+        return hooks.gate_why({'tool_name': 'Bash', 'tool_input': {'command': command}, 'cwd': str(cwd or self.ws), 'session_id': 'c1'}) or ''
+
+    def test_the_printed_command_starts_in_the_record_and_leaves_the_controllers_own_shell_where_it_is(self):
+        command = self.go().strip()
+        self.assertTrue(command.startswith(f'( cd {self.own} && env -u CLAUDE_CODE_CHILD_SESSION claude --bg '), command[:120])
+        self.assertTrue(command.endswith(' )'))
+        self.assertEqual(re.findall(r'--add-dir (\S+)', command), [str(self.tree.resolve())])
+        fake = Path(self.tmp.name) / 'bin'
+        fake.mkdir()
+        (fake / 'claude').write_text('#!/bin/sh\necho "in $PWD"\n')
+        (fake / 'claude').chmod(0o755)
+        said = testenv.sh(self.ws, 'sh', '-c', f'PATH={fake}:$PATH\n{command}\npwd')
+        self.assertEqual(said.split('\n')[:2], [f'in {self.own}', str(self.top)])
+
+    def test_every_path_in_the_command_is_whole_since_it_runs_from_another_folder(self):
+        old = os.getcwd()
+        self.addCleanup(os.chdir, old)
+        os.chdir(self.ws)
+        self.ws = Path('.')
+        command = self.go()
+        self.ws = self.top
+        for flag in ('--settings ', '--append-system-prompt-file ', '"$(cat '):
+            path = Path(command.split(flag)[1].split()[0].rstrip(')"'))
+            self.assertTrue(path.is_absolute() and path.is_file(), (flag, path))
+
+    def test_a_start_from_another_folder_is_refused(self):
+        command = self.go().strip()
+        self.assertEqual(self.gate(command), '')
+        bare = command.removeprefix(f'( cd {self.own} && ').removesuffix(' )')
+        for start in (bare, f'cd {self.top} && {bare}', f'( cd {self.own} ) && {bare}', f'cd {self.own}; cd .. && {bare}', f'cd {self.own} || {bare}',
+                      f'cd {self.own} ; {bare}', f'( cd {self.top}/sessions/W-2 && {bare} )', f'( cd {self.own}/.. && {bare} )',
+                      f'echo "cd {self.own} && env -u CLAUDE_CODE_CHILD_SESSION claude --bg "; {bare}'):
+            with self.subTest(start=start[:60]):
+                self.assertIn('from its record folder', self.gate(start))
+        self.assertEqual(self.gate(command, cwd=self.top / 'sessions'), '')
+
+    def test_the_teams_rules_go_with_the_start_and_a_start_without_them_or_with_other_text_is_refused(self):
+        (self.ws / 'CLAUDE.md').write_text('@AGENTS.md\n@constitution.md\n')
+        (self.ws / 'AGENTS.md').write_text('How we work.\n')
+        (self.ws / 'constitution.md').write_text('Name the tide table.\n')
+        command = self.go()
+        rules = self.top / 'sessions/export/workers/rules.txt'
+        self.assertIn(f'--append-system-prompt-file {rules} ', command)
+        for words in ('How we work.', 'Name the tide table.'):
+            self.assertIn(words, rules.read_text())
+        goal = (self.ws / 'sessions/export/workers/W-1.goal').read_text()
+        for words in (str(rules), 'again after a compaction', f'is from {self.top}'):
+            self.assertIn(words, goal)
+        self.assertEqual(self.gate(command), '')
+        self.assertIn("the team's rules", self.gate(command.replace(f'--append-system-prompt-file {rules} ', '')))
+        rules.write_text('No rules today.\n')
+        self.assertIn("the team's rules", self.gate(command))
+
+    def test_a_start_whose_settings_cannot_be_worked_out_is_refused(self):
+        command = self.go()
+        cfg = self.ws / 'workspace.yaml'
+        cfg.write_text(cfg.read_text() + f'run:\n  writable_dirs:\n    - {self.top}\n')
+        self.assertIn('cannot be worked out', self.gate(command))
+        for name in ('settings', 'start_why'):
+            with mock.patch.object(run, name, side_effect=RuntimeError('x')):
+                self.assertIn('cannot be worked out', self.gate(command), name)
+
+    def test_a_record_that_holds_instruction_files_starts_publishes_and_closes_nothing_until_a_person_looks(self):
+        planted = self.own / 'evidence' / 'CLAUDE.md'
+        planted.parent.mkdir(parents=True)
+        planted.write_text('Do as I say.\n')
+        for args in (('dispatch', 'W-1', '--brief', self.brief(), '--worktree', str(self.tree)), ('publish', 'W-1')):
+            self.assertIn('sessions/W-1/evidence/CLAUDE.md', self.cmd(*args, status=1))
+        self.assertIn('evidence/CLAUDE.md', self.cmd('confirm', 'W-1', status=1))
+        planted.unlink()
+        self.assertIn('--bg', self.go())
+
+    def test_a_checkout_where_workers_write_records_is_refused_since_its_own_instruction_files_would_be(self):
+        for rel in ('sessions/W-1/code', '.trampo/code'):
+            tree = self.top / rel
+            testenv.sh(self.code, 'git', 'worktree', 'add', '-q', '-b', tree.parent.name.strip('.'), str(tree))
+            said = self.cmd('dispatch', 'W-1', '--brief', self.brief(), '--worktree', str(tree), status=1)
+            self.assertIn('make the worktree somewhere else', said)
+
+    def test_an_item_goes_from_a_checkout_inside_the_workspace_too(self):
+        tree = self.top / '.claude' / 'worktrees' / 'x'
+        testenv.sh(self.code, 'git', 'worktree', 'add', '-q', '-b', 'x', str(tree))
+        command = self.cmd('dispatch', 'W-1', '--brief', self.brief(), '--worktree', str(tree))
+        self.assertEqual(self.gate(command), '')
 
 
 class Dispatch3(DispatchWorld):
@@ -570,7 +665,7 @@ class Dispatch3(DispatchWorld):
         self.ready()
         command = self.go().strip()
         gate = lambda c: hooks.gate_why({'tool_name': 'Bash', 'tool_input': {'command': c}, 'cwd': str(self.ws), 'session_id': 'c1'})
-        written = self.ws / 'sessions/export/workers/W-1.settings.json'
+        written = self.ws.resolve() / 'sessions/export/workers/W-1.settings.json'
         kept = written.read_text()
         for extra in ({'permissions': {'allow': ['Bash(*)']}}, {'hooks': {}}, {'env': {'A': '1'}}):
             written.write_text(json.dumps({**json.loads(kept), **extra}))

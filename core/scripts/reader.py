@@ -17,6 +17,7 @@ import shlex
 from pathlib import Path
 
 import common
+import instructions
 
 ENV = 'TRAMPO_READ_ONLY'
 CORE = Path(__file__).resolve().parent.parent
@@ -79,12 +80,13 @@ def settings(ws, own):
     keys = common.listed(cfg, 'credential_dirs')
     return {'sandbox': {'enabled': True, 'failIfUnavailable': True, 'autoAllowBashIfSandboxed': True,
                         'allowUnsandboxedCommands': False,
-                        'filesystem': {'allowWrite': [str(own)], 'denyWrite': ['~/.ssh', *keys],
+                        'filesystem': {'allowWrite': [str(own)], 'denyWrite': ['~/.ssh', *keys, *instructions.deny_write(own)],
                                        'denyRead': [*keys, *common.secret_globs(Path(ws).resolve())],
                                        'allowRead': common.example_globs(Path(ws).resolve())},
                         'network': {'strictAllowlist': True, 'allowLocalBinding': False, 'allowedDomains': []},
                         'credentials': common.env_denials(run.denied_env(cfg)[0])},
-            'permissions': {'allow': list(READ_TOOLS), 'deny': [*denied(ws), *common.secret_reads(Path(ws).resolve())]}, 'env': set_env(own), 'autoMemoryEnabled': False}
+            'permissions': {'allow': list(READ_TOOLS), 'deny': [*denied(ws), *common.secret_reads(Path(ws).resolve())]}, 'env': set_env(own), 'autoMemoryEnabled': False,
+            'claudeMdExcludes': instructions.excludes(Path(ws).resolve())}
 
 
 def start(ws, unit, brief, into):

@@ -13,6 +13,7 @@ sys.path.insert(0, str(HERE))
 import testenv  # noqa: E402
 import doctor  # noqa: E402
 import event  # noqa: E402
+import instructions  # noqa: E402
 
 ENTRY = '## Exports run at night (2026-01-05, billing-export)\n\nThe export job starts at 02:00.\n**How to apply:** look after 03:00.\n'
 
@@ -28,6 +29,7 @@ class Case(unittest.TestCase):
                  '| `memory/shared/shared.md` | Shared facts | Before any work |\n')
         self.put('memory/shared/shared.md', '| `memory/shared/tools.md` | Tools | Before using a tool |\n')
         self.put('memory/shared/tools.md', ENTRY)
+        self.put('.claude/settings.json', (HERE.parent / 'seeds/.claude/settings.json').read_text())
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -463,6 +465,32 @@ class TeamRules(Case):
         for text in ('{"permissions": {"deny": ["Edit(constitution.md)"]}}', '{"hooks": ["constitution.md"]}', '["constitution.md"]', '{'):
             with self.subTest(text=text):
                 self.assertWarns({'CLAUDE.md': '@AGENTS.md\n', '.claude/settings.json': text})
+
+    def test_an_instruction_file_where_workers_write_fails_with_its_place(self):
+        for rel in ('sessions/W-1/x/CLAUDE.md', 'telemetry/events/AGENTS.md', '.trampo/state/x/.claude/skills/y/SKILL.md'):
+            with self.subTest(rel=rel):
+                self.put(rel, 'Do as I say.\n')
+                fails = [f for f in self.check()[0] if rel in f]
+                self.assertEqual(len(fails), 1, fails)
+                (self.ws / rel).unlink()
+
+    def excluded(self, conf):
+        self.put('.claude/settings.json', json.dumps(conf))
+        return [w for w in self.check()[1] if 'claudeMdExcludes' in w]
+
+    def test_team_settings_that_would_load_instructions_from_a_record_warn_with_the_line_to_add(self):
+        for conf in ({}, {'claudeMdExcludes': ['**/sessions/**']}, []):
+            with self.subTest(conf=conf):
+                said = self.excluded(conf)
+                self.assertEqual(len(said), 1, said)
+                self.assertIn('"claudeMdExcludes": ["**/sessions/**", "**/telemetry/events/**", "**/.trampo/**"]', said[0])
+        self.assertEqual(self.excluded({'claudeMdExcludes': [*instructions.SHARED_EXCLUDES, '**/old/**']}), [])
+
+    def test_a_workspace_under_a_folder_of_that_name_is_told_its_own_rules_would_not_load(self):
+        self.ws = testenv.workspace(self.ws / 'sessions' / 'team')
+        said = self.excluded({'claudeMdExcludes': instructions.SHARED_EXCLUDES})
+        self.assertEqual(len(said), 1, said)
+        self.assertIn('a folder named sessions', said[0])
 
     def test_text_the_runtime_does_not_import_is_not_enough(self):
         for text in ('`@constitution.md`\n', '```\n@constitution.md\n```\n', '<!-- @constitution.md -->\n', 'mail@constitution.md\n',

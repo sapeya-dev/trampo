@@ -7,6 +7,7 @@ One sentence: the end state, in the item's own words.
 The observable end state, each point checkable. Nothing here says "to confirm".
 
 ## Reads
+Your shell starts in `sessions/<item id>/`. Every path here and in the team's files is from the workspace: write it in full.
 The files to read before anything else: the item's session record, `modes/card.md`, `sessions/<run>/readiness.md`, the run rules, `memory/review/standards.md` and the rest of `memory/review/`.
 
 ## Rails
