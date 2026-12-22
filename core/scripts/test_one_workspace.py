@@ -17,6 +17,7 @@ from pathlib import Path
 from unittest import mock
 
 import testenv
+import approval
 import common
 import event
 import hooks
@@ -505,6 +506,74 @@ class ThePushCheck(unittest.TestCase):
         self.assertEqual(self.push().returncode, 0)
         self.start(self.ws)
         self.assertEqual(self.names(), [self.ws])
+
+    def commit(self, message, *paths):
+        testenv.sh(self.ws, 'git', 'add', *paths)
+        testenv.sh(self.ws, 'git', 'commit', '-qm', message)
+
+    def approved_change(self):
+        said = 'yes, change workspace.yaml'
+        testenv.sitting(self.ws, 'c2', ('human', said))
+        e = common.append(self.ws, 's1', {'ev': 'approve', 'gate': 'control file', 'by': 'Robin Vale', 'via': 'typed', 'key': 'workspace.yaml',
+                                          'msg_sha': approval.sha(said), 'msg_at': '2026-01-05T09:00:00.000Z', 'sitting': 'c2'})
+        self.commit('ledger', 'telemetry/events/s1.jsonl')
+        with (self.ws / 'workspace.yaml').open('a') as f:
+            f.write('# approved\n')
+        self.commit(f"settings\n\nApproved-by: Robin Vale {e['event_id']}", 'workspace.yaml')
+
+    def test_removing_the_planted_file_as_the_refusal_says_lets_the_approved_push_through(self):
+        self.share()
+        self.start(put(self.lab.rec, 'gate off on git'))
+        self.start(self.ws)
+        self.approved_change()
+        self.assertIn('a person removes its workspace.yaml', self.push().stderr)
+        (self.lab.rec / 'workspace.yaml').unlink()
+        r = self.push()
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_the_real_workspace_is_asked_though_its_file_was_removed_on_disk(self):
+        self.share()
+        self.start(self.ws)
+        planted = put(self.lab.rec, OPEN.replace('files', 'git\nbranch: elsewhere'))
+        self.start(planted)
+        (self.ws / 'workspace.yaml').unlink()
+        (self.ws / 'slots' / 'tracker').write_text('x\n')
+        self.commit('a slot nobody approved', 'slots/tracker')
+        for step in ('at once', 'after another start of the planted one'):
+            with self.subTest(step):
+                r = self.push()
+                self.assertIn('slots/tracker', r.stderr)
+                self.assertNotEqual(r.returncode, 0)
+            self.start(planted)
+
+    def test_each_state_of_a_folder_says_whether_it_is_asked(self):
+        put(self.lab.rec / 'held', 'one line')
+        self.commit('a sample', 'sessions/refund-letter/held/workspace.yaml')
+        old = testenv.sh(self.ws, 'git', 'rev-parse', 'HEAD')
+        (self.lab.rec / 'held' / 'workspace.yaml').unlink()
+        for name in ('file', 'working link', 'broken link', 'a folder', 'file gone', 'folder gone', 'renamed', 'no permission'):
+            (self.lab.rec / name).mkdir()
+        rec = self.lab.rec
+        put(rec / 'file', 'one line')
+        (rec / 'working link' / 'workspace.yaml').symlink_to(rec / 'file' / 'workspace.yaml')
+        put(rec / 'broken link', 'a loose link')
+        put(rec / 'a folder', 'a folder')
+        (rec / 'folder gone').rmdir()
+        put(rec / 'renamed', 'one line').rename(rec / 'new name')
+        (rec / 'no permission').chmod(0)
+        self.addCleanup((rec / 'no permission').chmod, 0o755)
+        (self.lab.aside / 'was one').mkdir()
+
+        def line(before, ref='refs/heads/main'):
+            return [f'refs/heads/main {old} {ref} {before}']
+        for folder, lines, asked in (
+                (rec / 'file', line(old), True), (rec / 'working link', line(old), True), (rec / 'broken link', line(old), True),
+                (rec / 'a folder', line(old), True), (rec / 'no permission', line(old), True), (rec / 'file gone', line(old), False),
+                (rec / 'folder gone', line(old), False), (rec / 'renamed', line(old), False), (self.lab.aside / 'was one', line(old), False),
+                (rec / 'held', line(old), True), (rec / 'held', line('0' * 40), False), (rec / 'held', line(old, 'refs/heads/side'), False),
+                (rec / 'file gone', line('1' * 40), True)):
+            with self.subTest(folder=folder.name, lines=lines):
+                self.assertEqual(prepush.is_asked(str(folder), lines), asked)
 
     def test_a_git_file_that_points_at_the_repository_makes_no_top_folder(self):
         self.share()

@@ -260,9 +260,14 @@ stop one that is trying. Known ways past, all confirmed on the system these hook
 - A no typed while a call is running is seen only once the runtime delivers it, when that call ends. A gated call
   that was already let through is not stopped by it: a person interrupts the turn for that.
 - A machine where no session has run has no pre-push hook, and a person can skip it.
-- One repository has one push check. It asks each workspace a session started in, or below, while that folder still holds
-  its `workspace.yaml`, and a refusal by any stands, so the order of the session starts does not matter. A refusal by
-  another than the last one started in says whose it is. If that folder is no workspace, a person removes its file.
+- One repository has one push check. It asks the workspace the last session started in, and each other one a session
+  started in, or below, while that folder still holds a `workspace.yaml`, one that cannot be read included. A refusal by
+  any stands, so the order of the session starts does not matter. A refusal by another than the last one says whose it
+  is. If that folder is no workspace, a person removes its file and the next push no longer asks it.
+- A file removed on disk alone does not end that while the team branch still holds it, so the workspace's own check stays
+  on. A person removes a file that does not belong from the team branch too. Two gaps stay open: with the file gone the
+  check takes the team branch to be `main`, so it says nothing for a team on another branch, and a folder that is gone or
+  renamed is not asked until a session starts in it again.
 - The hook is installed only in the workspace repository's own hooks folder. A repository whose own `core.hooksPath`
   a person set to another folder gets no hook until they unset it, and the session start says so.
 

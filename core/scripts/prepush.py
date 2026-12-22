@@ -482,14 +482,29 @@ RUNS_FOR = re.compile(r"""^sys\.exit\(prepush\.main\(\['run', ('[^\n]*?'|"[^\n]*
 
 
 def standing(ws, also):
-    """The workspaces besides `ws` the push check asks too: these, and those the hook in place names that still have their file."""
+    """The folders besides `ws` the push check may ask too: these, and those the hook in place names that are still there."""
     try:
         named = RUNS_FOR.search((hooks_dir(ws) / 'pre-push').read_text(encoding='utf-8', errors='replace'))
         held = [ast.literal_eval(named[1]), *ast.literal_eval(named[2] or '[]')] if named else []
     except (OSError, ValueError, SyntaxError):
         held = []
-    found = {common.folder_id(w): str(Path(w).resolve()) for w in [*also, *held] if os.path.isfile(Path(w) / 'workspace.yaml')}
+    found = {common.folder_id(w): str(Path(w).resolve()) for w in [*also, *held] if os.path.isdir(w)}
     return [w for key, w in found.items() if key != common.folder_id(ws)]
+
+
+def is_asked(folder, lines):
+    """Whether a folder a session started in still counts: a workspace.yaml is there, or only gone from disk and not from the team branch."""
+    try:
+        os.lstat(Path(folder) / 'workspace.yaml')
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        if call(folder, 'rev-parse', '--git-dir').returncode:
+            return False
+    except OSError:
+        return True
+    pushed = [p for p in map(str.split, lines) if p[2:3] == [f'refs/heads/{common.branch_of(folder)}'] and not ZERO.fullmatch(p[-1])]
+    held = [call(folder, 'ls-tree', p[-1], '--', 'workspace.yaml') for p in pushed]
+    return any(r.returncode or r.stdout for r in held)
 
 
 def ours(ws):
@@ -583,11 +598,12 @@ def main(argv=None, beside=()):
         return 0
     ws, remote = argv[1], (argv[2] if len(argv) > 2 else 'origin')
     text = None
-    for w in (ws, *filter(os.path.isdir, beside)):
-        by = '' if w == ws else f' (by {w}, where a session started too: if it is no workspace, a person removes its workspace.yaml)'
+    for w in (ws, *beside):
+        by = '' if w == ws else (f' (by {w}, where a session started too: if it is no workspace, a person removes its workspace.yaml, '
+                                 'from the team branch too if it is there)')
         try:
             text = sys.stdin.read() if text is None else text
-            found = run(w, remote, text.splitlines()) if ours(w) else []
+            found = run(w, remote, text.splitlines()) if (w == ws or is_asked(w, text.splitlines())) and ours(w) else []
         except Exception as e:  # the boundary: unsure is a refusal, with the reason
             print(f'push refused{by}: the pre-push check could not tell whether this push is in order ({e}). Fix what it names '
                   'and push again', file=sys.stderr)

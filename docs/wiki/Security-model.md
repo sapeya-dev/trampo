@@ -269,6 +269,10 @@ These are stated in `core/protocols/gates.md` as known ways past the hooks.
 - A no typed while a call is running is seen only once the runtime delivers it, when that call ends. It does not stop
   a gated call already let through: interrupt the turn for that.
 - A machine where no session has run has no pre-push hook, and a person can skip it.
+- The pre-push check asks every workspace of the repository that a session started in. One besides the last stops
+  counting once its `workspace.yaml` is gone, from the team branch too if it was there, or once its folder is gone or
+  renamed. With the file gone from disk the check takes the team branch to be `main`, so a team on another branch has no
+  check from that workspace until the file is back.
 - Identity is declared, never proven. There are no signatures and no cryptography.
 - The QA verdict a card needs before it closes as done is one line in `sessions/<card>/qa-report.md`, a file the
   assistant writes. The close reads the line. Nothing checks that QA ran, that a separate helper ran it, or that
