@@ -71,6 +71,20 @@ class Emit(Case):
             self.assertEqual([(e['sitting'], e['bound']) for e in (start, end)], [(f's{n}', item)] * 2)
             self.assertEqual(end['refs'], [f'R-{n}', 'abc1234'])
 
+    def test_an_items_worker_is_known_by_its_variable_and_else_by_its_checkout_or_record_folder(self):
+        tree, own, link = Path(self.tmp.name) / 'tree', Path(self.ws) / 'sessions' / 'W-2', Path(self.tmp.name) / 'link'
+        for folder in (tree, own / 'evidence', own.parent / 'W-3', own.parent / 'W-20'):
+            folder.mkdir(parents=True)
+        link.symlink_to(self.ws)
+        bound = [{'worktree': str(tree), 'workspace': str(self.ws), 'item': 'W-2'}]
+        worker = {'TRAMPO_WORKER': 'W-2'}
+        for env, cwd, item in ((worker, own, 'W-2'), (worker, tree, 'W-2'), (worker, self.ws, 'W-2'), ({}, own, 'W-2'), ({}, own / 'evidence', 'W-2'),
+                               ({}, link / 'sessions' / 'W-2', 'W-2'), ({}, tree, 'W-2'), ({}, self.ws, ''), ({}, own.parent / 'W-3', ''),
+                               ({}, own.parent / 'W-20', '')):
+            with self.subTest(env=env, cwd=str(cwd)[-20:]), mock.patch.dict(os.environ, env), \
+                    mock.patch.object(common, 'bindings', return_value=bound), contextlib.chdir(cwd):
+                self.assertEqual(event.bound_item(), item)
+
     def test_a_session_that_cannot_tell_whose_worker_writes_still_opens_and_leaves_the_field_out(self):
         gone = Path(self.tmp.name) / 'gone'
         gone.mkdir()
@@ -138,6 +152,23 @@ class Emit(Case):
         self.emit('--ev', 'wrong', '--what', 'action', '--severity', 'quality')
         self.emit('--ev', 'usage', '--usage', '{"turns": 4, "cost_usd": null}')
         self.assertEqual(self.events()[-1]['usage']['turns'], 4)
+
+    def test_a_runs_start_and_end_say_what_the_controller_ran_on_then(self):
+        f = Path(self.ws) / 'transcript.jsonl'
+        line = lambda i, model, effort: json.dumps({'type': 'assistant', 'effort': effort, 'message': {'id': f'm{i}', 'model': model}}) + '\n'
+        f.write_text(line(1, 'claude-sonnet-5-6', 'high'))
+        common.pin_transcript('c1', str(f))
+        given = dict(sid='lead', subject='export', session='c1')
+        start = event.emit(self.ws, event.emit_args(kind='run', ev='start', **given))
+        f.write_text(f.read_text() + line(2, 'claude-opus-5-6', 'medium'))
+        end = event.emit(self.ws, event.emit_args(kind='run', ev='end', outcome='abandoned', **given))
+        self.assertEqual([(e['model'], e['effort']) for e in (start, end)], [('claude-sonnet-5-6', 'high'), ('claude-opus-5-6', 'medium')])
+        f.write_text('[' * 200000 + '\n' + line(3, 'claude-opus-5-6', 'low'))
+        nested = event.emit(self.ws, event.emit_args(kind='run', ev='start', sid='deep', subject='deep', session='c1'))
+        self.assertEqual(nested['effort'], 'low')
+        blind = event.emit(self.ws, event.emit_args(kind='run', ev='start', sid='other', subject='other', session='c9'))
+        self.assertEqual((blind['model'], blind['effort']), ('unknown', 'unknown'))
+        self.assertNotIn('model', event.emit(self.ws, event.emit_args(kind='card', ev='start', sid='w', subject='W-1', session='c1')))
 
     def test_lines_only_a_hook_or_the_journal_writes_are_never_emitted_by_hand(self):
         self.emit('--ev', 'start')

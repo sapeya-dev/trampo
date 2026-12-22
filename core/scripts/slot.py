@@ -406,8 +406,10 @@ def merge_check(ws, args):
         return f'merge of {review}: {unnamed}. Nothing was merged', None, None
     given = event.merge_yes(ws, review)
     if given is None:
+        again = (f'. A yes for it is on record and used, and the same words are the same yes, whoever types them: the approver types it '
+                 f'in other words, for example "Yes, merge {review} at <the full head commit>"') if event.approvals_of(ws, event.MERGE_GATE, review) else ''
         return (f"merge needs an approver's yes naming the review request {review} that no merge has used yet: they type it in a "
-                'session and the gate hook records it, with the head commit they saw, when the merge command is run. Nothing was merged'), None, None
+                f'session and the gate hook records it, with the head commit they saw, when the merge command is run{again}. Nothing was merged'), None, None
     head = head_of(ws, review)
     if head is None:
         return (f'the head commit of {review} could not be read from the code-host slot (status), and a yes binds to the head the '

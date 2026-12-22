@@ -1780,8 +1780,8 @@ def team_commits(ws, since, now):
         return None, []
     known = since and common.git(ws, 'cat-file', '-e', f'{since}^{{commit}}')[0]
     span = [f'{since}..{tip}'] if known else [f'--since={stamp(now - NEVER_DAYS * DAY)}', tip]
-    ok, out = common.git(ws, 'log', '--reverse', '--format=%H%x1f%an', *span, timeout=60)
-    return tip, [tuple(line.split('\x1f', 1)) for line in out.splitlines()] if ok else []
+    ok, out = common.git(ws, 'log', '--reverse', '-z', '--no-show-signature', '--format=%H%x1f%an', *span, timeout=60)
+    return tip, [tuple(line.split('\x1f', 1)) for line in out.split('\0') if line] if ok else []
 
 
 def approved(ws, commit, paths):
@@ -1806,9 +1806,14 @@ def never_changed(ws, name, now, dry):
     told = load(ws, name, 'told')
     flagged = {k: v for k, v in (scan.get('flagged') or {}).items() if k not in told}
     tip, commits = team_commits(ws, scan.get('tip'), now)
+    # the workspace's own first commit came before any approver, so the first reading leaves it out
+    first = '' if scan.get('tip') or not tip else common.git(ws, 'rev-list', '--first-parent', '--max-parents=0', tip)[1]
+    versions = prepush.Versions(ws, tip, landed=True)
     for commit, author in commits:
+        if commit == first:
+            continue
         try:
-            paths = prepush.control_changes(ws, commit)
+            paths = prepush.control_changes(ws, commit, versions)
         except prepush.CannotTell:
             flagged[f'never:{commit}'] = 'a commit on the team branch could not be read; check it by hand'
             continue

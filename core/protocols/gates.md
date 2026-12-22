@@ -174,6 +174,37 @@ name does not say its effect is made strong by listing its name under `strong_ga
   is refused. Which yes was used is read from every commit of the team branch, and an id in any older shape of the
   line counts as used. So a push from a shallow clone is refused until `git fetch --unshallow origin` has run. The
   text of the change is not bound to the yes; the branch rule on the code host is what stands behind that.
+
+  Every commit of a push answers for the control files it changes. That is an edit, a deletion, a rename (both names), a
+  file mode, and a link or a submodule in a file's place. A commit with no parent answers for every control file it
+  holds. The name counts in any letter case and with any characters in it. A file, a link or a submodule in place of
+  `slots/` or another control folder needs that folder's yes. One in place of a folder above control files (`.claude`,
+  `memory`) has no name a yes can carry, so an approver approves that commit by name.
+
+  What the team reads now in a control file gives way only to a version whose own commit had the team's last change to
+  that file in its history. A yes given on a branch that had not taken that change in does not stand against it, whatever
+  its date. Any other version gives way in a merge to a later one, to the team's, or to the one git takes by itself
+  because the other side reads as it did where the two split. So a merge that brings in approved changes asks nothing, and
+  neither does a conflict settled with the team's version, also when the team changes the file again before the push. Any
+  other merge answers for the file. It gets an `Approved-by:` line, or an approver approves it by name. When the team
+  changed the file after the yes, the refusal names the file and spells out that yes, which covers the one commit. A
+  forced push that leaves out the team's own change to a control file is refused.
+
+  Every refusal for a control file says what opens the push. When the team's last commit is not in the push, that is
+  merging the team branch. When it is, and the version was still written without the team's change, the refusal names the
+  merge that brought the version in, or each one when it takes several, with the yes for it. The gate hook records a yes
+  for any commit the push check names, judged by the same code against the team branch as last fetched. When it says that
+  such a commit needs no approval, fetch the team branch and type the yes again.
+
+  Two merges are asked about although git makes them without a conflict: one that combines both sides' lines into a text
+  neither had, and one that would drop a change of the team's that git does not see. Git compares the files at the split
+  and now, so it misses a change the team made and took back, made on both sides, or chose in a merge with a yes.
+
+  A merge yes is used once for each review it names, by the message's hash or the reply's id, whatever time its record
+  carries: a merge does not read the transcript, so the time proves nothing there. The same words typed again are no new
+  yes for that review, whoever types them: the approver types it in other words, such as with the full head commit. A
+  record made by hand still opens a merge: one with an invented hash or none, or a copy under the id of the line that
+  records the use, which hides that use.
 - **storage: files.** The file changes only through `event.py journal --approval proposals/<file>.md`, after an
   approver said yes to that proposal by name; the proposal lists the file under `target:`. The health check fails a
   control file written any other way.

@@ -43,10 +43,13 @@ Setting it up:
    for the word to go.
 5. List the code repository under `repositories:` in `workspace.yaml`. Dispatch refuses any other folder.
 6. For each free item: make a worktree and branch, write the brief from `templates/brief.md`, then
-   `run.py dispatch <item> --brief <file> --worktree <dir>`. Type the command it prints. Record the move with
-   `run.py write`.
+   `run.py dispatch <item> --brief <file> --worktree <dir>`. Type the command it prints, whole and alone: it starts the worker
+   in `sessions/<item>/`, and a start that differs is refused with the line to type. It names the worker's model and effort: `run: model`
+   and `run: effort` in `workspace.yaml`, or Opus at `medium`. Record the move with `run.py write`.
 7. Each tick: `run.py state`, which also marks an item whose worker has ended and prints the command that parks it so
-   it can be dispatched again, read reports, `run.py publish <item>` for each worker that handed something over,
+   it can be dispatched again (a session whose folder is `sessions/<item>/` or the item's worktree counts as its worker)
+   and records in the run's ledger the model and effort each ended worker really used,
+   read reports, `run.py publish <item>` for each worker that handed something over,
    `run.py confirm <item>` when a worker reports, `run.py follow` to move
    the tracker, share with `sync.py`.
 
@@ -169,6 +172,8 @@ What a person still does with unattended agents:
   hold, or the other system's own approval step.
 - A worker loads the hooks only if the plugin is enabled for its session. The printed start command names the trampo
   plugin's folder, the repository root, for that reason. `run.py state` says per worker whether the gate hook was seen.
+- A worker starts in its record folder. Dispatch hands it the team's rules and settings, and a team hook runs in it from the
+  workspace, but the `cwd` in that hook's input is the record folder.
 - Sub-agents a worker starts are not known to load hooks.
 - The tick has no real runtime in its tests. A fake launch program stands in.
 - The mock's branch rule is a model of a code host's, not a copy of one.

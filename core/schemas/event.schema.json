@@ -210,7 +210,7 @@
     },
     "model": {
       "type": "string",
-      "description": "on a spawn"
+      "description": "on a spawn, the model most replies of the worker really used; on the start and the end of a run, the controller's own at that moment; unknown when its transcript does not say"
     },
     "effort": {
       "enum": [
@@ -220,9 +220,14 @@
         "medium",
         "high",
         "xhigh",
-        "max"
+        "max",
+        "unknown"
       ],
-      "description": "on a spawn"
+      "description": "as model, for the effort"
+    },
+    "dispatched": {
+      "type": "boolean",
+      "description": "on a spawn run.py wrote for a dispatched worker, from its transcript; no command takes it"
     },
     "what": {
       "enum": [

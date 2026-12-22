@@ -95,10 +95,30 @@ branch rule on the code host. The same words typed again later are a new yes. A 
 must carry the text and the time of a message in the transcript, and a record a commit cites may not leave the ledger
 or change in it.
 
+Every commit in the push is read, the first commit of a merged branch included, and so is every kind of change: a
+deletion, a rename, a file mode, a link or a submodule in place of a file or of a whole control folder. A name counts in
+any letter case and with any characters in it. After a push the check allows, each control file reads as the team last
+shared it, or as an approver said yes to in a commit that already had the team's last change to that file in its history.
+A file whose name differs only in letter case from a control file is an exception on a disk that ignores case (#210).
+So a merge needs its own yes when its version is in no parent, or when it replaces what the team reads now by a version
+written without it: an approver the team removed doesn't come back through an edit approved on a branch that had not seen
+the removal. A merge needs none for bringing in approved changes, or for settling a conflict with the team's version,
+also when the team changes the file again before the push.
+
 Known limits: a copy that reached the team branch before this rule, or past the hook, with another time or none cannot
-be told from a second message. A merge yes is weaker: an exact copy of a used one opens no second merge, but a merge
-reads the ledger alone and never the transcript, so a record written by hand, a copy with another time included, does.
-What stands before that is the gate hook, which keeps a session from writing the ledger.
+be told from a second message.
+
+A merge yes is used once for each review it names. It counts as used by the message's hash or the reply's id, the gate
+and the review, in any letter case, so a copy of a used record opens no second merge because its time, session or
+approver was changed. The same words typed again are no new yes, whoever types them: the refused merge asks for other
+words, such as the full head commit. A yes is used up when the code host reports the merge done, not when it refuses or
+fails. A merge reads the ledger alone and never the transcript, so that it also runs on a machine without it. These
+still pass: a record written by hand, which a copy with an invented hash, with its hash removed or given another
+review's id is; a used record copied under the id of the line that records its use, which hides that use because the
+first of two lines with one id counts; a copy of a record whose use this clone has not received; one message for a review
+written in two ways that differ in more than letter case, such as `#R1` and `R1`, on a code host that takes both; and
+two merges of one review started at the same moment, which both reach the code host. What stands before the first is the gate hook, which keeps a session from
+writing the ledger.
 
 The text of the change is not bound to the yes. The branch rule on the code host is what stands behind that.
 
@@ -114,7 +134,9 @@ the yes the hook accepts, and of any whose changed paths git cannot list. So a c
 hook, or with it off, is seen within a tick. A person reverts it or approves it by name. `agent.py monitor <name>
 --dry-run` prints it as `would tell:`. The monitor counts a used yes by its record's id alone, so that commits already
 on the branch stay valid: it does not tell of a commit that cites a copied record. In a shallow clone it knows only the
-uses in the commits that clone holds.
+uses in the commits that clone holds. It always tells of a merged commit with no parent that holds a control file, since
+nothing there says who the approvers were. It does not tell of a merge that settled a conflict by keeping one side whole,
+since the history does not say which side was the team's.
 
 The gate hook also refuses a session's write to: the declared name and working areas in the machine's config
 folder, the git user name, the ask slot's records, the session ledger, the runtime's own transcripts (the one the
@@ -289,6 +311,29 @@ These are stated in `core/protocols/gates.md` as known ways past the hooks.
   the evidence above the line is true. A person who needs to know reads the report.
 - A worker loads the hooks only if the plugin is enabled for its session, and sub-agents a worker starts are not
   known to load them.
+- A dispatched worker's shell writes its checkout and that checkout's git paths, its own record, `telemetry/events/`, this
+  copy's `.trampo/state/` without the folders a yes, an item or a proof is read from, the team's `run: writable_dirs` and
+  the runtime's temporary folder. The rest of the workspace is refused, names that do not exist yet included: control
+  files, instruction files, runbooks, `.trampo/agents/` and other items' records (new). The runtime lets a session's shell
+  write the whole folder it starts in, whatever its settings say, so this rests on the worker starting in its record
+  folder. It was checked with a script in one print-mode session on macOS, and on Linux in a container, where the
+  runtime's own sandbox package ran the same rules. What stays open:
+  - Not tested: a background worker with a login, and whether the rules are still there after a resume or a compaction.
+  - The start check compares the command as it was typed with the line dispatch printed. A card agent's worker is started by the team's own program, which
+    no check reads: start it in the record folder too, as the example in `docs/agents.md` does.
+  - A folder built elsewhere and then moved into the record brings its `CLAUDE.md` or `.claude/` along, since the sandbox
+    judges only the folder that is moved. On Linux, which takes no pattern, a script can also write such a file below the top of
+    the record, and a `workspace.yaml` anywhere in it. Workers, read workers and every session under the team's `claudeMdExcludes` line load no instructions
+    from there. A skill in such a folder is not covered by that setting: a session with no sandbox that reads a file
+    beside it is shown the skill. So the health check fails on any such file, and dispatch, publish and confirm stop
+    until a person has read it and removed it.
+  - That line also leaves out the instruction files of any other folder named `sessions` a person's session reads, a code
+    repository's included. A workspace kept under a folder of that name would lose its own rules, and the health check
+    warns.
+  - The runtime itself refuses a shell write to some files of a checkout, such as `.claude/skills/`,
+    `.claude/settings.json`, `.mcp.json` and a new `.claude/`. A merge or a rebase that changes one stops half-way, as it
+    did before: the worker parks, and a person does that step. The checkout's `CLAUDE.md` and `AGENTS.md` are the
+    worker's to change.
 - A worker's session does not start from the environment of the shell that typed its start: the runtime's background
   service gives it its own, which may hold a person's credentials. A worker's and a read worker's sandbox takes a
   fixed list of credential variables from every shell command, by name (`DENIED_ENV` in `core/scripts/common.py`: code

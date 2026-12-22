@@ -45,6 +45,11 @@ it by file and line until a person removes it.
   `close --outcome` ends it. A `done` end needs `--goal-met`, and a review's names what it read: `--refs <review>,<head>`.
   No other session closes with `--refs`: a helper's review is one `spawn` line, kind `review`, in the ledger of the session
   that started it, with `--worker`, `--outcome done` and the same `--refs`.
+- `run.py state` and `run.py confirm` write one `spawn` line, kind `run`, per worker session and item of a run in the run's
+  ledger, marked `dispatched`, which `event.py` has no flag for, with the item as its subject and the model and effort
+  most of its replies used, read from the worker's transcript once it has ended or its item is confirmed. Others it used are in the note, and what the transcript does not say is `unknown`. A
+  run's `start` and `end` carry the controller's own model and effort at that moment. When the line cannot be written,
+  the command says why in one line, answers as it would have, and the next `state` tries again.
 - The prompt hook writes one `touch` per prompt, `cause: untagged`, with `prompt_origin` (`human`, `loop`, `peer`,
   `notification`). At close the session emits one tagged touch per prompt from a person that changed the work.
 - `--fp <system>:<failure-class>` and `--prior found|missed|none` type a failure so a repeat is found by its class.

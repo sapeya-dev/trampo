@@ -65,7 +65,7 @@ SOURCES = ('tracker', 'chat', 'email', 'monitoring', 'person', 'other')
 RISKS = ('low', 'medium', 'high')
 PRIORS = ('found', 'missed', 'none')
 OUTCOMES = ('done', 'parked', 'abandoned', 'no-action', 'card-raised', 'handed-off')
-EFFORTS = ('off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
+EFFORTS = ('off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'unknown')
 WHATS = ('direction', 'action')
 SEVERITIES = ('safety', 'quality', 'velocity')
 # what became of one review finding: posted by the agent, then decided by a person or left undecided when the change
@@ -195,21 +195,42 @@ def bound_item():
         return os.environ[run.WORKER_ENV]
     try:
         here = Path(os.path.realpath(os.getcwd()))
-        trees = [(Path(os.path.realpath(str(b.get('worktree')))), str(b.get('item'))) for b in common.bindings()]
+        trees = [(Path(os.path.realpath(folder)), str(b.get('item'))) for b in common.bindings()
+                 for folder in (str(b.get('worktree')), Path(str(b.get('workspace')), 'sessions', str(b.get('item'))))]
         return next((item for tree, item in trees if tree in (here, *here.parents)), None if common.unread_bindings() else '')
     except (OSError, ValueError):
         return None
+
+
+def replies(session):
+    """(model, effort) of each reply in the session's own transcript, in order; 'unknown' where it does not say."""
+    seen = {}
+    for raw in (common.pinned_transcript(session) or '').split('\n'):
+        try:
+            e = json.loads(raw)
+        except (ValueError, RecursionError):
+            continue
+        msg = e.get('message') if isinstance(e, dict) and e.get('type') == 'assistant' and not e.get('isSidechain') else None
+        model = msg.get('model') if isinstance(msg, dict) else None
+        # the runtime's own notices stand in the transcript as replies of this model
+        if isinstance(model, str) and model != '<synthetic>':
+            seen[str(msg.get('id') or len(seen))] = (model if re.fullmatch(r'[\w.:/@\[\]-]{1,80}', model) else 'unknown',
+                                                     e.get('effort') if e.get('effort') in EFFORTS else 'unknown')
+    return list(seen.values())
 
 
 def emit(ws, a):
     why = emit_problem(ws, a)
     if why:
         sys.exit(why)
-    ev = {'kind': a.kind, 'ev': a.ev, **{k: getattr(a, k) for k in FIELDS}, 'who': identity(ws) or None}
+    ev = {'kind': a.kind, 'ev': a.ev, **{k: getattr(a, k) for k in FIELDS}, 'who': identity(ws) or None,
+          'dispatched': getattr(a, 'dispatched', None)}
     if a.goal_met:
         ev['goal_met'] = a.goal_met.strip()
     if a.ev in ('start', 'end', 'spawn'):
         ev.update(sitting=getattr(a, 'session', None) or common.runtime_session_id() or None, bound=bound_item())
+    if a.kind == 'run' and a.ev in ('start', 'end'):
+        ev['model'], ev['effort'] = (replies(ev['sitting']) or [('unknown', 'unknown')])[-1]
     if a.ev == 'start':
         ev.update(core_version=common.core_version(), modes_sha=modes_sha(ws))
     return append(ws, a.sid, ev)
@@ -638,10 +659,12 @@ def merge_yes(ws, review):
     """The newest approver's yes to merging this review request that no merge has used, or None. It carries the head commit
     the approver saw."""
     import approval
-    ids = {e.get('approval') for e in load_events(ws)[0] if e.get('ev') == 'spend' and e.get('key') == review}
-    given = approvals_of(ws, MERGE_GATE, review)
-    spent = {approval.yes_of(e) for e in given if e.get('event_id') in ids}
-    left = [e for e in given if approval.yes_of(e) not in spent]
+    events = [e for e in load_events(ws)[0] if common.same(e.get('key'), review)]
+    ids = {e.get('approval') for e in events if e.get('ev') == 'spend'}
+    spent = {mark for e in events if e.get('ev') == 'approve' and e.get('gate') == MERGE_GATE and e.get('event_id') in ids
+             for mark in approval.marks_of(e)}
+    # a use is recorded by the line's id, so a line with none could be used again and again
+    left = [e for e in approvals_of(ws, MERGE_GATE, review) if e.get('event_id') and not approval.marks_of(e) & spent]
     return left[-1] if left else None
 
 

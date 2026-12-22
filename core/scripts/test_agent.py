@@ -980,8 +980,7 @@ class PromotedRunbooks(CardAgentWorld):
         self.assertTrue(self.in_git(self.REL))
 
 
-class NeverList(World):
-    """The monitor reads the watched agents' commits on the shared branch for a change no agent may make."""
+class NeverListWorld(World):
 
     def setUp(self):
         super().setUp()
@@ -1007,6 +1006,10 @@ class NeverList(World):
 
     def research(self):
         return ' '.join(n['research'] for n in agent.load(self.watch, 'agents-monitor', 'notices').values())
+
+
+class NeverList(NeverListWorld):
+    """The monitor reads the watched agents' commits on the shared branch for a change no agent may make."""
 
     def test_an_agents_commit_that_changes_a_control_file_is_told_once_and_again_only_for_a_new_commit(self):
         sha = self.commit('agents/card-agent.yaml', 'kind: card\ninterval: 1\n')
@@ -1075,10 +1078,10 @@ class NeverList(World):
 
         reads = agent.prepush.control_changes
 
-        def fails(ws, commit):
+        def fails(ws, commit, *how):
             if commit == sha:
                 raise agent.prepush.CannotTell('git diff-tree failed')
-            return reads(ws, commit)
+            return reads(ws, commit, *how)
         with mock.patch.object(agent.prepush, 'control_changes', fails):
             self.assertEqual(self.mon()[0], 'told')
             self.mon()
@@ -1104,6 +1107,70 @@ class NeverList(World):
         self.mon()
         self.assertEqual(len([n for n in self.notes() if 'no agent may change' in n]), 1)
         self.assertIn(recent, self.research())
+
+
+class NeverListMerges(NeverListWorld):
+    """The same reading of roots, merges and names as the push check, over commits that already landed."""
+
+    def git(self, *args):
+        return testenv.sh(self.watch, 'git', *args)
+
+    def approved(self, rel, text):
+        e = common.append(self.watch, 's1', {'ev': 'approve', 'gate': 'control file', 'by': 'Robin Vale', 'via': 'typed',
+                                             'key': 'agents/', 'msg_sha': '0' * 64, 'sitting': 'x1'})
+        self.commit('telemetry/events/s1.jsonl', None, who='Robin Vale', message='ledger')
+        return self.commit(rel, text, message=f"agent card-agent: interval\n\nApproved-by: Robin Vale {e['event_id']}")
+
+    def merged(self, *options):
+        self.git('merge', '-q', '--no-ff', '-m', 'merge', *options)
+        return self.git('rev-parse', 'HEAD')
+
+    def test_a_control_file_with_a_name_git_quotes_is_told(self):
+        for name in ('slots/\u00e9', 'slots/a "b"'):
+            sha = self.commit(name, '#!/bin/sh\n')
+            self.mon()
+            self.assertIn(sha, self.research(), name)
+
+    def test_a_merged_root_commit_is_told_and_the_workspaces_own_first_commit_is_not(self):
+        self.assertEqual(self.mon()[0], 'quiet')
+        self.git('checkout', '-q', '--orphan', 'side')
+        root = self.commit('slots/tracker', '#!/bin/sh\n')
+        self.git('checkout', '-q', 'main')
+        self.merged('--allow-unrelated-histories', 'side')
+        self.mon()
+        self.assertIn(root, self.research())
+
+    def test_a_merge_that_undoes_an_approved_change_is_told(self):
+        self.commit('agents/x.yaml', 'one\n', days=8)
+        self.git('branch', 'side')
+        self.approved('agents/x.yaml', 'two\n')
+        self.git('checkout', '-q', 'side')
+        self.commit('notes.md', 'x\n')
+        merge = self.merged('-s', 'ours', 'main')
+        self.git('checkout', '-q', '-B', 'main', 'side')
+        self.mon()
+        self.assertIn(merge, self.research())
+
+    def test_a_merge_that_brings_approved_changes_or_settled_a_conflict_stays_quiet(self):
+        self.commit('agents/x.yaml', 'one\n', days=8)
+        self.git('branch', 'plain')
+        self.git('branch', 'other')
+        self.approved('agents/x.yaml', 'two\n')
+        self.git('checkout', '-q', 'plain')
+        self.commit('notes.md', 'x\n')
+        self.merged('main')
+        self.git('checkout', '-q', 'other')
+        self.approved('agents/x.yaml', 'three\n')
+        self.merged('-X', 'theirs', 'plain')
+        self.git('checkout', '-q', '-B', 'main', 'other')
+        self.assertEqual(self.mon()[0], 'quiet', self.notes())
+
+    def test_an_author_name_with_a_line_separator_does_not_stop_the_reading(self):
+        self.commit('notes.md', 'x\n', who='x\u2028y')
+        sha = self.commit('slots/tracker', '#!/bin/sh\n')
+        self.mon()
+        self.assertIn(sha, self.research())
+
 
 class ReleaseMonitorWorld(World):
     def setUp(self):
@@ -3805,7 +3872,7 @@ class ProofWorker2(ProofWorkerWorld):
         self.assertEqual(words[words.index('--permission-mode') + 1], 'dontAsk')
         self.assertNotIn('bypassPermissions', self.line(f))
         settings = json.loads(Path(words[words.index('--settings') + 1]).read_text())
-        self.assertEqual(set(settings), {'sandbox', 'permissions', 'env', 'autoMemoryEnabled'})
+        self.assertEqual(set(settings), {'sandbox', 'permissions', 'env', 'autoMemoryEnabled', 'claudeMdExcludes'})
         self.assertEqual(set(settings['permissions']), {'allow', 'deny'})
         self.assertEqual(sorted(settings['permissions']['allow']), ['Bash', 'Glob', 'Grep', 'Read'])
         self.assertIs(settings['sandbox']['autoAllowBashIfSandboxed'], True)
