@@ -671,6 +671,77 @@ class StartFolder(DispatchWorld):
         self.assertEqual(self.gate(command), '')
 
 
+class ModelAndEffort(DispatchWorld):
+    """What a worker is started on: the team's `run: model` and `effort`, or Opus at medium."""
+    PLAIN = '--model opus --effort medium --permission-mode'
+    REFUSED = {'an unknown effort': ('  effort: heroic\n', 'low, medium, high, xhigh, max'),
+               'an effort in capitals': ('  effort: Medium\n', 'low, medium, high, xhigh, max'),
+               'an empty effort': ('  effort:\n', 'low, medium, high, xhigh, max'),
+               'a number': ('  effort: 3\n', 'low, medium, high, xhigh, max'),
+               'a list': ('  effort:\n    - high\n', 'low, medium, high, xhigh, max'),
+               'an empty model': ('  model:\n', 'fable, opus, sonnet, haiku'),
+               'an empty model in quotes': ("  model: ''\n", 'fable, opus, sonnet, haiku'),
+               'a model number': ('  model: 5\n', 'fable, opus, sonnet, haiku'),
+               'a model list': ('  model:\n    - opus\n', 'fable, opus, sonnet, haiku'),
+               'a misspelled alias': ('  model: opuss\n', 'fable, opus, sonnet, haiku'),
+               'the account default': ('  model: default\n', 'fable, opus, sonnet, haiku'),
+               'a space': ('  model: claude-opus-5-6 --bare\n', 'fable, opus, sonnet, haiku'),
+               'a semicolon': ('  effort: high; touch x\n', 'low, medium, high, xhigh, max'),
+               'a quote': ("  model: claude-o'pus\n", 'fable, opus, sonnet, haiku'),
+               'a substitution': ('  model: claude-$(touch x)\n', 'fable, opus, sonnet, haiku'),
+               'a leading dash': ('  model: -claude-opus-5-6\n', 'fable, opus, sonnet, haiku'),
+               'a list for the block': ('  - model: opus\n', 'run: is not a block'),
+               'a word for the block': (None, 'run: is not a block')}
+    TAKEN = {'no block': ('', PLAIN), 'an empty block': ('run:\n', PLAIN), 'no keys': ('run:\n  pool: 3\n', PLAIN),
+             'an effort only': ('run:\n  effort: high\n', '--model opus --effort high '),
+             'a model only': ('run:\n  model: sonnet\n', '--model sonnet --effort medium '),
+             'both': ('run:\n  model: fable\n  effort: "max"\n', '--model fable --effort max '),
+             'a full name': ('run:\n  model: claude-opus-5-6\n', '--model claude-opus-5-6 --effort medium '),
+             'a provider name': ('run:\n  model: us.anthropic.claude-opus-5-6-v1:0\n', '--model us.anthropic.claude-opus-5-6-v1:0 '),
+             'a long context': ('run:\n  model: opus[1m]\n', "--model 'opus[1m]' --effort medium ")}
+
+    def setUp(self):
+        super().setUp()
+        self.ready()
+        self.cfg = self.ws / 'workspace.yaml'
+        self.base = self.cfg.read_text()
+
+    def gate(self, command):
+        return hooks.gate_why({'tool_name': 'Bash', 'tool_input': {'command': command}, 'cwd': str(self.ws), 'session_id': 'c1'}) or ''
+
+    def test_every_valid_setting_is_in_the_line_and_the_line_passes_the_start_check(self):
+        for name, (block, want) in self.TAKEN.items():
+            with self.subTest(name):
+                self.cfg.write_text(self.base + block)
+                command = self.go()
+                self.assertIn(f' {want}', command)
+                self.assertEqual(self.gate(command), '')
+
+    def test_a_setting_that_is_not_valid_starts_nothing_and_names_the_valid_words(self):
+        for name, (lines, said) in self.REFUSED.items():
+            with self.subTest(name):
+                self.cfg.write_text(self.base + ('run: opus\n' if lines is None else 'run:\n' + lines))
+                self.assertIn(said, self.go(status=1))
+                self.assertIsNone(run.last_dispatch(self.ws, 'W-1'))
+                self.assertTrue(any(said in f for f in doctor.check(self.ws)[0]))
+
+    def test_an_item_keeps_the_line_it_was_dispatched_with_when_the_setting_changes(self):
+        command = self.go()
+        for block in ('run:\n  model: sonnet\n  effort: high\n', 'run:\n  effort: heroic\n'):
+            self.cfg.write_text(self.base + block)
+            self.assertEqual(self.gate(command), '')
+            self.assertIn('dispatch` printed', self.gate(command.replace('--effort medium', '--effort high')))
+        self.assertIn('dispatch` printed', self.gate(command.replace('--model opus --effort medium ', '')))
+
+    def test_an_item_dispatched_before_the_upgrade_starts_with_its_own_line_only(self):
+        command = self.go()
+        binding = common.binding_files()[0]
+        old = {k: v for k, v in json.loads(binding.read_text()).items() if k not in ('model', 'effort')}
+        binding.write_text(json.dumps(old))
+        self.assertIn('dispatch` printed', self.gate(command))
+        self.assertEqual(self.gate(command.replace('--model opus --effort medium ', '')), '')
+
+
 class OddPath(DispatchWorld):
     folder = "the team's $HOME (1) "
 
