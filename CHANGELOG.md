@@ -7,6 +7,7 @@ was built from. Unless an entry says more, upgrading means setting `core_version
 ## [Unreleased]
 
 ### Fixed
+- A push no longer hangs when a machine-wide pre-push hook reads the terminal and then calls the repository's own hook (issue #252). Since 0.12.0 that second call waited for someone to type. It now ends at once, since the first call has checked the push. A first call that gets no pushed refs, because a hook before it kept its input, is refused and says so. **Upgrade:** nothing to do.
 - A restarted controller is told how its running workers can hear it again (issue #247) (new). A restarted session has a new address, and a worker follows only the one that dispatched it. `run.py state` now says so under each such worker and prints the commands that replace it with one that follows this session, in the same worktree, with no person needed. The new worker starts a new conversation; to keep the old one, a person types the line `state` prints, and `state` goes on saying it after that, since no record shows what was typed. A new worker's goal also says what to answer when a message claims to come from its restarted controller. **Upgrade:** a team already in a run changes nothing in its workers: after the next restart run `run.py state` and follow it, also for workers an older version dispatched. Copy the section "After a restart of this session" from the run mode's seed into your `modes/run.md`.
 
 ## [0.12.0] - 2026-12-22

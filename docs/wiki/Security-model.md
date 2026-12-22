@@ -171,7 +171,8 @@ A standing grant is a written entry in `memory/shared/grants.md` that opens a ga
   no say in them. A hook installed by an earlier version is replaced at the next session start.
 - Before it runs a chained hook, the pre-push hook sets `TRAMPO_PASS_PRE_PUSH`. A pre-push hook that finds it set does the
   whole check and runs no chained hook, so nothing calls itself without end and setting it by hand skips no check. It does
-  skip the chained hooks. A chained hook may call back from a folder that is in no repository: the push is then judged as
+  skip the chained hooks. A call back with a closed input or the terminal as input brings no refs and ends at once: git itself
+  always hands its refs over, so a push started by hand with the mark is still checked. A chained hook may call back from a folder that is in no repository: the push is then judged as
   the workspace's own. One that closed its input hands over no refs, so that second run has nothing to judge. Git itself
   always hands them over, and the first run judged them.
 - A push is the workspace's own when git's answer says so or when the hook runs in the workspace's top folder. So a push
