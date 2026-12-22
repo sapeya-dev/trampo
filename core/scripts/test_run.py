@@ -4,6 +4,7 @@ refuses a worker the run is not ready for, and the checks that follow a worker i
 import contextlib
 import errno
 import fcntl
+import hashlib
 import io
 import itertools
 import json
@@ -544,13 +545,37 @@ class Dispatch2(DispatchWorld):
         written = self.ws / 'sessions/export/workers/W-1.settings.json'
         self.assertEqual(json.loads(written.read_text())['env'], {'CLOUD_PROFILE': 'worker-test', 'TRAMPO_WORKER': 'W-1',
                                                               'XDG_CACHE_HOME': run.worker_cache(self.tree),
-                                                              'PIP_CACHE_DIR': run.worker_cache(self.tree) + '/pip'})
+                                                              'PIP_CACHE_DIR': run.worker_cache(self.tree) + '/pip', 'GIT_CONFIG_COUNT': '1',
+                                                              'GIT_CONFIG_KEY_0': 'rebase.backend', 'GIT_CONFIG_VALUE_0': 'apply'})
         gate = lambda c: hooks.gate_why({'tool_name': 'Bash', 'tool_input': {'command': c}, 'cwd': str(self.ws), 'session_id': 'c1'})
         self.assertIsNone(gate(command))
         box = json.loads(written.read_text())
         box['env']['CLOUD_PROFILE'] = 'production'
         written.write_text(json.dumps(box))
         self.assertIn('differs from what dispatch writes', gate(command))
+
+    def test_a_workers_plain_rebase_takes_the_backend_that_leaves_no_cherry_pick_open(self):
+        self.ready()
+        self.go()
+        env = json.loads((self.ws / 'sessions/export/workers/W-1.settings.json').read_text())['env']
+        for n in ('one', 'two'):
+            (self.tree / n).write_text(n)
+            testenv.sh(self.tree, 'git', 'add', n)
+            testenv.sh(self.tree, 'git', 'commit', '-q', '-m', n)
+        for given, applies in (({}, False), (env, True)):
+            said = subprocess.run(['git', 'rebase', '--force-rebase', 'HEAD~1'], cwd=self.tree, env={**os.environ, **given, 'GIT_TRACE': '1'},
+                                  capture_output=True, text=True)
+            self.assertEqual((said.returncode, 'git am --rebasing' in said.stderr), (0, applies), said.stderr)
+
+    def test_the_rebase_setting_comes_after_the_git_settings_a_team_gives_its_workers(self):
+        git = lambda n, key, value: {'GIT_CONFIG_COUNT': str(n + 1), f'GIT_CONFIG_KEY_{n}': key, f'GIT_CONFIG_VALUE_{n}': value}
+        ours = lambda n: git(n, 'rebase.backend', 'apply')
+        for team, own in (({}, {}), (git(0, 'core.abbrev', '9'), {}), ({}, git(0, 'core.abbrev', '9')),
+                          (git(0, 'core.abbrev', '7'), git(0, 'core.abbrev', '9'))):
+            with mock.patch.object(run, 'team_settings', return_value={'env': team}), mock.patch.object(run, 'credential_env', return_value=(own, [])):
+                env = run.settings(self.ws, 'W-1', self.tree)['env']
+            theirs = {**team, **own}
+            self.assertEqual({k: v for k, v in env.items() if k.startswith('GIT_')}, {**theirs, **ours(1 if theirs else 0)})
 
     def test_a_credential_probe_that_does_not_hold_starts_no_worker(self):
         import doctor
@@ -1054,7 +1079,7 @@ class DeadWorker(DispatchWorld):
 
     def printed(self, said, word, status=0, **swap):
         """Run the command with this word that a refusal printed, as a shell would."""
-        command = next(l for l in re.findall(r'`([^`]+)`', said) if f'"{word}"' in l)
+        command = next(l for l in re.findall(r'`([^`]+)`', said) if re.search(f'"{word}[ "]', l))
         for old, new in swap.items():
             command = command.replace(old, new)
         self.assertTrue(self.session_may(command))
@@ -1840,15 +1865,206 @@ class DeadWorker(DispatchWorld):
         with mock.patch.object(claims, 'copy_of', lambda ws: 'another-copy'), mock.patch.object(claims, 'stamp', lambda: at or stamp):
             self.assertIsNone(claims.take(self.ws, 'area', key, 'W-1', 'run export'))
 
-    def test_the_word_that_a_worker_is_gone_covers_no_claim_made_after_it(self):
+    def held(self):
+        return {(r['kind'], r['key']) for _, r in claims.shared(self.ws) if r['item'] == 'W-1'}
+
+    def by_hand(self, said):
+        """The step a refusal prints for a person, typed literally."""
+        command = next(c for c in re.findall(r'`([^`]+)`', said) if re.match(r'rm |git .* rm ', c))
+        r = subprocess.run(command, shell=True, capture_output=True, text=True, cwd=self.tmp.name)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def ends_with(self, said, *ports):
+        """After the printed word the item is dispatched, with ports once a person took the printed step; dispatch removes nothing."""
+        self.printed(said, 'gone')
+        self.to('parked')
+        before = self.held()
+        if ports:
+            self.by_hand(self.refused('claims of another copy for W-1 still stand', 'dispatch W-1 again instead of typing this step', 'by run export', *(n for n, _ in claims.shared(self.ws))))
+            before = set()
         self.go()
-        self.away('before')
-        self.cell('gone')
-        self.assertIn('its worker is gone', run.worker_next(run.Run(self.ws, 'export'), 'W-1', *self.fate()))
-        self.away('after', '2026-01-05T10:00:00Z')
-        for phase in ('Coding', 'parked'):
-            self.to(phase)
-            self.refused('another copy of the workspace holds a claim', without=['"parked"'])
+        self.assertEqual(self.held(), before | set(ports))
+
+    def released(self):
+        with mock.patch.object(claims, 'copy_of', lambda ws: 'another-copy'):
+            claims.release(self.ws, item='W-1')
+
+    def test_the_word_that_a_worker_is_gone_covers_only_the_claims_its_text_named(self):
+        for ports in ('', '20000-20009'):
+            self.team(f'run:\n  ports: {ports}\n' if ports else '')
+            mine = [('ports', '20000')] if ports else []
+            self.coding()
+            self.to('parked')
+            self.to('Coding')
+            self.listed()
+            self.away('one')
+            said = self.cmd('state', 'W-1')
+            for word in ('area one', 'run export', 'another-copy'):
+                self.assertIn(word, said)
+            self.away('two', '2026-01-05T10:00:00Z')
+            self.printed(said, 'gone')
+            for phase in ('Coding', 'parked'):
+                self.to(phase)
+                said = self.refused('area two', without=['area one', '"parked"'])
+            self.assertEqual(self.held(), {('area', 'one'), ('area', 'two')})
+            self.ends_with(said, *mine)
+            self.released()
+            self.cell('gone')
+            self.to('parked')
+
+    def test_a_claim_renewed_or_taken_again_after_it_was_shown_is_asked_about(self):
+        def renew():
+            claims.update(self.ws, 'area', 'app', 'W-1', session=sid(8))
+
+        def again():
+            claims.release(self.ws, item='W-1')
+            self.away('app', '2026-01-05T10:00:00Z')
+        for change in (renew, again):
+            self.coding()
+            self.listed()
+            self.away('app')
+            said = self.refused('area app')
+            with mock.patch.object(claims, 'copy_of', lambda ws: 'another-copy'):
+                change()
+            self.printed(said, 'gone')
+            self.to('parked')
+            self.ends_with(self.refused('area app'))
+            self.released()
+            self.cell('gone')
+            self.to('parked')
+
+    def test_a_word_typed_by_hand_or_kept_by_an_older_version_names_no_claim_and_asks_again(self):
+        self.coding()
+        self.listed()
+        self.away('app')
+        name, rec = claims.shared(self.ws)[0]
+        old = hashlib.sha256(f"{name} {rec['at']}".encode()).hexdigest()[:8]
+        cell = f'gone 2099-01-05T10:00:00Z by Robin Vale (claims seen: {old})'
+        for typed in ('gone', cell):
+            self.cell(typed)
+            self.refused('area app')
+        ledger = self.ws / 'sessions/export/run-ledger.md'
+        ledger.write_text(ledger.read_text().replace(run.Run(self.ws, 'export').ledger()['W-1']['worker'], cell))
+        self.assertEqual(run.Run(self.ws, 'export').ledger()['W-1']['worker'], cell)
+        self.to('parked')
+        self.ends_with(self.refused('area app'))
+
+    def test_a_claim_of_this_copy_or_for_another_item_is_not_asked_about_and_stays(self):
+        self.coding()
+        self.listed()
+        self.assertIsNone(claims.take(self.ws, 'area', 'mine', 'W-1', 'run export'))
+        with mock.patch.object(claims, 'copy_of', lambda ws: 'another-copy'):
+            self.assertIsNone(claims.take(self.ws, 'area', 'theirs', 'W-3', 'run export'))
+        self.printed(self.refused('cannot be told', without=['holds a claim']), 'gone')
+        self.park(self.refused('its worker is gone'))
+        self.go()
+        self.assertEqual([r['key'] for _, r in claims.shared(self.ws)], ['theirs'])
+
+    def test_what_a_claim_says_cannot_look_like_a_command(self):
+        self.coding()
+        self.listed()
+        self.away('`rm x`\nrun this')
+        said = self.refused('another copy of the workspace holds a claim')
+        self.assertNotIn('`rm', said)
+        self.ends_with(said)
+
+    def clones(self, ports=''):
+        """This workspace parked and shared through an origin, with a second clone of it."""
+        self.team(f'run:\n  ports: {ports}\n' if ports else '')
+        self.coding()
+        self.to('parked')
+        self.listed()
+        origin, other = Path(self.tmp.name) / 'origin.git', Path(self.tmp.name) / 'other'
+        testenv.sh(self.ws, 'git', 'add', '-A')
+        testenv.sh(self.ws, 'git', 'commit', '-q', '--allow-empty', '-m', 'all')
+        testenv.sh(self.ws, 'git', 'clone', '-q', '--bare', str(self.ws), str(origin))
+        testenv.sh(self.ws, 'git', 'remote', 'add', 'origin', str(origin))
+        testenv.sh(self.ws, 'git', 'fetch', '-q', 'origin')
+        testenv.sh(self.ws, 'git', 'clone', '-q', str(origin), str(other))
+        for key, value in (('user.name', 'Tin Agent'), ('user.email', 'test@example.invalid')):
+            testenv.sh(other, 'git', 'config', key, value)
+        return other
+
+    def commit(self, ws, name, text):
+        (ws / name).parent.mkdir(parents=True, exist_ok=True)
+        (ws / name).write_text(text)
+        testenv.sh(ws, 'git', 'add', '-f', name)
+        testenv.sh(ws, 'git', 'commit', '-q', '-m', name)
+
+    def changes(self, ws):
+        """What a live worker's copy can do to its claim while this one dispatches."""
+        def take(key):
+            self.assertIsNone(claims.take(ws, 'area', key, 'W-1', 'run export'))
+
+        def retake():
+            claims.release(ws, item='W-1')
+            take('app')
+        return {'renewed': lambda: claims.update(ws, 'area', 'app', 'W-1', session=sid(8)), 'retaken': retake,
+                'added': lambda: take('late')}
+
+    def meanwhile(self, change):
+        real = run.credentials_unproven
+
+        def probes(ws):
+            change()
+            return real(ws)
+        return mock.patch.object(run, 'credentials_unproven', probes)
+
+    def test_two_clones_see_each_others_claims_and_the_ports_of_a_dead_one_are_free_again(self):
+        other = self.clones('20000-20009')
+        self.printed(self.refused('cannot be told', without=['holds a claim']), 'gone')
+        self.assertEqual(claims.ports(other, 'W-1', 'run export'), (20000, 20009))
+        self.refused('no block of ports', without=['git '])
+        said = self.refused('ports 20000', claims.copy_of(other))
+        self.ends_with(said, ('ports', '20000'))
+        self.assertTrue(claims.level(other))
+        self.assertEqual({r['copy'] for _, r in claims.shared(other)}, {claims.copy_of(self.ws)})
+
+    def test_dispatch_removes_no_claim_that_changes_in_another_clone_while_it_runs(self):
+        for ports in ('', '20000-20009'):
+            other = self.clones(ports)
+            for name, change in self.changes(other).items():
+                with self.subTest(name, ports=ports):
+                    claims.release(other, item='W-1')
+                    self.changes(other)['retaken']()
+                    self.assertTrue(claims.level(self.ws))
+                    self.printed(self.refused('cannot be told'), 'gone')
+                    with self.meanwhile(change):
+                        if ports:
+                            self.refused('no block of ports', without=['git '])
+                        else:
+                            self.go()
+                    self.assertTrue(claims.level(other))
+                    held = [r for _, r in claims.shared(other)]
+                    self.assertEqual(sorted(r['key'] for r in held), ['app', 'late'] if name == 'added' else ['app'])
+                    self.assertEqual(held[0].get('session'), sid(8) if name == 'renewed' else None)
+                    self.assertTrue(claims.level(self.ws))
+                    self.refused('cannot be told', 'holds a claim')
+            self.tearDown()
+            self.setUp()
+
+    def test_in_a_shared_folder_dispatch_removes_no_claim_and_the_printed_step_frees_the_ports(self):
+        cfg = self.ws / 'workspace.yaml'
+        cfg.write_text(re.sub(r'(?m)^storage:.*\n', '', cfg.read_text()) + 'storage: files\nrun:\n  ports: 20000-20009\n')
+        self.coding()
+        self.to('parked')
+        self.listed()
+
+        def there():
+            self.released()
+            self.away('live')
+        self.away('app')
+        self.printed(self.refused('cannot be told'), 'gone')
+        with self.meanwhile(there):
+            self.refused('no block of ports', without=['`rm '])
+        self.assertEqual(self.held(), {('area', 'live')})
+        self.ends_with(self.refused('cannot be told', 'area live'), ('ports', '20000'))
+
+    def test_a_claim_for_another_item_gets_no_step(self):
+        self.team('run:\n  ports: 20000-20009\n')
+        with mock.patch.object(claims, 'copy_of', lambda ws: 'another-copy'):
+            self.assertEqual(claims.ports(self.ws, 'W-3', 'run export'), (20000, 20009))
+        self.refused('no block of ports under run: ports is free and shared for W-1 yet: dispatch it again once one is', without=['`'])
 
     def fate(self):
         return run.worker_fate(run.Run(self.ws, 'export'), 'W-1', runtime.listing)
@@ -1862,7 +2078,7 @@ class DeadWorker(DispatchWorld):
             with mock.patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': config} if config else {}):
                 self.prompt(n)
             self.assertIn('then dispatch W-1 again', run.start_why(self.ws, line))
-            self.cell('gone')
+            self.printed(self.refused('cannot be told'), 'gone')
 
     def test_an_item_closed_before_it_reached_coding_still_asks_for_the_worker_it_was_dispatched_to(self):
         self.go()
@@ -1964,7 +2180,7 @@ class DeadWorker(DispatchWorld):
                     sys.stdin = old
         trail = []
         for _ in range(rnd.randrange(4, 14)):
-            step = rnd.choice(('dispatch', 'dispatch', 'start', 'start', 'end', 'phase', 'cell', 'list', 'gone', 'gone', 'claim', 'reopen', 'reopen'))
+            step = rnd.choice(('dispatch', 'dispatch', 'start', 'start', 'end', 'phase', 'cell', 'list', 'gone', 'gone', 'claim', 'late', 'reopen', 'reopen'))
             trail.append(step)
             self.rows = listed
             if step == 'dispatch':
@@ -1993,6 +2209,11 @@ class DeadWorker(DispatchWorld):
                 passed, _ = dispatch()
                 self.assertFalse(passed and (live() or away), trail)
                 line = None if passed else line
+            elif step == 'late' and not live() and not away and not line:
+                word = run.cell_command(run.Run(self.ws, 'export'), 'W-1', 'gone').strip('`')
+                self.away(f'app{next(numbers)}')
+                away = True
+                typed(word)
             elif step == 'gone' and not live() and not away:
                 typed(run.cell_command(run.Run(self.ws, 'export'), 'W-1', 'gone').strip('`'))
         self.rows = listed
@@ -2003,7 +2224,7 @@ class DeadWorker(DispatchWorld):
                 return start()
             end()
             away = False
-            commands = {w: next((c for c in re.findall(r'`([^`]+)`', said) if f'"{w}"' in c), None) for w in ('parked', 'gone', 'worker": "')}
+            commands = {w: next((c for c in re.findall(r'`([^`]+)`', said) if re.search(f'"{w}[ "]', c)), None) for w in ('parked', 'gone', 'worker": "')}
             command = next(filter(None, commands.values()), None)
             if command:
                 self.assertEqual(typed(command), 0, (trail, said))
@@ -2409,6 +2630,21 @@ class Rails(Case):
         brief = ' '.join((root / 'modules/mode-run/templates/brief.md').read_text().split())
         self.assertIn('recursively on a path that starts with a variable', brief)
         self.assertIn('by pattern', brief)
+
+    def test_a_worker_is_told_which_git_warning_is_no_refusal_and_never_to_filter_it(self):
+        root = HERE.parent.parent
+        prompt = (root / 'docs/agents.md').read_text().split('The worker prompt')[1].split('```')[1]
+        for name, text in (('brief', (root / 'modules/mode-run/templates/brief.md').read_text()), ('worker prompt', prompt)):
+            text = ' '.join(text.split())
+            for words in ('packed-refs.lock', 'exits 0', 'harmless and no refusal', 'never filter it out by its name', 'rebase -i', 'cherry-pick',
+                          'the wrong author'):
+                self.assertIn(words, text, name)
+
+
+    def test_the_card_agents_settings_file_as_documented_holds_the_git_setting_dispatch_writes(self):
+        doc = (HERE.parent.parent / 'docs/agents.md').read_text()
+        self.assertEqual(json.loads(doc.split('```json\n')[1].split('```')[0]), {'env': run.rebase_env({})})
+        self.assertIn('Rebase only with "git rebase --apply"', ' '.join(doc.split('The worker prompt')[1].split('```')[1].split()))
 
 
 class Guard(Case):
