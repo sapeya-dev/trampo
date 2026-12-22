@@ -275,7 +275,7 @@ class Families(PromoteWorld):
 
     def test_findings_without_a_family_or_in_other_or_in_an_unknown_word_propose_nothing(self):
         for word in (None, 'other', 'banana'):
-            self.found(word, *self.rare(f'label-{word}'))
+            self.found(word, *self.rare(f'label-{word}'.lower()))
         self.promote()
         self.assertEqual(self.headings(), [])
 
