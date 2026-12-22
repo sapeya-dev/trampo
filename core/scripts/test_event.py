@@ -862,6 +862,7 @@ class CardClose(Case):
         self.run_cmd(*self.DONE)
         self.stage('billing.md', '- the export moved\n')
         self.stage('ledger.md', '- closes at midnight\n')
+        self.record('runbook: ledger.md')
         systems = Path(self.ws) / 'runbooks/systems'
         with mock.patch.object(event, 'append', side_effect=PermissionError('no')):
             for _ in range(3):
@@ -1143,7 +1144,12 @@ class CardClose(Case):
         'from item folder': 'runbook: runbooks/ledger.md, runbooks/audit.md', 'dot': 'runbook: ./{A}, ./{B}', 'abs': 'runbook: {WS}/{A}, {WS}/{B}',
         'names after path': 'runbook: {A}, audit.md', 'two lines': 'runbook: {A}\nrunbook: {B}', 'team home': 'runbook: runbooks/systems/ledger.md, runbooks/systems/audit.md',
         'angle': 'runbook: <{A}>, <{B}>', 'crlf': 'runbook: {A}, {B}\r', 'Runbooks:': 'runbooks: {A}, {B}', 'team folder': 'runbook: systems/ledger.md, systems/audit.md',
-        'bold outside the colon': '- **Runbook**: {A}\n  and {B}', 'beside another file': 'runbook: sessions/item-12/runbooks/a.txt, {A}, {B}'}
+        'bold outside the colon': '- **Runbook**: {A}\n  and {B}', 'beside another file': 'runbook: sessions/item-12/runbooks/a.txt, {A}, {B}',
+        'bullets with a bracket': 'runbook:\n- {A} (new system)\n- {B} (new system)', 'bullets with a dash': 'runbook:\n- {A} - closes at midnight\n- {B} - yearly',
+        'bullets with a colon': 'runbook:\n- {A}: closes at midnight\n- {B}: yearly', 'bold bullets with a colon': 'runbook:\n- **{A}:** new\n- `{B}`: new',
+        'the owner\'s example': 'runbook:\n- {A} (new)\n- runbooks/billing.md: written after the incident, see c\n- {B}',
+        'a remark after a comma': 'runbook:\n- {A}, closes at midnight\n- {B}', 'a remark that wraps': 'runbook:\n  - {A} (new, see\n    the notes: all of them)\n  - {B}',
+        'a nested remark': 'runbook:\n1. {A}: new\n   - said: by the owner\n2. {B}', 'on the line, then a bullet': 'runbook: {A} (new)\n- {B}'}
     NAMES_NOTHING = {
         'folder only': 'runbook: sessions/item-12/runbooks/', 'braces': 'runbook: sessions/item-12/runbooks/{{ledger,audit}}.md', 'none learned': 'runbook: none learned',
         'none learned, a note': 'runbook: none learned, ledger.md and audit.md are notes', 'no line': 'nothing', 'placeholder': 'runbook: <the staged paths>',
@@ -1181,7 +1187,15 @@ class CardClose(Case):
         'quoted': ('> runbook: see CHANGES.md', ''), 'not a runbook': ('runbook: not CHANGES.md', ''),
         'code fence': ('```\nrunbook: {N}\n```', 'CHANGES.md'), 'comment': ('<!--\nrunbook: {N}\n-->', 'CHANGES.md'),
         'name then words': ('runbook: {A}\nCHANGES.md holds the diff', 'ledger.md'), 'dash and remark': ('runbook: `{A}` - new, CHANGES.md is a note', 'ledger.md'),
-        'full stop and remark': ('runbook: {A}. CHANGES.md is a note', 'ledger.md'), 'left in, then a path': ('runbook: left in the notes, {N}', '')}
+        'full stop and remark': ('runbook: {A}. CHANGES.md is a note', 'ledger.md'), 'left in, then a path': ('runbook: left in the notes, {N}', ''),
+        'left in wraps': ('runbook: left in\n{N}', ''), 'left in, then a bullet': ('runbook: left in\n- {N}', ''), 'none learned, then a bullet': ('runbook: none learned\n- {N}', ''),
+        'a bullet left in wraps': ('runbook:\n- left in\n  {N}', ''), 'a remark wraps': ('runbook: {A} - explained in\n{N}', 'ledger.md'),
+        'a remark wraps, indented': ('runbook:\n- {A} (new, see\n  {N})', 'ledger.md'), 'a wrapped line with a remark': ('runbook: {A} - new\n  {N} - a note', 'ledger.md'),
+        'a nested bullet': ('runbook:\n- {A} (new)\n  - {N}', 'ledger.md'), 'a nested bullet under the line': ('runbook: {A} (new)\n  - {N}', 'ledger.md'),
+        'the same line': ('runbook:\n- {A} (new), {N}', 'ledger.md'), 'a heading': ('runbook:\n- {A} (new)\n## Notes\n- {N}', 'ledger.md'),
+        'another key': ('runbook:\n- {A} (new)\nnotes:\n- {N}', 'ledger.md'), 'another key in a bullet': ('runbook:\n- {A} (new)\n- notes: {N}\n- {N}', 'ledger.md'),
+        'prose, then a bullet': ('runbook:\n- {A} (new)\nThe diff is in\n- {N}', 'ledger.md'), 'a blank line': ('runbook:\n- {A} (new)\n\n- {N}', 'ledger.md'),
+        'a bullet of an outer list': ('- close-out\n  - runbook: {A} (new)\n- {N}', 'ledger.md'), 'words, then a bullet': ('runbook:\n- {A} (new)\n- wrote the diff\n- {N}', 'ledger.md')}
 
     def test_a_file_the_entry_mentions_and_does_not_list_stays_staged(self):
         self.card('runbook: none learned')
@@ -1351,7 +1365,9 @@ class CardClose(Case):
                 self.stage(name, head + (body and f'{body}\nround {n} {name}\n'))
             listed = {name for name in made if rnd.random() < .5}
             named = {name.split('/')[-1] for name in listed if name.rpartition('/')[0] in ('', 'systems')}
-            self.record('runbook: ' + ', '.join(self.ITEM + name for name in sorted(listed)))
+            remarks = rnd.choice(('', '', ' (new)', ' - new, see a.md', ': new'))
+            self.record('runbook:' + (''.join(f'\n- {self.ITEM}{name}{remarks}' for name in sorted(listed)) if remarks else
+                                      ' ' + ', '.join(self.ITEM + name for name in sorted(listed))))
             before = self.files()
             self.assertIsNone(event.runbook_line(self.ws, sid)[0])
             promoted, _, refused = event.promote_runbooks(self.ws, 'item-12')

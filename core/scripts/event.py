@@ -730,7 +730,8 @@ RUNBOOK_LINE = re.compile(r'(?mi)^runbook:[ \t]*([^<\s].*)$')
 RUNBOOK_PATH = re.compile(r'(?<![\w./-])(?:sessions/[\w.-]+/)?runbooks/[\w./-]+\.md')
 RUNBOOK_LABEL = re.compile(r'(?i)[ \t>#*+`_\d.)\[\]x-]*runbooks?[*_`]*:[*_`]*')
 # a path or a link to one that ends its item, or that a remark follows
-RUNBOOK_ITEM = re.compile(r'(?:\d+[.)]\s+)?(?:\[[^\]]*\]\()?[`*<]*([\w./-]+\.\w+)[`*>)]*(?:(?P<whole>(?:\.[`*]*)?\s*$)|\.\s|\s+[(\[\u2013\u2014-])')
+RUNBOOK_ITEM = re.compile(r'(?:\d+[.)]\s+)?(?:\[[^\]]*\]\()?[`*<]*([\w./-]+\.\w+)[`*>)]*(?:(?P<whole>(?:\.[`*]*)?\s*$)|[.:][`*]*(?:\s|$)|\s+[(\[\u2013\u2014-])')
+LIST_BULLET = re.compile(r'(?:[-*+]|\d+[.)])\s')
 
 
 def runbook_line(ws, sid):
@@ -767,24 +768,30 @@ def waiting_paths(ws, item):
 
 
 def named_runbooks(ws, item):
-    """The file names listed in the "runbook:" entries of the item's record; the first thing that is no path ends a list."""
+    """The file names listed in the "runbook:" entries of the item's record; a remark ends its own bullet, other words the list."""
     record = Path(ws) / 'sessions' / item / 'session.md'
     try:
         text = record.read_text(encoding='utf-8', errors='replace') if record.is_file() else ''
     except OSError:
         text = ''
-    names, listing = set(), False
+    names, listing, remark = set(), False, None
     for line in text.splitlines():
         label = RUNBOOK_LABEL.match(line)
-        listing = bool(label or listing and line.strip(' \t>'))
+        indent = len(line) - len(line.lstrip(' \t>'))
+        if not label and remark is not None and indent > remark and line[indent:]:
+            continue
+        # a wrapped remark may put a path first on its line, so only the next bullet beside it goes on with the list
+        listing = bool(label or line[indent:] and (listing or indent == remark and LIST_BULLET.match(line, indent)))
+        listed, remark = False, None
         for part in re.split(r'[,;]|(?:^|\s)and\s', line[label.end() if label else 0:]) if listing else ():
             part = part.lstrip(' \t>*+`<-')
             found = RUNBOOK_ITEM.match(part)
+            listed = listed or bool(found)
             path = found and Path(found[1])
             if path and path.parent.name in ('', 'runbooks', 'systems') and ('sessions' not in path.parts or f'sessions/{item}/' in path.as_posix()):
                 names.add(path.name)
             if part and not (found and found['whole'] is not None):
-                listing = False
+                listing, remark = False, indent if listed else None
                 break
     return names
 

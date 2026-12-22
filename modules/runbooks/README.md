@@ -88,8 +88,11 @@ A flow a card staged is read by the same check before it is promoted, and one th
 
 The `runbook:` entry is a list, on one line, wrapped or as bullets under it, with commas, semicolons, "and" or line ends between
 its items. An item is a path, `runbooks/<system>.md`, `systems/<system>.md` or the file name alone, and may be bold, a link or in
-backticks. The first thing that is no path ends the list, so a file named in a remark, in brackets or after `none learned` or
-`left in` is not listed: `runbook: ledger.md (CHANGES.md is a note)` lists `ledger.md` alone.
+backticks. A remark after a path, in brackets or after a dash, a colon, a comma or a full stop, ends its own line: nothing after
+it on that line or on the lines it wraps to is listed, and the next bullet at the same indent that starts with a path is. Below a
+remark only a bullet goes on with the list, since a wrapped remark can also put a path first on its line. A line or bullet that
+starts with other words, `none learned` and `left in` among them, ends the list: `runbook: ledger.md (CHANGES.md is a note)`
+lists `ledger.md` alone.
 
 ## With the other parts
 
