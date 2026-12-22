@@ -69,6 +69,9 @@ EVERYDAY = (
     ('Bash', {'command': 'at -l'}),
     ('Bash', {'command': 'systemd-run --user --scope make test'}),
     ('Bash', {'command': 'kill 4242'}),
+    ('Bash', {'command': "git commit -m 'Refuse `launchctl load x`'"}),
+    ('Bash', {'command': "git commit -m '(claude --bg x) is refused'"}),
+    ('Bash', {'command': """jq '.a | ("agent.py start a")' f"""}),
 )
 SAID = 'the agents monitor'
 # a worker's file-tool write meets the fence on its sandbox before the agent-launch check
