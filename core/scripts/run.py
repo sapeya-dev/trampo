@@ -930,14 +930,18 @@ def refused_entry(key, n, why):
     return f'run: {key}, entry {n}, {why}: no worker starts until a person fixes it'
 
 
+# the lists under run: that hold a worker back: an item lost from one leaves it less guarded than the team believes
+GUARD_LISTS = ('credential_dirs', 'credential_env', 'denied_env', 'forbidden_domains', 'outward_tools', 'probe_must_fail', 'probe_must_pass')
+
+
 def credential_env(cfg):
     """(the variables every worker starts with, the lines under run: credential_env that are not NAME=value)."""
     env, bad = {}, []
-    for n, line in enumerate(common.listed(cfg, 'credential_env'), 1):
+    for n, line in common.entries(cfg, 'credential_env'):
         m = CREDENTIAL_VAR.fullmatch(line.strip())
         if m:
             env[m.group(1)] = m.group(2)
-        else:
+        elif line:
             bad.append(refused_entry('credential_env', n, 'is not NAME=value'))
     return env, bad
 
@@ -962,10 +966,8 @@ def needed():
 def denied_env(cfg):
     """(the variables no worker's command starts with, why a name under run: denied_env starts no worker)."""
     names, bad, given = list(common.DENIED_ENV), [], credential_env(cfg)[0]
-    if cfg.get('denied_env') is not None and not isinstance(cfg['denied_env'], list):
-        bad.append('run: denied_env is not a list of names: no worker starts until a person fixes it')
     needs = needed()
-    for n, name in enumerate(common.listed(cfg, 'denied_env'), 1):
+    for n, name in ((n, v) for n, v in common.entries(cfg, 'denied_env') if v):
         why = ('is not a variable name (the list takes names only)' if not ENV_NAME.fullmatch(name)
                else f'lists {name}, which is also under run: credential_env, which gives it to every worker' if name in given
                else f'lists {name}, which a worker needs' if name in needs else None)
@@ -996,6 +998,10 @@ def team_problems(cfg):
     """What in the team's worker settings no worker may start under. The one check dispatch, an agent's start and the
     health check share."""
     env, bad = credential_env(cfg)
+    for key in GUARD_LISTS:
+        bad += [refused_entry(key, n, 'is not filled in') for n, v in common.entries(cfg, key) if not v]
+        if cfg.get(key) is not None and not isinstance(cfg[key], list):
+            bad.append(f'run: {key} is not a list, one "- item" per line ([] for none): no worker starts until a person fixes it')
     if env and not (common.listed(cfg, 'probe_must_pass') and common.listed(cfg, 'probe_must_fail')):
         bad.append('run: credential_env is proven by nothing: list a probe under run: probe_must_pass (the worker credentials '
                    'reach the test account) and one under run: probe_must_fail (they do not reach a production one)')
