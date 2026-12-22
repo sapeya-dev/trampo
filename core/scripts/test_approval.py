@@ -3,6 +3,7 @@
 standing grant. Nothing the assistant writes counts as a yes, and the files that decide who may say it are guarded."""
 import contextlib
 import io
+import itertools
 import json
 import os
 import random
@@ -1399,10 +1400,55 @@ class PushesThatRunNoHook(Case):
         super().setUp()
         self.code = testenv.workspace(self.ws / 'code')
         (self.code / 'workspace.yaml').unlink()
+        self.elsewhere = testenv.workspace(Path(self.tmp.name) / 'elsewhere')
+        (self.elsewhere / 'workspace.yaml').unlink()
         self.linked = Path(self.tmp.name) / 'linked'
         testenv.sh(self.ws, 'git', 'add', 'workspace.yaml')
         testenv.sh(self.ws, 'git', 'commit', '-q', '-m', 'workspace')
         testenv.sh(self.ws, 'git', 'worktree', 'add', '-q', '-b', 'side', str(self.linked))
+
+    # A stands for the act, C for a code repository in the workspace, E for one elsewhere, L for a linked worktree
+    PLACES = {
+        'workspace': ('A', 'cd C && cd .. && A', '(cd C); A', '(cd C && git status); A', 'cd C | cat; A', 'if true; then A; fi', '{ A; }', '! A', 'for i in 1; do A; done',
+                      'cd -- . && A', "sh -c 'A'", "(cd C; ls); bash -c 'A'", 'bash <<EOF\nA\nEOF', 'if cd C; then cd ..; A; fi', 'cd L && A', 'pushd L && A'),
+        'code': ('cd C && A', 'pushd C && A', 'cd -- C && A', '(cd C; A)', 'if cd C; then A; fi', '{ cd C && A; }', "cd C && sh -c 'A'", '(cd C && bash <<EOF\nA\nEOF\n)',
+                 'cd E && A', 'pushd E && A && popd', '(cd E && A)', 'while cd E; do A; break; done'),
+        'unknown': ('cd "$X" && A', 'pushd C; popd; A', 'false || cd C; A', 'if x; then cd C; fi; A')}
+    ACTS = {'skip': 'git send-pack x main', 'mark': 'TRAMPO_PASS_PRE_PUSH=1 git push', 'place': 'git --work-tree=.. push', 'set': 'git config core.hooksPath .githooks',
+            'unset': 'git config --local --unset core.hooksPath', 'read': 'git config --get-all core.hooksPath ".*"'}
+
+    def line(self, form, act):
+        names = {'A': act, 'C': 'code', 'E': str(self.elsewhere), 'L': str(self.linked)}
+        return re.sub(r'\b[ACEL]\b', lambda m: names[m[0]], form)
+
+    def machine_hooks(self):
+        conf, shared = Path(self.tmp.name) / 'machine.conf', Path(self.tmp.name) / 'shared'
+        shared.mkdir()
+        conf.write_text(f'[core]\n\thooksPath = {shared}\n')
+        return mock.patch.dict(os.environ, {'GIT_CONFIG_GLOBAL': str(conf)})
+
+    def test_the_folder_a_command_runs_in_decides(self):
+        with self.machine_hooks():
+            for (place, forms), (kind, act) in itertools.product(self.PLACES.items(), self.ACTS.items()):
+                for line in (self.line(form, act) for form in forms):
+                    with self.subTest(line):
+                        self.assertEqual('skips' in (self.bash(line) or ''), place == 'workspace' and kind != 'read')
+
+    def test_a_config_file_is_the_repository_it_belongs_to(self):
+        for form in ('--file F', '-f F', '--file=F', '-fF', 'set --file F'):
+            for file, refused in (('.git/config', True), (f'{self.ws}/.git/config', True), ('code/.git/config', False), (f'{self.elsewhere}/.git/config', False),
+                                  ('code/.gitconfig', False), ('$X/config', False)):
+                line = f'git config {form.replace("F", file)} core.hooksPath hooks'
+                with self.subTest(line):
+                    self.assertEqual('skips' in (self.bash(line) or ''), refused)
+
+    def test_unsetting_the_hooks_folder_is_refused_only_where_the_machine_has_its_own(self):
+        lines = ('git config --unset core.hooksPath', 'git config unset core.hooksPath', 'git config --unset-all core.hooksPath ".*"')
+        self.assertEqual([self.bash(line) for line in lines], [None] * 3)
+        with self.machine_hooks():
+            for line in lines:
+                self.assertIn('skips', self.bash(line) or '', line)
+            self.assertIsNone(self.bash('git config --global --unset core.hooksPath'))
 
     def test_each_is_refused_in_the_workspaces_repository(self):
         for cmd in ('git send-pack origin main', 'git-send-pack ../origin.git main', '"$(git --exec-path)/git-send-pack" ../origin.git main',

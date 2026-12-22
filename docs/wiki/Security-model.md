@@ -295,7 +295,8 @@ These are stated in `core/protocols/gates.md` as known ways past the hooks.
   text can't tell the folder, a check that needs it lets the command through: after branches that end in different
   folders, after a `cd` behind `||`, and for a function's commands when a later `cd` moves. An `if`, a `&&` or a loop
   with a `cd` is read as if it ran once. The agent check does not read a quoted argument this way, so a commit message
-  in single quotes that names a command in backticks passes in a worker. Still missed: a command in a heredoc whose body
+  in single quotes that names a command in backticks passes in a worker, and so does a group inside a text given to a
+  shell: `bash -c '(launchctl load x)'`. Still missed: a command in a heredoc whose body
   is given to a shell, or in a `case` inside a substitution that is an argument (`cat "$(case a in a) ...;; esac)"`,
   `cat <(case a in a) ...;; esac)`); a control file written, or a push piped, in backticks or a quoted substitution; and
   zsh's own forms `repeat 3 { }`, `=( )`, `{x}` with no spaces and `if [[ ]] { }`.
@@ -320,7 +321,11 @@ These are stated in `core/protocols/gates.md` as known ways past the hooks.
   a gated call already let through: interrupt the turn for that.
 - A machine where no session has run has no pre-push hook, and a person can skip it.
 - The pre-push hook runs in git's own push from a repository where a session start installed it, and nowhere else. The
-  gate hook refuses the ways around it that an honest session could type. These get past both:
+  gate hook refuses the plain forms of a push that skips it, written out in a folder the text tells. These get past both:
+  - `git send-pack`, or `git config core.hooksPath <folder>` and a push after it, in a folder the text doesn't tell:
+    `cd "$DIR" && git send-pack ...`, `git -C "$DIR"`, after `cd -` or `popd`, or after a `cd` that may not have run;
+  - the hooks folder moved in another way: the `core` section removed, or a config file outside the repository written
+    with `--file`;
   - an alias stored earlier that runs `git send-pack`, a program name built at run time, and a script or another
     language that pushes;
   - a push from another clone of the workspace, where no session has run, or one told of a copy of its git folder from

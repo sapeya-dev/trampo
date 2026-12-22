@@ -1665,25 +1665,43 @@ PUSH_BYPASS = ('this skips git\'s own hooks, where the team\'s boundary check ru
 # git runs no pre-push hook for these two
 SENDS = re.compile(r'(?<![\w-])(?:git-)?(?:send-pack|http-push)(?![\w.-])')
 MOVES_PUSH = {'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'TRAMPO_PASS_PRE_PUSH'}
-MOVES_HOOKS = re.compile(r'(?i)^config (?!(?:get|list) |(?:.* )?(?:--get\S*|--list|-l) ).*(?<!\S)core\.hookspath (?!-)')
+CONFIG_TAKES = ('-f', '--file', '--type', '--default', '--comment', '--value', '--url', '--blob')
+
+
+def moves_hooks(ws, args, folder):
+    """Whether this `git config` moves the folder the workspace's hooks run from. None: ask which repository it is run in."""
+    import prepush
+    opts, words = shellread.options(args, CONFIG_TAKES)
+    verb = words.pop(0) if words[:1] in (['set'], ['unset'], ['get'], ['list']) else ''
+    if not words or words[0].lower() != 'core.hookspath' or verb in ('get', 'list') or any(o.startswith('--get') for o in opts):
+        return False
+    if verb == 'unset' or {'--unset', '--unset-all'} & set(opts):
+        outside = prepush.hooks_paths(ws)[1]
+        if not outside or prepush.same_folder(outside, prepush.hooks_dir(ws)) or {'--global', '--system'} & set(opts):
+            return False
+    elif len(words) < 2:
+        return False
+    file = opts.get('--file') or opts.get('-f')
+    return prepush.same_folder(os.path.dirname(os.path.join(folder, file)), prepush.common_git_dir(ws)) if file else None
 
 
 def push_skips(cmd, ws, cwd):
     """Whether the line sends this workspace's commits with no pre-push hook, or tells git or the hook of another place."""
     import prepush
     kept, names = set(), lambda words: {w.partition('=')[0] for w in words if '=' in w} & MOVES_PUSH
-    for _, toks in shellread.calls(cmd):
-        start, rest = shellread.program_at(toks), shellread.unwrapped(toks) or ['']
-        if toks[start:start + 1] in ([], ['export'], ['declare'], ['typeset'], ['readonly']) or shellread.texts_to_run(toks):
+    for folder, toks in shellread.placed_within(cmd, str(cwd)):
+        # an unknown folder is no repository: only a full path on the command still names one
+        folder, start = folder or os.sep, shellread.program_at(toks)
+        rest = toks[start:] or ['']
+        if rest[0] in ('', 'export', 'declare', 'typeset', 'readonly') or shellread.texts_to_run(toks):
             kept |= names(toks)
         if rest[0] == 'unset':
             kept -= set(rest)
-        if rest[0] == 'cd' and len(rest) == 2:
-            cwd = os.path.join(cwd, os.path.expanduser(rest[1]))
         program, at, place, aliases = os.path.basename(rest[0]), 1, [], {}
         while program == 'git' and at < len(rest) and rest[at].startswith('-'):
             option = rest[at:at + (2 if rest[at] in shellread.GIT_VALUE_OPTIONS else 1)]
-            place += option if option[0].partition('=')[0] in ('-C', '--git-dir', '--work-tree') else []
+            folder = os.path.join(folder, os.path.expanduser(option[-1])) if option[0] == '-C' else folder
+            place += option if option[0].partition('=')[0] in ('--git-dir', '--work-tree') else []
             if option[0] == '-c' and option[-1].lower().startswith('alias.'):
                 key, _, value = option[-1].partition('=')
                 aliases[key.lower().split('.')[1]] = value
@@ -1692,9 +1710,12 @@ def push_skips(cmd, ws, cwd):
         if not call or call[1:2] in (['--help'], ['-h']):
             continue
         sends = call[0] in ('send-pack', 'http-push') or call[0].lower() in aliases and any(map(SENDS.search, aliases.values()))
-        moved = kept | names(toks[:start]) or any(o.startswith(('--git-dir', '--work-tree')) for o in place)
-        if sends or call[0] == 'push' and moved or MOVES_HOOKS.search(' '.join(call)):
-            ok, here = common.git(cwd, *place, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+        moved = kept | names(toks[:start]) or place
+        hooks_moved = call[0] == 'config' and moves_hooks(ws, call[1:], folder)
+        if hooks_moved:
+            return True
+        if sends or call[0] == 'push' and moved or hooks_moved is None:
+            ok, here = common.git(folder, *place, 'rev-parse', '--path-format=absolute', '--git-common-dir')
             if ok and os.path.samefile(here, prepush.common_git_dir(ws)):
                 return True
     return False
