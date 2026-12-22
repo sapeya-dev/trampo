@@ -664,6 +664,14 @@ def direct_slot_why(ws, data, cmd):
     return None
 
 
+def opener(name, words):
+    """The yes to show a person for the one thing waiting, which works during a turn too, or the older offer for a name read as a no."""
+    yes = f'Yes, go ahead with {name}'
+    if approval.verdict(yes, name) == 'yes':
+        return f'the yes that opens it is "{yes}"'
+    return f'a yes sent between turns may use other words ({", ".join(words) or "none here"}): the name {name} reads as a no'
+
+
 def gated_why(ws, cfg, data, cmd):
     why = direct_slot_why(ws, data, cmd)
     if why:
@@ -702,8 +710,8 @@ def gated_why(ws, cfg, data, cmd):
         store.parent.mkdir(parents=True, exist_ok=True)
         store.write_text(json.dumps(waiting), encoding='utf-8')
         if why:
-            how = (f'It is the one gated action waiting in this sitting, so a yes typed from here on may use its own words '
-                   f'({", ".join(words)}) without naming {subject}' if len(waiting) == 1 and words else
+            how = (f'It is the one gated action waiting in this sitting, so '
+                   f'{opener(subject, words)}' if len(waiting) == 1 and words else
                    f'{len(waiting)} gated actions are waiting in this sitting ({"; ".join(sorted(waiting))}), so the yes must '
                    f'name {subject}')
             return f'"{gate}" is a gated action.\n{why}.\n{how}'
@@ -793,8 +801,7 @@ def outside_why(ws, cfg, data, path):
         return None
     others = [k for k in waiting if k != name]
     how = (f'{len(waiting)} writes wait for a yes in this sitting ({", ".join(sorted(waiting))}), so the yes must name the file'
-           if others else 'It is the one write waiting in this sitting, so a yes typed from here on may name it as ' + ' or '.join(
-               json.dumps(a) for a in [name, *words]))
+           if others else 'It is the one write waiting in this sitting, so ' + opener(name, words))
     where = (f'"{gate}" is a gated action, and writing {path} is one' if gate != 'outside the workspace' else
              f'{path} is outside the workspace, the temp folder and the working areas a person declared, and this workspace asks '
              'first there')

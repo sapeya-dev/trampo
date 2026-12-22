@@ -173,6 +173,14 @@ def described(text, also):
     return any(re.search(rf'(?<![\w-]){re.escape(a)}' + (r'(?![\w-])' if re.search(r'\d', a) else ''), text, re.I) for a in also)
 
 
+def beside(text, key):
+    """The text without the subject's whole name, if the name holds a refusal or condition word among others and the text says more."""
+    if key.endswith('/') or not (NO.search(key) or CONDITION.search(key)) or NO.fullmatch(key) or CONDITION.fullmatch(key):
+        return text
+    rest = re.sub(rf'(?<![\w-]){re.escape(key)}(?![\w-])', '_', text, flags=re.I)
+    return rest if re.search(r'[^\W_]', rest) else text
+
+
 # a refusal that points back at the thing just agreed to: "don't send it", "not that one", "hold this"
 POINTS_BACK = re.compile(r"\b(?:no|not|don'?t|wait|hold|stop)\b(?:\W+[\w']+){0,2}?\W+(?:it|that|this)\b", re.I)
 
@@ -200,7 +208,7 @@ def verdict(text, key, also=(), action=()):
         return (head, terms) if colon and YES.search(head) and named(head) else (s, '')
 
     def refuses(s):
-        head, terms = parts(s)
+        head, terms = (beside(p, key) for p in parts(s))
         return bool(NO.search(head) or CONDITION.search(head) or NO.search(terms) or OPENS_CONDITION.search(terms))
 
     def agrees(s, after):
@@ -219,21 +227,20 @@ def verdict(text, key, also=(), action=()):
         return None
     ours = max((i for i, (s, after) in enumerate(pairs) if action and agrees(s, after) and described(s, action)), default=-1)
     for i, (s, after) in enumerate(pairs):
-        if named(s) and (refuses(s) or ((NO.search(after) or OPENS_CONDITION.search(after)) and not elsewhere(s, after))):
+        if named(s) and (refuses(s) or ((NO.search(beside(after, key)) or OPENS_CONDITION.search(beside(after, key))) and not elsewhere(s, after))):
             return 'no'
-        if NO.search(s) and length(s) < ABOUT_SOMETHING and not (i < ours and not described(s, action)):
+        if NO.search(beside(s, key)) and length(s) < ABOUT_SOMETHING and not (i < ours and not described(s, action)):
             return 'no'
     if any(agrees(s, after) for s, after in pairs):
         return 'yes'
     return None
 
 
-def typed(transcript):
-    """What a person typed in this session, as [{text, at}]. Only a line the session itself marks as a person's:
-    a message from another agent, a notification or the assistant's own words never count."""
-    out = []
+def said_by_person(transcript):
+    """Every message the runtime marks as a person's, once each; `turn` counts the ones sent between turns before it."""
+    out, seen, turn = [], set(), 0
     for line in transcript.split('\n'):
-        if '"user"' not in line:
+        if '"user"' not in line and '"queued_command"' not in line:
             continue
         try:
             e = json.loads(line)
@@ -241,10 +248,35 @@ def typed(transcript):
             continue
         if not isinstance(e, dict):
             continue
-        if e.get('type') == 'user' and (e.get('origin') or {}).get('kind') == 'human':
-            out.append({'text': text_of(e.get('message')), 'at': when({'at': e.get('timestamp')}), 'stamp': e.get('timestamp'),
-                        'sitting': e.get('sessionId')})
+        a = e.get('attachment') if e.get('type') == 'attachment' else None
+        midturn = isinstance(a, dict) and a.get('type') == 'queued_command' and a.get('commandMode') == 'prompt'
+        origin = a.get('origin') if midturn else e.get('origin') if e.get('type') == 'user' else None
+        if not isinstance(origin, dict) or origin.get('kind') != 'human':
+            continue
+        ref = midturn and a.get('source_uuid') or e.get('uuid')
+        if isinstance(ref, str):
+            if ref in seen:
+                continue
+            seen.add(ref)
+        at, sent = when({'at': e.get('timestamp')}), e.get('sentAtMs')
+        out.append({'text': text_of({'content': a.get('prompt')} if midturn else e.get('message')), 'at': at,
+                    'sent': min(at, sent / 1000) if isinstance(sent, (int, float)) and not isinstance(sent, bool) else at,
+                    'stamp': e.get('timestamp'), 'sitting': e.get('sessionId'), 'midturn': midturn, 'turn': turn})
+        turn += not midturn
     return out
+
+
+def typed(transcript):
+    """The messages a person sent between turns. An open sitting keeps a count of these, so no other kind may join them."""
+    return [t for t in said_by_person(transcript) if not t['midturn']]
+
+
+def latest(said):
+    """The word that decides: the last one, unless it is a yes that waited in the queue while a no was typed after it."""
+    last = sorted(said, key=lambda t: t['at'])[-1] if said else None
+    if last and last['yes']:
+        return next((t for t in said if not t['yes'] and t.get('sent', t['at']) > last.get('sent', last['at'])), last)
+    return last
 
 
 def text_of(message):
@@ -336,12 +368,15 @@ NOBODY = ('nobody yet. A new workspace gets its approvers and its other control 
 
 def decide(ws, key, transcript, text='', cfg=None, also=(), since=0, action=(), accept=None):
     """(None, by, via, ref, proof) when an approver's latest word on this subject is a yes, else (why, None, None, None, {}).
-    The proof ties the line the hook writes to the message it read, so that line cannot stand alone. `also` are other
-    names the subject was shown under, read only in the messages typed from number `since` on."""
+    The proof ties the line the hook writes to the message it read. `also` are other names the subject was shown under, read
+    from message number `since` on, never for a yes typed during a turn: it may have been typed before the ask."""
     approvers = listed(cfg if cfg is not None else approved_config(ws), 'approvers')
     me = common.identity(ws)
     mine = any(same(me, a) for a in approvers)
-    read = [(t, verdict(t['text'], key, also if i >= since else (), action)) for i, t in enumerate(typed(transcript))]
+    read = [(t, verdict(t['text'], key, (also if t['turn'] >= since else ()) or ((key,) if t['midturn'] else ()), action))
+            for t in said_by_person(transcript)]
+    unnamed = [t for t, v in read if t['midturn'] and v == 'yes' and verdict(t['text'], key, (), action) != 'yes']
+    read = [(t, v) for t, v in read if t not in unnamed]
     said = [{**t, 'yes': v == 'yes', 'who': me or 'the person here', 'via': 'typed'} for t, v in read if v]
     # an untimed typed line cannot be placed against a bridge reply, so it is placed where it fails closed
     said = [t if t['at'] else {**t, 'at': 0 if t['yes'] else float('inf')} for t in said]
@@ -357,11 +392,11 @@ def decide(ws, key, transcript, text='', cfg=None, also=(), since=0, action=(), 
         for es in threads:
             asked = {e.get('key') for e in es if e.get('ev') == 'ask' and same(e.get('subject', ''), key)}
             said += [{'text': e.get('text'), 'at': when(e), 'yes': False, 'who': e.get('by')} for e in es
-                     if e.get('ev') in REPLIES and e.get('key') in asked and NO.search(str(e.get('text', '')))
+                     if e.get('ev') in REPLIES and e.get('key') in asked and NO.search(beside(str(e.get('text', '')), key))
                      and any(same(e.get('by', ''), a) for a in approvers)]
     except (OSError, ValueError, StopIteration):
         why = f'reply {rid} could not be read from the bridge records'
-    last = sorted(said, key=lambda t: t['at'])[-1] if said else None
+    last = latest(said)
     if last and last['yes'] and not why and accept:
         why = accept(str(last['text']))
     if last and last['yes'] and not why:
@@ -370,6 +405,8 @@ def decide(ws, key, transcript, text='', cfg=None, also=(), since=0, action=(), 
     if last and not last['yes'] and not why:
         why = (f"{shown(last['who'], 60)}'s latest message on {key}, {json.dumps(str(last['text'])[:80])}, is a no; it decides "
                'over any earlier yes')
+    if unnamed and not why:
+        why = f'a yes typed while the assistant was working counts only when it names {key}'
     who = ', '.join(shown(a, 60) for a in approvers) or NOBODY
     if handed:
         why = (f"{shown(me, 60) or 'The person here'} is not an approver, so their yes does not open this gate. Hand over the "
@@ -559,7 +596,7 @@ def proof_problem(ws, e, approvers, strict=True, transcripts=None):
     if not texts:
         return (f'the approve line cannot be tied to a typed message: the transcript of its sitting {ELSEWHERE} (looked in '
                 f'{project_dirs(ws, transcripts)[0]})') if strict else None
-    for t in (t for text in texts for t in typed(text)):
+    for t in (t for text in texts for t in said_by_person(text)):
         if t['sitting'] == sitting and sha(t['text']) == digest and e.get('msg_at', None if strict else t['stamp']) == t['stamp'] \
                 and verdict(t['text'], str(e.get('key') or '')) == 'yes':
             return None
