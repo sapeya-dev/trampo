@@ -75,9 +75,11 @@ SPOT = re.compile(r'\(([^()\s]+):(\d+)\)\s*$')
 RISK = re.compile(r'^\s*accept[\s-]+risk\s+([\w.-]+)[\s:.,-]*(.*)', re.I | re.S)
 LABELLED = event.LABELLED
 CLASS_MIN = 10
+LABELS_SHOWN = 12
 NEVER_SUPPRESSED = 'security'
 CANDIDATE = re.compile(r'^Status: (.*)\nClass: (.*)\nKind: (.*)\nCounts: (.*)\n', re.M)
 NO_CHECK = re.compile(r'^declined\b.*\bno check can hold it\b', re.I)
+FAMILY_IN_NOTE = re.compile(r'\S+:\d+ [^:]*: \[([a-z-]+)\] ')
 KIND_OF_TEXT = re.compile(r'^severity: \w+\n([^:\s]+):')
 SNAPS_KEPT, SNAP_LINES = 8, 20000
 POST_CAP = 12
@@ -464,23 +466,52 @@ def counts_text(n, total):
 
 
 def proposal(form, cls, day, sid, counts, row=''):
-    ask = {'check': 'a check that catches this class before a review does: a lint rule whose message names the fix, a test, a type '
+    kind, group = ('standard', 'family') if form == 'family' else (form, 'class')
+    ask = {'family': 'a standard in memory/review/standards.md, with an id and a severity, for what these labels share. Each label is '
+                     'too rare to be proposed by itself.',
+           'check': 'a check that catches this class before a review does: a lint rule whose message names the fix, a test, a type '
                     'or an architecture rule.',
            'standard': 'a standard in memory/review/standards.md, with an id and a severity, so every review looks for this class. '
                        'A person declined the check because no check can hold it.',
            'suppression': 'a suppression row in memory/review/suppressions.md, so this class is dropped before it is posted. Row: '
                           + row}[form]
-    return (f'\n## candidate: {form} for the {cls} class ({day}, {sid})\nStatus: candidate\nClass: {cls}\nKind: {form}\n'
-            f'Counts: {counts}\nProposal: {ask}\n'
+    return (f'\n## candidate: {kind} for the {cls} {group} ({day}, {sid})\nStatus: candidate\n'
+            f'Class: {cls}\nKind: {kind}\nCounts: {counts}\nProposal: {ask}\n'
             f'**How to apply:** none yet. A person sets Status to `accepted` and leaves the entry here, or to `declined (<who>, <why>)`'
             f'{"; a check no check can hold is declined with the words no check can hold it, and the agent then proposes a standard" if form == "check" else ""}. '
             'Until accepted, no review checks against it.\n')
 
 
+def family_due(events, labelled, by, held):
+    """[(family, counts)] of the one family to propose a standard for: the most common that meets the bar of a check on two or
+    more changes, or none while a family's candidate waits for a person. Only labels too rare to count by themselves count."""
+    families = review_check.FAMILIES[:-1]
+    if any(c in families and k == 'standard' and status.lower().startswith('candidate') for (c, k), (status, _) in held.items()):
+        return []
+    key = lambda e: (e.get('subject'), tuple(e.get('refs') or ()))
+    said = {key(e): m[1] for e in events if e.get('ev') == 'finding' and e.get('verdict') == 'posted'
+            and (m := FAMILY_IN_NOTE.match(str(e.get('note'))))}
+    found = {}
+    for e in labelled:
+        family = said.get(key(e))
+        if family in families and sum(by[e['category']].values()) < CLASS_MIN:
+            found.setdefault(family, []).append(e)
+    for family, rows in sorted(found.items(), key=lambda f: (-len(f[1]), f[0])):
+        n, labels = Counter(e['verdict'] for e in rows), Counter(e['category'] for e in rows)
+        changes = len({e.get('subject') for e in rows})
+        if (len(rows) >= CLASS_MIN and changes > 1 and 10 * sum(n[v] for v in event.PRECISE) >= 8 * len(rows)
+                and (family, 'standard') not in held):
+            more = f' and {len(labels) - LABELS_SHOWN} more' if len(labels) > LABELS_SHOWN else ''
+            named = ', '.join(f'{c} {k}' for c, k in sorted(labels.items(), key=lambda l: (-l[1], l[0]))[:LABELS_SHOWN])
+            return [(family, f'{counts_text(n, len(rows))}, on {changes} changes, labels: {named}{more}')]
+    return []
+
+
 def promote(ws, name, now):
     """The daily pass, at most once a day: from the labelled findings of each category, a candidate in lessons.md for the
-    strongest form the class can take, and an owner-only line the day a person's acceptance is first read. A candidate a
-    person decided stays in the file, so nothing is proposed twice. Returns the files written."""
+    strongest form the class can take, at most one for a family of rare labels, and an owner-only line the day a person's
+    acceptance is first read. A candidate a person decided stays in the file, so nothing is proposed twice. Returns the
+    files written."""
     day = f'{datetime.fromtimestamp(now, timezone.utc):%Y-%m-%d}'
     done = mark(ws, name, 'promoted')
     if done.is_file() and done.read_text(encoding='utf-8') == day:
@@ -490,9 +521,10 @@ def promote(ws, name, now):
     if common.skipped_files(bad):
         return []
     by = {}
-    for e in event.settled(events):
-        if e.get('ev') == 'finding' and e.get('verdict') in LABELLED and e.get('category') not in (None, '', GAP) and e.get('subject') not in out:
-            by.setdefault(e['category'], Counter())[e['verdict']] += 1
+    labelled = [e for e in event.settled(events) if e.get('ev') == 'finding' and e.get('verdict') in LABELLED
+                and e.get('category') not in (None, '', GAP) and e.get('subject') not in out]
+    for e in labelled:
+        by.setdefault(e['category'], Counter())[e['verdict']] += 1
     text = memory_text(ws, LESSONS, SEEDS / LESSONS)
     held = {}
     for status, c, k, counts in CANDIDATE.findall(text):
@@ -513,6 +545,7 @@ def promote(ws, name, now):
             due.append(('check', c, counts_text(n, total), ''))
         if 10 * bad > 7 * total and c != NEVER_SUPPRESSED and (c, 'suppression') not in held:
             due.append(('suppression', c, counts_text(n, total), f'{bad} of {total} labelled findings rejected or ignored'))
+    due += [('family', family, counts, '') for family, counts in family_due(events, labelled, by, held)]
     moved = {(e.get('subject'), e.get('note')) for e in events if e.get('ev') == 'promoted'}
     accepted = [(c, k) for (c, k), (status, _) in held.items() if re.match(r'accepted\b', status, re.I) and (c, k) not in moved]
     written = []
@@ -1028,7 +1061,8 @@ def checked(ws, rec, findings, diff, labels, now, hold=False):
     summary = (f"Reviewed at {shown(data.get('head_commit'), 40)}: {shown(data.get('summary'), 1500)} Posted {len(kept)} of "
                f"{len(rows)} findings.{holding} {' '.join(unchecked + passed + unlinked + lens_said)} This is not an approval.")
     lensed = lambda f: f" Lens: {f['lens']}." if rec.get('reviewer') == 'lens' and f.get('lens') else ''
-    paragraphs = [f"severity: {said(f)}\n{shown(f.get('category'), 30)}: {shown(f.get('title'), 160)}. "
+    familied = lambda f: f'[{family}] ' if (family := review_check.family_of(f.get('family'))) else ''
+    paragraphs = [f"severity: {said(f)}\n{shown(f.get('category'), 30)}: {familied(f)}{shown(f.get('title'), 160)}. "
                   f"{shown(f.get('body'), 1200)}{lensed(f)} ({shown(f.get('path'), 160)}:{f['line']})" for f in kept] + found
     rec['paths'] = sorted(review_check.changed(diff))
     remember = {f"{f['path']}:{f['line']}": {'path': f['path'], 'line': f['line'], 'category': f.get('category'),

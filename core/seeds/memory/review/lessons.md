@@ -10,9 +10,13 @@ findings): a check, a standard or a suppression, with the counts. Set its `Statu
 entry in the file: the agent reads the status to date the acceptance and to avoid proposing the class again. A check
 that no check can hold is declined as `declined (<who>, no check can hold it)`, and the agent then proposes a standard.
 
+Labels too rare for that are counted by family (the list is in `findings.md`): the most common family with at least 10
+such findings on two or more changes gets one candidate for a standard, naming the labels behind it. `other` never does,
+and no second family is proposed while one waits for a decision.
+
     ## candidate: check for the <class> class (<date>, <ledger sid>)
     Status: candidate
-    Class: <class>
+    Class: <class or family>
     Kind: check | standard | suppression
     Counts: <labelled findings, how many fixed or accepted, how many rejected or ignored>
     Proposal: <what to add and where>

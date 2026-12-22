@@ -42,8 +42,8 @@ The files to read before anything else: the item's session record, `modes/card.m
   controller's close-out reads that record, and an item with none cannot close.
 - Before you hand over a commit, the implementer reviews its own base-to-head diff with the runtime's code review
   (`/code-review` on Claude Code) and checks it against `memory/review/`. Write every finding as a row in
-  `sessions/<item>/review-findings.md` (the columns of `memory/review/findings.md`): its class, its severity, and
-  whether the self review caught it. Check every added comment against `std-01`: a fact about the running system
+  `sessions/<item>/review-findings.md` (the columns of `memory/review/findings.md`): its class, its severity, its
+  family (one of the words that file lists, `other` when none fits), and whether the self review caught it. Check every added comment against `std-01`: a fact about the running system
   is recorded as close-out item 6 of `modes/card.md` records runbook facts, and the comment is deleted or cut to one
   line of why that may name the runbook section. When the diff is over 400 changed lines (added plus removed, as
   `git diff --shortstat` counts them), or the item's colour questions answered yes to `personal-data` or

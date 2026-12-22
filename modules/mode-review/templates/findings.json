@@ -9,6 +9,7 @@
       "end_line": 1,
       "severity": "BLOCKER | MAJOR | MINOR | NIT",
       "category": "correctness | security | data-loss | naming | ...",
+      "family": "absence | bound | bad-input | two-rules | client-state | weak-check | other",
       "title": "",
       "body": "What goes wrong, for which input or state, and what the user or system sees.",
       "evidence_quote": "The verbatim text of the cited lines at head.",

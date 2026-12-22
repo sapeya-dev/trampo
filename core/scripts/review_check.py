@@ -13,6 +13,7 @@ downgraded. A nit is never posted and at
 most N findings are (default 12), worst rank first and security first at equal rank; a security finding is posted over the
 cap, never traded for time. BLOCKER, MAJOR, MINOR and NIT rank critical, high, medium and low on the core's scale; a team's
 own label ranks as its workspace.yaml maps it, and a label mapped to no rank ranks critical and is named once.
+A finding's `family` is one of FAMILIES: any other word reads as `other` and is named with the list, and drops nothing.
 
   review_check.py --security DIFF
 
@@ -31,12 +32,14 @@ from pathlib import Path, PurePosixPath
 
 import severity
 from common import config, find_workspace
-from untrusted import read_held, walked
+from untrusted import read_held, shown, walked
 
 CODE = {'BLOCKER': 'critical', 'MAJOR': 'high', 'MINOR': 'medium', 'NIT': 'low'}
 SEVERITY = tuple(CODE)
 TABLE = severity.table(None, CODE)
 NIT_CLASSES = ('naming', 'formatting', 'style', 'preference')
+# the last word holds what fits none of the others, so a repeat within it means nothing
+FAMILIES = ('absence', 'bound', 'bad-input', 'two-rules', 'client-state', 'weak-check', 'other')
 ABSENCE = re.compile(r'(?i)\b(does not exist|doesn\'t exist|never called|is not handled|not validated|is not validated|was removed|is missing|no caller)\b')
 NEAR = 10
 HUNK = re.compile(r'^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@')
@@ -82,6 +85,12 @@ def suppressions(text):
         if rule['action'] == 'suppress' or rule['action'].removeprefix('downgrade:') in SEVERITY:
             rules.append(rule)
     return rules
+
+
+def family_of(value):
+    """The family a finding's word names: `other` for a word not in FAMILIES, None when it names none."""
+    word = re.sub(r'[\s_]+', '-', str(value or '').strip(' `').lower())
+    return None if word in ('', '-') else word if word in FAMILIES else FAMILIES[-1]
 
 
 def nit(f):
@@ -428,6 +437,8 @@ def main(argv=None):
         verdict = 'KEEP' if why == 'KEEP' else 'DROP'
         dropped += verdict == 'DROP' and not nit(f)
         print(f"{i}: {verdict} {f.get('path')}:{f.get('line')} {f.get('severity')}" + ('' if verdict == 'KEEP' else f' ({why})'))
+        if family_of(f.get('family')) == 'other' and 'other' not in str(f['family']).lower():
+            print(f'{i}: family "{shown(f["family"], 40)}" is read as other: use one of {", ".join(FAMILIES)}')
     for label in sorted(unranked):
         print(severity.unmapped(label))
     return 1 if dropped else 0
