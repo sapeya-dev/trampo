@@ -638,7 +638,7 @@ def merge_yes(ws, review):
     """The newest approver's yes to merging this review request that no merge has used, or None. It carries the head commit
     the approver saw."""
     import approval
-    events = [e for e in load_events(ws)[0] if e.get('key') == review]
+    events = [e for e in load_events(ws)[0] if common.same(e.get('key'), review)]
     ids = {e.get('approval') for e in events if e.get('ev') == 'spend'}
     spent = {mark for e in events if e.get('ev') == 'approve' and e.get('gate') == MERGE_GATE and e.get('event_id') in ids
              for mark in approval.marks_of(e)}

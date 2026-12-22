@@ -202,7 +202,9 @@ name does not say its effect is made strong by listing its name under `strong_ga
 
   A merge yes is used once for each review it names, by the message's hash or the reply's id, whatever time its record
   carries: a merge does not read the transcript, so the time proves nothing there. The same words typed again are no new
-  yes for that review. A record with an invented hash, or with its hash removed, still opens a merge.
+  yes for that review, whoever types them: the approver types it in other words, such as with the full head commit. A
+  record made by hand still opens a merge: one with an invented hash or none, or a copy under the id of the line that
+  records the use, which hides that use.
 - **storage: files.** The file changes only through `event.py journal --approval proposals/<file>.md`, after an
   approver said yes to that proposal by name; the proposal lists the file under `target:`. The health check fails a
   control file written any other way.

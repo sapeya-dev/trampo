@@ -2040,6 +2040,35 @@ class OwnerValidation(Case):
         self.assertEqual(common.listed(common.config(self.ws), 'approvers'), ['Kim Reed'])
         self.assertEqual(self.merge_slot()[0], 2)
 
+    def test_a_message_that_merged_a_review_opens_no_second_merge_under_its_name_in_other_letters(self):
+        used = self.merge_yes_used()
+        self.assertEqual(self.ref, 'R1')
+        self.line(used, key='r1')
+        home, real = self.ws / 'slots' / 'code-host', self.ws / 'slots' / 'real' / 'code-host'
+        real.parent.mkdir()
+        shutil.copy(home.parent / 'mock-home', real.parent)
+        home.rename(real)
+        home.write_text('#!/bin/sh\nverb=$1; shift; review=$(echo "$1" | tr a-z A-Z); shift\n'
+                        f'exec "{real}" "$verb" "$review" "$@"\n')
+        home.chmod(0o755)
+        self.ref = 'r1'
+        self.assertEqual(self.head(), used['head'])
+        self.assertEqual(self.merge_slot()[0], 2)
+
+    def test_a_new_approver_told_their_words_are_used_types_others_and_the_merge_passes(self):
+        words = self.words()
+        self.merge_yes_used()
+        cfg = self.ws / 'workspace.yaml'
+        cfg.write_text(cfg.read_text().replace('Robin Vale', 'Kim Reed'))
+        self.assertIsNone(self.says(self.merge_call(), ('human', words), who='Kim Reed'))
+        code, said = self.merge_slot()
+        self.assertEqual(code, 2)
+        self.assertIn('the same words are the same yes', said)
+        self.assertIn(f'"Yes, merge {self.ref} at <the full head commit>"', said)
+        other = f'Yes, merge {self.ref} at {self.head()}'
+        self.assertIsNone(self.says(self.merge_call(), ('human', words), ('human', other), who='Kim Reed'))
+        self.assertEqual([self.merge_slot()[0], self.merge_slot()[0]], [0, 2])
+
     def test_a_merge_yes_with_no_id_merges_nothing_since_no_use_of_it_could_be_recorded(self):
         self.assertIsNone(self.says(self.merge_call(), ('human', self.words())))
         yes = self.merge_events()[0]
