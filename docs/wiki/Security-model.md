@@ -110,13 +110,14 @@ be told from a second message.
 
 A merge yes is used once for each review it names. It counts as used by the message's hash or the reply's id, the gate
 and the review, in any letter case, so a copy of a used record opens no second merge because its time, session or
-approver was changed. The same words typed again are no new yes, whoever types them: the refusal asks for other words,
-such as the full head commit. A yes is used up when the code host reports the merge done, not when it refuses or
+approver was changed. The same words typed again are no new yes, whoever types them: the refused merge asks for other
+words, such as the full head commit. A yes is used up when the code host reports the merge done, not when it refuses or
 fails. A merge reads the ledger alone and never the transcript, so that it also runs on a machine without it. These
 still pass: a record written by hand, which a copy with an invented hash, with its hash removed or given another
 review's id is; a used record copied under the id of the line that records its use, which hides that use because the
-first of two lines with one id counts; a copy of a record whose use this clone has not received; and two merges of one review started at the
-same moment, which both reach the code host. What stands before the first is the gate hook, which keeps a session from
+first of two lines with one id counts; a copy of a record whose use this clone has not received; one message for a review
+written in two ways that differ in more than letter case, such as `#R1` and `R1`, on a code host that takes both; and
+two merges of one review started at the same moment, which both reach the code host. What stands before the first is the gate hook, which keeps a session from
 writing the ledger.
 
 The text of the change is not bound to the yes. The branch rule on the code host is what stands behind that.
