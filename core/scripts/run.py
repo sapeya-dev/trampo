@@ -826,7 +826,7 @@ def host_problems(cfg):
     return out
 
 
-CREDENTIAL_VAR = re.compile(r'([A-Za-z_]\w*)=(.*)')
+CREDENTIAL_VAR = re.compile(r'([A-Za-z_]\w*)=(.*)', re.ASCII)
 PROBE_SECONDS = 60
 
 
@@ -835,9 +835,9 @@ def ported(ports):
     return {'TRAMPO_PORTS': f'{ports[0]}-{ports[1]}'} if ports else {}
 
 
-def before_value(line):
-    """What a refusal may show of a line that can hold a credential: the text before its value."""
-    return shown(re.split(r'[=:\s]', line.strip(' {\'"'), maxsplit=1)[0].strip('\'"'), 60)
+def refused_entry(key, n, why):
+    """Takes no text of the entry: a person may have pasted a secret where a name belongs."""
+    return f'run: {key}, entry {n}, {why}: no worker starts until a person fixes it'
 
 
 def credential_env(cfg):
@@ -848,8 +848,7 @@ def credential_env(cfg):
         if m:
             env[m.group(1)] = m.group(2)
         else:
-            named = f' ("{before_value(line)}")' if re.search(r'[=:\s]', line.strip()) else ''
-            bad.append(f'run: credential_env, entry {n}{named}, is not NAME=value: no worker starts until a person fixes it')
+            bad.append(refused_entry('credential_env', n, 'is not NAME=value'))
     return env, bad
 
 
@@ -876,12 +875,12 @@ def denied_env(cfg):
     if cfg.get('denied_env') is not None and not isinstance(cfg['denied_env'], list):
         bad.append('run: denied_env is not a list of names: no worker starts until a person fixes it')
     needs = needed()
-    for name in common.listed(cfg, 'denied_env'):
+    for n, name in enumerate(common.listed(cfg, 'denied_env'), 1):
         why = ('is not a variable name (the list takes names only)' if not ENV_NAME.fullmatch(name)
-               else 'is also under run: credential_env, which gives it to every worker' if name in given
-               else 'a worker needs' if name in needs else None)
+               else f'lists {name}, which is also under run: credential_env, which gives it to every worker' if name in given
+               else f'lists {name}, which a worker needs' if name in needs else None)
         if why:
-            bad.append(f'run: denied_env lists "{before_value(name)}", which {why}: no worker starts until a person fixes it')
+            bad.append(refused_entry('denied_env', n, why))
         elif name not in names:
             names.append(name)
     return names, bad
@@ -958,7 +957,9 @@ def item_hosts(run, item):
 DOMAIN = '## Domain values'
 
 
-OPEN_ANSWERS = ('tbc', 'tbd', 'to confirm', 'to be confirmed', 'assumed', 'unknown')
+OPEN_RULE = ('that is empty, `?` or unknown, or that starts with TBC, TBD, to confirm, to be confirmed or assumed (a hyphen or '
+             'slash that joins the marker to the next word, as in `assumed-role`, makes it an ordinary word)')
+OPEN_START = re.compile(r'[\W_]*(?:TBC|TBD|to\s+confirm|to\s+be\s+confirmed|assumed)(?![-/_]?[^\W_])', re.I)
 
 
 def item_entries(run, item):
@@ -986,10 +987,10 @@ def item_entries(run, item):
 
 
 def left_open(entry):
-    """Whether the entry's whole answer is a marker or nothing: the same word inside an answer is part of the answer."""
+    """Whether the entry's answer is open under OPEN_RULE."""
     answer = re.sub(r'^[^:]*:(?!//)', '', entry, count=1).strip()
     answer = re.sub(r'(?<=\S)(?:\s*[(\[][^()\[\]]*[)\]])+[\s.,*_]*$', '', answer)
-    return not answer.strip(' ?.,-') or ' '.join(re.sub(r'^\W+|\W+$', '', answer).lower().split()) in OPEN_ANSWERS
+    return not answer.strip(' ?.,-') or bool(OPEN_START.match(answer)) or re.sub(r'^\W+|\W+$', '', answer).lower() == 'unknown'
 
 
 def domain_problem(run, item):
@@ -1001,7 +1002,7 @@ def domain_problem(run, item):
                 f'<value>: <answer>; <value>: <answer>" for each value its criteria leave open, or "- {item}: none"')
     loose = next((e for e in entries if left_open(e)), None)
     return loose and (f'the domain values of {item} under {DOMAIN} leave "{shown(loose, 80)}" open: answer it in the readiness '
-                      'ask or state its default')
+                      f'ask or state its default. Open is an answer {OPEN_RULE}')
 
 
 PROBES = '## Probes'
