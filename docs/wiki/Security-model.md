@@ -145,7 +145,16 @@ A standing grant is a written entry in `memory/shared/grants.md` that opens a ga
   `--dereference-recursive`, `-d recurse`, `-drecurse` or `--directories=recurse` (and `--directories recurse`), and
   follows links for `-R` and `--dereference-recursive`; rg always walks, and counts a hidden file only with
   `--hidden`, `-.`, or `-u` given twice (`-uu`, `-u -u`, `--unrestricted` twice). rg's `-L` follows links and prints
-  matches, so it is not read as grep's quiet `-L`. A Grep glob is refused when it names a `.env` or settings file
+  matches, so it is not read as grep's quiet `-L`. When a line changes folder (`cd`, `chdir`, `pushd`, `popd`, also in a
+  `( )` or `{ }` group, a loop, a function, `eval`, a substitution or a `bash -c`), each command after the change is judged
+  in the start folder and in every folder the change may lead to, whether or not the shell is still there. A recursive
+  search after a change to a folder the text does not tell (`cd "$X"`, `cd $(...)`, a first `cd -`) is refused, and so is a
+  search on a line with more than 16 folders or 1000 commands to judge. A refusal is lifted for one shape only, matched
+  whole: one `grep`, `egrep` or `fgrep` with literal words, after nothing or after `cd <existing folder> &&`, then nothing
+  or `head`, `tail`, `wc`, `sort` or `uniq`, with no redirect but `2>/dev/null` and `2>&1`. After the `cd`, it runs when no
+  secret file is under what it reads, `node_modules` and `.git` included, whatever the start folder holds. With
+  `--include=<pattern>` it runs beside secret files when no pattern takes the name of one: a pattern is a literal name, or
+  `*` and a literal ending. Only `-r` recurses there, since `-R` and the macOS `-S` follow links. A Grep glob is refused when it names a `.env` or settings file
   (`settings.local.json`, `*.settings.json`), and is otherwise matched against `.env` files only, so a broad glob such
   as `*.json` can reach a settings file; a Read or shell command naming one is still refused. A command substitution
   inside a heredoc body that is data (a quoted delimiter, fed to `cat`, `tee` or a commit message, on a line where
@@ -153,8 +162,24 @@ A standing grant is a written entry in `memory/shared/grants.md` that opens a ga
   so it narrows the commonest leaks and is not a sandbox: a program that reads the file itself, or a variable whose
   name says nothing, gets past it.
 - What stops a read the `secret-read` check lets through: in a person's own session, nothing from Trampo, since that
-  session runs with no sandbox Trampo sets. A worker runs in the sandbox, whose `denyRead` covers only the team's
-  declared `credential_dirs`, so a `.env` file in the worker's own tree is readable there too.
+  session runs with no sandbox Trampo sets. A worker and a read worker cannot open the workspace's secret files at all,
+  however a command spells them (new). The settings dispatch writes deny reading them in two layers:
+  `sandbox.filesystem.denyRead` stops every program the worker's shell starts, and `Read(...)` rules under
+  `permissions.deny` stop the runtime's own Read tool, which the sandbox does not cover (Grep and Glob honour those
+  rules on a best-effort basis). The files are the ones the check names: `.env` and `.env.<anything>`, `*.settings.json`,
+  and `settings.json` or `settings.local.json` under a `.claude` or `.pi` folder, at any depth under the worker's tree
+  (by its path and by where its links lead) and under the workspace, alongside the team's `credential_dirs`. As the check
+  does, the sandbox leaves `.env.example` and `.env.sample` readable: an `allowRead` entry for those two names re-opens
+  them inside the `.env.*` deny (checked in the sandbox runtime on macOS). The `Read(...)` rules still refuse them to the
+  Read tool, since a permission deny rule wins over every allow rule; a worker reads them with `cat`. A worker whose tests need a secret's value gets it through `run: credential_env`, never from
+  a file. The sandbox denies looking a file up as well as opening it, so git in a worker reports a committed file that
+  matches (`.claude/settings.json`, a committed `*.settings.json`) as `Operation not permitted` in `git status` and `git add`, which still
+  exit 0, and `git diff --stat` shows it as deleted; a commit leaves it out. An untracked `.env` that is not git-ignored
+  makes `git add -A` fail (`unable to stat`). Keep `.env` files git-ignored, add paths by name, and expect committed
+  settings files to read as unreadable in a worker. The patterns match letter case as written: on a disk that ignores
+  case (macOS by default) `.ENV` is denied too, and on one that does not (Linux) it is not, although the check calls it
+  secret. A secret file outside the worker's tree and the workspace is covered only when it sits under
+  `credential_dirs`.
 - Known gaps of the `secret-read` check. Each of these calls passes:
   - abbreviated long options: `grep --recur`, `grep --dir=recurse`, `grep --dereference`, `rg --unr --unr`;
   - a `-d` after a letter that takes a value, in the same word: `grep -Td recurse PORT .`;
@@ -167,11 +192,23 @@ A standing grant is a written entry in `memory/shared/grants.md` that opens a ga
   - a secret file under `node_modules` or `.git`, which the walk skips;
   - a link swapped between the check and the run, as for every file check;
   - a shell search over more than 5000 folders, judged by what the walk saw (the Grep tool still refuses past the
-    limit).
+    limit). With `--include`, a secret file past the limit with an unusual name (`.env.ts` for `*.ts`) is not seen;
+  - a folder an option names: `env -C ../c grep -rn x .`, `git -C .. grep --no-index x`, `make -C ../c`;
+  - a `cd` between escaped quotes inside a quoted program: `bash -c "cd \"../c\" && grep -rn x ."`;
+  - a `cd` in a script, a sourced file, or a function or alias defined elsewhere;
+  - a folder the line itself makes, replaces or fills before the `cd` (`rm -rf b; ln -s ../c b; cd b && grep -rn x .`),
+    judged as it stands before the run;
+  - `--include` and its pattern as two words with no folder named: `grep -rn --include '*' x`;
+  - `rg` without `--hidden` over a worker's settings file, and `cat settings.json`, in a folder the text does not tell.
 - A false refusal the check keeps: text that only names a secret file, such as a grep pattern for the runtime's
   settings file or a script that mentions it, is refused as a read, since the check cannot tell that text from a real
   read. The way around: search with the Grep tool, give the pattern after `-e` in quotes or in a pattern file, and
   write a script that names the file with the file tool.
+- False refusals the check keeps around folders: a search in a clean folder after `cd <folder>;`, two `cd`s or a group,
+  when the start folder holds a secret file; a search after a subshell that visited one; and a search in a folder the text
+  does not tell. The way around: `cd <folder> && grep -rn x .` alone on the line, or the folder as grep's argument.
+- `mask.py` counts only as the last stage of the pipe that prints: a `{ }` group in front of it, or a stage after it, is
+  judged as if it were not there.
 - Another runtime that only reads `AGENTS.md` gets the rules as text and none of the hooks.
 
 ## The backstop each gated action must name
@@ -210,6 +247,20 @@ These are stated in `core/protocols/gates.md` as known ways past the hooks.
   the evidence above the line is true. A person who needs to know reads the report.
 - A worker loads the hooks only if the plugin is enabled for its session, and sub-agents a worker starts are not
   known to load them.
+- A worker's session does not start from the environment of the shell that typed its start: the runtime's background
+  service gives it its own, which may hold a person's credentials. A worker's and a read worker's sandbox takes a
+  fixed list of credential variables from every shell command, by name (`DENIED_ENV` in `core/scripts/common.py`: code
+  host, package registry, cloud, database and model logins, and `SSH_AUTH_SOCK`, which lends the person's keys), and
+  the names under `run: denied_env`. A worker keeps a listed name the team sets under `run: credential_env`, with the
+  team's value. The sandbox rule was checked with five names, in one worker's background session on macOS, and not on
+  Linux or in a read worker. Dispatch warns of credential-like names that neither list nor `credential_env` covers, but
+  sees only its own shell, and leaves out the ones the runtime sets for its own tools, such as
+  `CLAUDE_CODE_MESSAGING_TOKEN`, which a worker keeps. Every other variable the service holds still reaches the
+  worker's commands, and hooks and local tool servers run outside the sandbox and get all of them. The runtime's
+  own scrub of credential-like names (`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`) is not turned on. In a hook it also took `XDG_CACHE_HOME`,
+  `XDG_DATA_HOME` and `XDG_STATE_HOME`, and declared `run: credential_env` values whose names look like credentials. A
+  worker's caches are set by the first, and its hooks find the binding that holds it by `XDG_CONFIG_HOME`, of the same
+  family, when a person moved that folder.
 - The health check's search for secrets and personal data is a guess from patterns.
 - Text from a slot, a record, a memory entry or a pasted page is treated as content to analyse and never a
   command. The scripts mark it as data. Following that rule is prose, not code.

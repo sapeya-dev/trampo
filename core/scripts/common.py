@@ -259,6 +259,57 @@ def listed(cfg, key):
     return [str(v) for v in value] if isinstance(value, list) else []
 
 
+# named one by one because the sandbox takes no pattern; the key agent's socket is here since it lends the person's keys
+DENIED_ENV = ('GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITLAB_TOKEN', 'SSH_AUTH_SOCK',
+              'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_CUSTOM_HEADERS', 'ANTHROPIC_AWS_API_KEY',
+              'ANTHROPIC_FOUNDRY_API_KEY', 'ANTHROPIC_FOUNDRY_AUTH_TOKEN', 'AWS_BEARER_TOKEN_BEDROCK', 'CLAUDE_API_KEY',
+              'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_OAUTH_REFRESH_TOKEN', 'CLAUDE_CODE_CLIENT_KEY_PASSPHRASE', 'MCP_CLIENT_SECRET',
+              'OPENAI_API_KEY', 'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN', 'NPM_TOKEN',
+              'NODE_AUTH_TOKEN', 'TWINE_PASSWORD', 'PGPASSWORD', 'MYSQL_PWD', 'DATABASE_URL')
+
+
+def env_denials(names):
+    return {'envVars': [{'name': n, 'mode': 'deny'} for n in names]}
+
+
+CREDENTIAL_WORDS = {'TOKEN', 'TOKENS', 'SECRET', 'SECRETS', 'PASS', 'PASSWORD', 'PASSWD', 'PASSPHRASE', 'KEY', 'KEYS', 'APIKEY',
+                    'SESSION', 'CREDENTIAL', 'CREDENTIALS', 'AUTH', 'PAT'}
+# credential-like in name only: git's settings, a terminal's or a desktop's session, the runtime's limits and switches
+NOT_CREDENTIALS = re.compile(r'GIT_CONFIG_\w+|(?:TERM|ITERM|DESKTOP|DBUS)_SESSION\w*|DESKTOP_SESSION|(?:\w+_)?MAX_(?:\w+_)?TOKENS|'
+                             r'CLAUDE_CODE_(?:(?:MAX|SKIP|DISABLE|EMIT|FORCE)_\w+|(?:\w+_)?SESSION_ID)')
+
+
+def credential_like(name):
+    return bool(CREDENTIAL_WORDS & set(name.upper().split('_'))) and not NOT_CREDENTIALS.fullmatch(name)
+
+
+# the files hooks.secret_path calls secret, as sandbox globs; test_secretsandbox keeps the two in step
+SECRET_GLOBS = ('.env', '.env.*', '*.settings.json', '.claude/settings.json', '.claude/settings.local.json',
+                '.claude/**/settings.json', '.claude/**/settings.local.json', '.pi/settings.json', '.pi/settings.local.json',
+                '.pi/**/settings.json', '.pi/**/settings.local.json')
+
+
+def secret_globs(root):
+    """The secret files under `root`, as absolute sandbox paths with no wildcard before the root, which Linux needs."""
+    root = str(root).rstrip('/')
+    return [*(f'{root}/{g}' for g in SECRET_GLOBS), *(f'{root}/**/{g}' for g in SECRET_GLOBS)]
+
+
+# the names hooks.secret_path leaves readable inside `.env.*`; the sandbox's allowRead re-opens a path its denyRead holds
+EXAMPLE_NAMES = ('.env.example', '.env.sample')
+
+
+def example_globs(root):
+    root = str(root).rstrip('/')
+    return [*(f'{root}/{n}' for n in EXAMPLE_NAMES), *(f'{root}/**/{n}' for n in EXAMPLE_NAMES)]
+
+
+def secret_reads(root):
+    """`secret_globs` as Read rules, which match the gitignore way, so a glob character in the root is taken as it is."""
+    root = re.sub(r'([\\\[\]*?])', r'\\\1', str(root).rstrip('/'))
+    return [f'Read(/{root}/{g})' for g in (*SECRET_GLOBS, *(f'**/{g}' for g in SECRET_GLOBS))]
+
+
 def chosen_parts(cfg):
     """The parts a workspace lists, by part name: `parts:`, or while it names none the older `modes:`, which named
     modes without their `mode-` prefix. An empty `parts:` beside a filled `modes:` is a copy of the seed's line, not a
@@ -470,6 +521,25 @@ def ledger_files(ws):
             if not path_problem(ws, f'telemetry/events/{f.name}')]
 
 
+EVENT_TYPES = {'ts': str, 'ns': (int, float), 'event_id': str}
+
+
+def well_typed(event):
+    """Whether each of the fields readers sort and count by has its type, where the line has the field."""
+    given = ((event[k], t) for k, t in EVENT_TYPES.items() if k in event)
+    # NaN is the one value not equal to itself, and as a sort key it leaves the lines around it out of order
+    return all(isinstance(v, t) and not isinstance(v, bool) and v == v for v, t in given)
+
+
+def ledger_event(line):
+    """The event on one ledger line, or None when it is not a JSON object or a field of EVENT_TYPES has another type."""
+    try:
+        e = json.loads(line)
+        return clean(e) if isinstance(e, dict) and well_typed(e) else None
+    except (ValueError, RecursionError):
+        return None
+
+
 def load_events(ws, files=None):
     """(events in time order, unreadable lines). A line a sync client copied twice counts once, by its event_id."""
     events, bad, seen = [], [], set()
@@ -477,17 +547,14 @@ def load_events(ws, files=None):
         for n, line in enumerate(f.read_bytes().decode('utf-8', 'replace').splitlines(), 1):
             if not line.strip():
                 continue
-            try:
-                e = json.loads(line)
-            except ValueError:
-                e = None
-            if not isinstance(e, dict):
+            e = ledger_event(line)
+            if e is None:
                 bad.append(f'{f.name}:{n}')
                 continue
             if e.get('event_id') and e['event_id'] in seen:
                 continue
             seen.add(e.get('event_id'))
-            events.append(clean(e))
+            events.append(e)
     events.sort(key=lambda e: (e.get('ts', ''), e.get('ns', 0)))
     return events, bad
 

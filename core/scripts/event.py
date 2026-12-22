@@ -6,7 +6,7 @@
   event.py close   --ws DIR [--session ID] (--outcome O [--goal-met HOW] [--fp F] [--prior P] | --park --cause C [--ask A]) [--note TEXT]
                    (end the ledger, or park it on a person with no end; safe to run twice)
   event.py emit    --ws DIR --sid SID --kind KIND --ev EV [--subject NAME] [--parent SID] [--cause TAG] [--subtag TEXT]
-                   [--ask CLASS] [--by agent|review] [--source S] [--risk R] [--prior P] [--fp SYSTEM:CLASS]
+                   [--ask CLASS] [--ask-kind concept|access|merge|framework|process] [--by agent|review] [--source S] [--risk R] [--prior P] [--fp SYSTEM:CLASS]
                    [--outcome O] [--goal-met HOW] [--refs a,b] [--min N] [--note TEXT] [--usage JSON]
                    [--worker ID] [--model NAME] [--effort LEVEL] [--what W] [--severity S] [--verdict V] [--rank R]
   event.py report  --ws DIR [--since DAY] [--until DAY]   (sessions, touches by cause, blocks, outcomes, repeated failure classes)
@@ -38,7 +38,7 @@ import checks
 import common
 import severity
 from common import append, config, identity, load_events, path_problem, session_events, state_dir, stats_lines, storage_of
-from untrusted import DATA, SID_RE, lines as file_lines, outlast_reader, shown
+from untrusted import DATA, FILE_LINE_CHARS, SID_RE, lines as file_lines, outlast_reader, shown
 
 KINDS = ('adhoc', 'card', 'triage', 'run', 'review', 'monitor')
 EVS = ('start', 'touch', 'block', 'clear', 'spawn', 'end', 'usage', 'wrong')
@@ -56,6 +56,9 @@ OWN_WRITER = {'approve': "the gate hook, when it reads an approver's own yes", '
 # `untagged` is what the prompt hook writes before the close gives a touch its cause
 CAUSES = ('criteria', 'direction', 'verification', 'tooling', 'collision', 'approval-gate', 'prompt', 'intake', 'other', 'untagged')
 ASKS = ('grant', 'secret', 'access', 'direction', 'scope', 'environment', 'reviewer', 'ci')
+# what an ask to the owner is about, beside what it asks the person for: a concept ask is one the specification should
+# have settled, so its count per run is the measure readiness is judged by
+ASK_KINDS = ('concept', 'access', 'merge', 'framework', 'process')
 BYS = ('agent', 'review')
 # A class of work is channel plus fp, so a free-text channel would split one class in two
 SOURCES = ('tracker', 'chat', 'email', 'monitoring', 'person', 'other')
@@ -80,7 +83,7 @@ CATEGORY = re.compile(r'[a-z0-9][a-z0-9_.-]{0,39}')
 FORMS = ('check', 'standard', 'suppression')
 NOT_A_PERSON = ('loop', 'peer', 'notification')
 SPAWN_FIELDS = ('worker', 'model', 'effort')
-FIELDS = ('parent', 'subject', 'cause', 'subtag', 'ask', 'by', 'source', 'risk', 'prior', 'fp', 'outcome', 'refs', 'min', 'note',
+FIELDS = ('parent', 'subject', 'cause', 'subtag', 'ask', 'ask_kind', 'by', 'source', 'risk', 'prior', 'fp', 'outcome', 'refs', 'min', 'note',
           'usage', *SPAWN_FIELDS, 'what', 'severity', 'verdict', 'rank')
 GREEN_BAR = (14, 20)
 SIGNATURES = 'release-signatures'
@@ -141,6 +144,8 @@ def emit_problem(ws, a):
         return f'--subtag sharpens a cause: it goes on a touch or a block and is at most {SUBTAG_CAP} characters'
     if a.ask is not None and a.ev != 'block':
         return '--ask classes the human ask a block records, so it goes on a block'
+    if a.ask_kind is not None and a.ev != 'block':
+        return f"--ask-kind ({', '.join(ASK_KINDS)}) says what an ask to the owner is about, so it goes on a block"
     if a.min is not None and a.min < 0:
         return '--min is minutes, 0 or more'
     if (a.ev == 'usage') != (a.usage is not None):
@@ -708,7 +713,7 @@ STAGED_MAX = 64 * 1024
 
 def card_sid(ws, item, events=None):
     events = load_events(ws)[0] if events is None else events
-    return next((e['sid'] for e in reversed(events) if e.get('ev') == 'start' and e.get('subject') == item), f'runbooks-{item}')
+    return next((e['sid'] for e in reversed(events) if e.get('sid') and e.get('ev') == 'start' and e.get('subject') == item), f'runbooks-{item}')
 
 
 def staged_file(dfd, name):
@@ -786,26 +791,39 @@ def new_runbook(name, item, day, text):
             f'\n## From {item} ({day})\n\n{text.strip()}\n')
 
 
+PROMOTION = 'runbook promotion: '
+PROMOTED_FILE = re.compile(r'runbooks/(?:systems|flows)/\w[\w.-]*\.md')
 STEERS = re.compile(r'(?mi)^[\s>*`-]*(?:#+\s*production\s+watch\b|(?:run|timeout|action|security|query|threshold)\s*:)')
+
+
+def flow_problems(name, text):
+    """What the runbooks health check fails in this flow; a missing part or a broken check holds nothing back."""
+    try:
+        import doctor
+        part = doctor.part_health('runbooks')
+        return [said for level, said in part.file_problems(name, text) if level == 'FAIL'] if part else []
+    except (Exception, SystemExit) as e:
+        print(f'{name} was not checked: the runbooks health check did not run ({shown(e)})', file=sys.stderr)
+        return []
 
 
 def promote_runbooks(ws, item):
     """Promote what a card staged in sessions/<item>/runbooks/ from outside the worker's sandbox and only once the card's
     session has ended, once per content, as a journal write in the ledger: a system file is appended under a dated heading,
-    or created when the system has no runbook; a flow under flows/ is created when it has none and never touched when it
-    has. The promoter writes a new file's front matter. (promoted paths, refusals)"""
-    ws, promoted, refused = Path(ws), [], []
+    or created when the system has no runbook; a flow under flows/ is created when it has none and passes the health check,
+    never touched when it has. The promoter writes a new file's front matter. (promoted paths, {path: note}, refusals)"""
+    ws, promoted, notes, refused = Path(ws), [], {}, []
     events = load_events(ws)[0]
     sid = card_sid(ws, item, events)
     if not any(e.get('ev') == 'end' and e.get('sid') == sid for e in events):
-        return promoted, refused
+        return promoted, notes, refused
     done = {e.get('note') for e in events if e.get('ev') == 'write'}
     day = datetime.now(timezone.utc).strftime('%Y-%m-%d')
     for name, text, why in staged(ws, item):
         rel = f'sessions/{item}/runbooks/{name}'
         dest = f'runbooks/{"" if name.startswith("flows/") else "systems/"}{name}'
         target = ws / dest
-        if text is not None and (not text.strip() or f'runbook promotion: {rel} {sha(text)}' in done):
+        if text is not None and (not text.strip() or f'{PROMOTION}{rel} {sha(text)}' in done):
             continue
         # a worker may have read untrusted item text: what it stages may add facts, never steer how a runbook is trusted,
         # so its own front matter is dropped and the promoter writes the one a new file gets
@@ -823,16 +841,22 @@ def promote_runbooks(ws, item):
             old, why = None, why or 'is not valid UTF-8, which a promotion never rewrites'
         except OSError:
             break
+        failed = []
         try:
             if why is None:
                 new = (old.rstrip('\n') + f'\n\n## From {item} ({day})\n\n{body.strip()}\n') if old is not None else new_runbook(name, item, day, body)
                 if checks.watch_parts(new) != checks.watch_parts(old or ''):
                     why = 'would change the runbook\'s production watch entries, which only a person writes'
+                elif name.startswith('flows/'):
+                    failed = flow_problems(name, new)
+                    why = shown(f'fails the runbooks health check: {"; ".join(failed)}', FILE_LINE_CHARS) if failed else None
         except OSError:
             break
         if why:
             refused.append(f'{rel} {why}')
-            reason = ('its flow already has a runbook, which a promotion never changes' if 'which exists' in why else
+            # the check's message quotes what a worker wrote, and the notice reaches a channel
+            reason = (f'its flow {re.sub(r"[^a-zA-Z0-9_-]", "-", Path(name).stem)} fails the runbooks health check: see the close output' if failed else
+                      'its flow already has a runbook, which a promotion never changes' if 'which exists' in why else
                       'it would change what a check runs or alerts on, which only a person writes' if 'only a person writes' in why else
                       'the runbook is not valid UTF-8, and a promotion never rewrites what it cannot read' if 'UTF-8' in why else
                       'the staged file could not be used safely')
@@ -840,12 +864,75 @@ def promote_runbooks(ws, item):
                       'It stays staged for a person to judge.', f'{rel} {why}')
             continue
         try:
-            journal_write(ws, sid, dest, new, extra={'note': f'runbook promotion: {rel} {sha(text)}', 'subject': item})
+            journal_write(ws, sid, dest, new, extra={'note': f'{PROMOTION}{rel} {sha(text)}', 'subject': item})
         except OSError:
             # a worker's own close runs in its sandbox, where the runbooks are not writable: the tick or the controller promotes
             break
-        promoted.append(dest + (' (staged front matter dropped: the promoter writes its own)' if dropped else ''))
-    return promoted, refused
+        promoted.append(dest)
+        if dropped:
+            notes[dest] = 'staged front matter dropped: the promoter writes its own'
+    return promoted, notes, refused
+
+
+def promotions_said(promoted, notes):
+    return [f'promoted {p}' + (f' ({notes[p]})' if p in notes else '') for p in promoted]
+
+
+def newlines(text):
+    return text.replace('\r\n', '\n').replace('\r', '\n')
+
+
+def unshared_promotions(ws):
+    """({path: ledger files} for runbooks only promotions changed since HEAD, {path: (why, text id)} for the rest)."""
+    ws, writes, ours, held = Path(ws), {}, {}, {}
+    if storage_of(ws) != 'git':
+        return ours, held
+    for e in load_events(ws)[0]:
+        if e.get('ev') == 'write' and str(e.get('note')).startswith(PROMOTION) and PROMOTED_FILE.fullmatch(str(e.get('path'))):
+            made = writes.setdefault(e['path'], [])
+            made += [e] if all(isinstance(e.get(k), str) for k in ('sid', 'ts', 'text', 'prev_sha')) and SID_RE.fullmatch(e['sid']) else []
+    tracked, changed = (common.git(ws, *args, '-z', 'HEAD', '--', 'runbooks')
+                        for args in (('ls-tree', '-r', '--name-only'), ('diff', '--relative', '--name-only')))
+    in_head = set(tracked[1].split('\0'))
+    clean = in_head - set(changed[1].split('\0')) if changed[0] else set()
+    for rel, made in writes.items():
+        if rel in clean or not os.path.lexists(ws / rel):
+            continue
+        why, ledgers = path_problem(ws, rel) and 'it is or passes through a link', set()
+        if not why:
+            why, ledgers = promoted_whole(ws, rel, made, rel in in_head)
+        if not why and rel not in in_head and common.git(ws, 'check-ignore', '-q', '--', rel)[0]:
+            why = 'git ignores it'
+        if why:
+            held[rel] = why, sha(made[-1]['text']) if made else ''
+        elif ledgers:
+            ours[rel] = ledgers
+    return ours, held
+
+
+def promoted_whole(ws, rel, made, in_head):
+    """(why disk is not HEAD plus promotions alone, their ledgers); (None, empty) when there is nothing to commit."""
+    import subprocess
+    import prepush
+    try:
+        now = sha(newlines((ws / rel).read_text(encoding='utf-8')))
+        before = sha(newlines(prepush.at(ws, 'HEAD', f'./{rel}')) if in_head else None)
+    except (OSError, UnicodeDecodeError, subprocess.SubprocessError):
+        return 'it could not be read', set()
+    steps, ledgers = {sha(newlines(e['text'])): e for e in made}, set()
+    if now == before:
+        return None, ledgers
+    while now != before and now in steps:
+        step = steps.pop(now)
+        now = step['prev_sha']
+        ledgers.add(ws / 'telemetry' / 'events' / f'{step["sid"]}.jsonl')
+    if now == before:
+        return None, ledgers
+    committed = common.git(ws, 'log', '-1', '--format=%ct', '--', rel)[1]
+    # a promotion already in git leaves only a person's own edit here
+    if in_head and made and (sha(newlines(made[-1]['text'])) == before or int(committed or 0) > (epoch(made[-1]['ts']) or 0)):
+        return None, set()
+    return 'it holds text no promotion wrote', set()
 
 
 def told_once(ws, key, text, research=''):
@@ -888,9 +975,9 @@ def close_session(ws, a):
         sys.exit(why)
     emit(ws, emit_args(sid=sid, kind=kind, ev='end', outcome=a.outcome, goal_met=a.goal_met, fp=a.fp, prior=a.prior, note=a.note))
     active_file(ws, a.session).unlink(missing_ok=True)
-    promoted, refused = promote_runbooks(ws, subject) if card_done else ([], [])
+    promoted, notes, refused = promote_runbooks(ws, subject) if card_done else ([], {}, [])
     flag = qa_flag(ws, subject) if card_done else None
-    said = [f'promoted {p}' for p in promoted] + [f'not promoted: {r}' for r in refused] + ([warn] if warn else []) + ([flag] if flag else [])
+    said = promotions_said(promoted, notes) + [f'not promoted: {r}' for r in refused] + ([warn] if warn else []) + ([flag] if flag else [])
     return f'closed {sid} ({a.outcome}).{tags}' + ''.join(f'\n{s}' for s in said)
 
 
@@ -982,7 +1069,8 @@ def green_line(events, since=None, until=None):
     passing = sum(all(u.get(c) is True for c in ('tests', 'review', 'proof')) for _, u in ready.values())
     failed = Counter(c for _, u in raised.values() for c in str(u.get('failed') or '').split(','))
     order = sorted(signed.values(), key=lambda eu: eu[0].get('ts', ''))
-    hours = [(epoch(e.get('ts')) - epoch(ready[e['refs'][0]][0].get('ts'))) / 3600 for e, _ in order if e['refs'][0] in ready]
+    spans = [(epoch(ready[e['refs'][0]][0].get('ts')), epoch(e.get('ts'))) for e, _ in order if e['refs'][0] in ready]
+    hours = [(end - start) / 3600 for start, end in spans if None not in (start, end)]
     items = set(taken)
     cost = Counter()
     for e in events:
@@ -1120,7 +1208,7 @@ def settled(events):
             out.append(e)
         elif e is first[k]:
             tag = tags.get(k) or last[k].get('gap')
-            out.append({**last[k], 'ts': first[k].get('ts'), 'gap': tag if last[k]['verdict'] in PRECISE and tag in GAPS else None})
+            out.append({**last[k], 'ts': first[k].get('ts', ''), 'gap': tag if last[k]['verdict'] in PRECISE and tag in GAPS else None})
     return out
 
 
@@ -1239,6 +1327,17 @@ def comment_lines(everything, since, until):
     return out + ([f'  and {len(rows) - COMMENT_ROWS} more'] if len(rows) > COMMENT_ROWS else [])
 
 
+def asks_by_kind(sids, by_sid):
+    """One line per run that asked its owner anything: the asks by kind, an ask written before kinds as unkinded."""
+    out = []
+    for sid in sids:
+        asks = Counter(e.get('ask_kind') or 'unkinded' for e in by_sid[sid] if e.get('ev') == 'block')
+        if asks:
+            name = next((e['subject'] for e in by_sid[sid] if e.get('subject')), sid)
+            out.append(f"  run {shown(name, 60)} asks to the owner by kind: {', '.join(f'{k} {v}' for k, v in sorted(asks.items()))}")
+    return out
+
+
 def report(ws, since=None, until=None):
     everything = load_events(ws)[0]
     events = [e for e in everything if e.get('ev') != 'usage' and in_window(e, since, until)]
@@ -1267,6 +1366,8 @@ def report(ws, since=None, until=None):
                 f'  touches by cause: {fmt(sum(causes, Counter()))}',
                 f"  prompts by origin: {fmt(Counter(e.get('prompt_origin') or 'unknown' for e in mine if e.get('ev') == 'touch' and e.get('cause') == 'untagged'))}",
                 f"  outcomes: {fmt(Counter(e['outcome'] for e in mine if e.get('ev') == 'end' and e.get('outcome')))}"]
+        if kind == 'run':
+            out += asks_by_kind(sids, by_sid)
     repeats = [f"  {fp}: {len(sids)} sessions ({', '.join(sorted(map(str, sids)))})"
                for fp, sids in sorted(failure_classes(events).items()) if len(sids) > 1]
     verdicts = Counter(e.get('verdict') for e in settled(everything) if measured(e) and in_window(e, since, until))
@@ -1398,6 +1499,7 @@ def main(argv=None):
         s.add_argument('--fp', type=fp_type)
         s.add_argument('--prior', choices=PRIORS)
     e.add_argument('--ev', required=True, choices=(*EVS, *OWN_WRITER))
+    e.add_argument('--ask-kind', choices=ASK_KINDS)
     e.add_argument('--subtag')
     e.add_argument('--by', choices=BYS)
     e.add_argument('--risk', choices=RISKS)

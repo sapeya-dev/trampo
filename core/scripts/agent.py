@@ -284,6 +284,25 @@ def share(ws, name, now, also=()):
     return [] if level(ws) else [f'{name}: its state is committed and was not shared this tick']
 
 
+def share_promoted(ws, name, now, also):
+    """`share` plus every runbook a promotion left uncommitted; the notes name each one it could not share."""
+    ours, held = event.unshared_promotions(ws)
+    said = share(ws, name, now, [*also, *(Path(ws) / rel for rel in ours), *sorted(set().union(*ours.values()))])
+    keys = {rel: f'unshared-runbook:{rel}:{why}:{text}' for rel, (why, text) in held.items()}
+    told = load(ws, name, 'told')
+    current = {k: at for k, at in told.items() if not k.startswith('unshared-runbook:') or k in keys.values()}
+    if current != told:
+        mark(ws, name, 'told', json.dumps(current))
+    held = {rel: why for rel, (why, _) in held.items()}
+    for rel, why in held.items():
+        tell(ws, name, [keys[rel]], f'a promoted runbook ({re.sub(r"[^a-zA-Z0-9_-]", "-", Path(rel).stem)}) was not '
+             f'shared, as {why}. A person checks it and commits it.', now, every=float('inf'), research=rel)
+    if ours:
+        left = event.unshared_promotions(ws)[0]
+        held.update({rel: 'it could not be committed, and the next tick tries again' for rel in ours if rel in left})
+    return said + [f'{rel}: promoted and not shared, as {why}' for rel, why in held.items()]
+
+
 def stamp(now):
     return datetime.fromtimestamp(now, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
@@ -1418,7 +1437,7 @@ def tick(ws, name, now=None):
         tell(ws, name, [f'reassigned:{item}'], text, now, every=float('inf'))
     pool = {i: at for i, at in pool.items() if by_id.get(i, {}).get('state') == 'in progress'}
     ran = {i: at for i, at in ran.items() if by_id.get(i, {}).get('state') == 'in progress'}
-    word, promoted, unproven = 'idle', [], None
+    word, ledgers, unproven = 'idle', [], None
     said, written_by_prompts = prompts(ws, name, cfg, pool, waits, now)
     notes += said
     wrote += written_by_prompts
@@ -1429,9 +1448,9 @@ def tick(ws, name, now=None):
         item, state = row['id'], row['state']
         if state == 'ready for release':
             word = 'ready-for-release' if word == 'idle' else word
-            done = event.promote_runbooks(ws, item)[0]
-            notes += [f'{item}: promoted {p}' for p in done]
-            promoted += [Path(ws) / p for p in done] + ([Path(ws) / 'telemetry' / 'events' / f'{event.card_sid(ws, item)}.jsonl'] if done else [])
+            done, extra, _ = event.promote_runbooks(ws, item)
+            notes += [f'{item}: {said}' for said in event.promotions_said(done, extra)]
+            ledgers += [Path(ws) / 'telemetry' / 'events' / f'{event.card_sid(ws, item)}.jsonl'] if done else []
             continue
         if state not in OUR_LIMIT_STATES or item in pool:
             continue
@@ -1487,7 +1506,7 @@ def tick(ws, name, now=None):
     notes += said
     wrote += let
     outward_records = [Path(ws) / 'sessions' / i / outward.RECORD for i in by_id]
-    return finish(ws, name, word, notes + share(ws, name, now, promoted + outward_records + wrote))
+    return finish(ws, name, word, notes + share_promoted(ws, name, now, ledgers + outward_records + wrote))
 
 
 TURN_LINES = 5

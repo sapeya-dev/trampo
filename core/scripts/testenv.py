@@ -23,6 +23,11 @@ os.environ['GIT_CONFIG_GLOBAL'] = '/dev/null'
 os.environ['GIT_CONFIG_NOSYSTEM'] = '1'
 for name in ('TRAMPO_USER', 'TRAMPO_SID', 'TRAMPO_SESSION_ID', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_PROJECT_DIR', 'CLAUDECODE'):
     os.environ.pop(name, None)
+import common  # noqa: E402
+
+# dispatch warns of these by name, so what a developer's own shell holds would change what a test reads
+for name in filter(common.credential_like, list(os.environ)):
+    os.environ.pop(name)
 STAND_IN = os.path.join(ROOT, 'bin')
 os.makedirs(STAND_IN)
 with open(os.path.join(STAND_IN, 'claude'), 'w') as f:

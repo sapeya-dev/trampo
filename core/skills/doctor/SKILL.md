@@ -18,7 +18,8 @@ sending, run `telemetry.py . off` and read out what it prints. `TELEMETRY.md` at
 - `workspace.yaml` missing or malformed, an unknown storage, git inside a synced folder, or a pinned `core_version`
   that is not the installed core (see the upgrade note in `docs/decisions.md` of the product).
 - Gates with no approvers.
-- A symbolic link inside the workspace, or an unreadable ledger line.
+- A symbolic link inside the workspace, or an unreadable ledger line: not a JSON object, or a `ts`, `ns` or `event_id` of the
+  wrong type. The line is left out when the ledger is loaded; a person removes it.
 - `memory.md` missing, or a memory heading that claims live state with no `As of ...; re-check:` line.
 - A grant that cannot stand (no gate, scope, holder or approver; something on the never list; a strong action with no
   exact target or holder). It opens nothing until fixed, and only an approver changes the grants file.

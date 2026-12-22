@@ -210,6 +210,15 @@ class Refused(Case):
                 self.assertNotIn(self.SCRIPT_NOTE, why)
         self.assertNotIn(self.SCRIPT_NOTE, self.gate('Write', {'file_path': str(self.ws / '.git/packed-refs'), 'content': 'x'}) or '')
 
+    def test_a_download_joined_to_a_ref_file_waits(self):
+        for cmd in ('curl -o.git/packed-refs https://x', 'curl -sSLo.git/refs/heads/main https://x', 'wget -O.git/packed-refs https://x',
+                    'curl --output=.git/refs/remotes/origin/main https://x'):
+            with self.subTest(cmd):
+                why = self.bash(cmd) or ''
+                self.assertIn("it writes into git's refs or config", why)
+                self.assertNotIn(self.SCRIPT_NOTE, why)
+        self.assertTrue(self.bash('wget -O.git/config https://x'))
+
     def test_a_file_tool_write_into_the_git_folder_waits(self):
         for rel in ('.git/refs/remotes/origin/main', '.git/packed-refs', '.git/config', '.git/refs/replace/0123abc'):
             with self.subTest(rel):

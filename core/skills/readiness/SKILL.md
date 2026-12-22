@@ -31,6 +31,7 @@ Then prove each capability the work needs with a check that reads and never writ
 | The tracker | whose identity it acts as, and which moves the item allows |
 | A background worker can start (a run, an agent) | the runtime has trusted the workspace folder, each code repository and the folder new worktrees are made in, and accepted the permission-mode notice (`docs/agents.md`, the one-time steps); a missing one is a question now, with the command the person runs, not a blocker at the first dispatch |
 | A worker's cloud or service credentials | the probes under `run: probe_must_pass` exit 0 and those under `run: probe_must_fail` exit non-zero, run with `run: credential_env`; dispatch runs them again before every start |
+| Each tool a run's worker uses (a build, a test runner, a deploy or browser command) | one line per tool under `## Probes` in the run's readiness record, `- <item>: <command>`; `run.py probe <item> --worktree <dir>` runs each under that item's worker sandbox and prints every failure as one numbered list with the setting that would fix it. Those lines go in the one ask, before any dispatch; a probe that could not run is a gate, never a pass |
 | The hosts each item's work dials | each is listed under `run: allowed_domains` in `workspace.yaml`, and the health check names no wildcard and no host on `run: forbidden_domains` |
 
 A value no command can read is a gate whose proof is its first use. A failed check is not a question: it is a gate
@@ -43,6 +44,10 @@ data and sign-ins, an outside party, the approval of a text or a design, the mer
 step, the check after release, the move to done. At every step ask what the work needs that it cannot create, read or
 decide itself, one row per need. A step a person owns names who does it, from which runbook, and what starts it. A
 step no item carries is a missing item, and it goes in the ask.
+
+Then read each item's acceptance criteria for the domain values they leave open: a data source, the coverage (all of
+it or part, and which part), the edge cases, the contents of a list, a default. Each is a question in the one ask with
+a proposed default, so no worker or controller asks it on the way.
 
 ## 3. Sort what is left
 
@@ -74,6 +79,9 @@ Write `sessions/<run>/readiness.md` from `${CLAUDE_PLUGIN_ROOT}/core/templates/r
 `Verdict: READY FOR <items>` or `Verdict: NOT READY` on its first line. A partial start is a valid verdict.
 Under `## Hosts`, one line per item names the hosts its work dials and no more (`- <item>: <host>, <host>`, or
 `- <item>: none`): dispatch gives each worker exactly its line and refuses an item that has none.
+Under `## Domain values`, one line per item settles each value its criteria left open (`- <item>: <value>: <answer>`,
+several apart by `; `, or on lines indented under it, or `- <item>: none`): dispatch refuses an item with no line, or with a
+value whose whole answer is TBC, TBD, to confirm, assumed, unknown, `?` or empty.
 `run.py dispatch` refuses a worker without READY for its item. A run is named for its epic, never for one of its
 items: each worker may write its own item's folder, so `run.py` refuses that name.
 
@@ -83,7 +91,7 @@ At a card's intake, or on a draft before it is shown for approval: steps 1 to 4 
 checks and a walk of its own steps to done, with its remaining questions in one numbered list, each with a default.
 
 - **A card:** the checks and the verdict go in the Readiness block of its own record (`sessions/<item>/session.md`),
-  the questions in the intake's open questions. Write `Verdict: READY` there once nothing is open: at once when
+  the questions, its open domain values among them, in the intake's open questions. Write `Verdict: READY` there once nothing is open: at once when
   nothing is needed from the owner, otherwise when the person has answered. Under a run, or from an approved draft,
   cite those rows and ask nothing they answer. Run the card check first (`python3 core/scripts/card_check.py <card>`):
   each gap's question joins the questions here, with who must answer, so the owner is asked once. A gap the check names

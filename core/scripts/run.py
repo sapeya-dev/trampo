@@ -17,7 +17,8 @@
 R names the run, never one of its items: a worker may write sessions/<item>/, so plan, write and dispatch refuse a
 run named after an item, and an item whose folder holds a run. The files are sessions/<R>/run-ledger.md, phase-log.md
 and blockers.md. Dispatch needs `Verdict: READY` (or READY FOR the item) on the first line of sessions/<R>/readiness.md,
-and a line under its `## Hosts` naming the hosts the item dials: the worker gets those and no others. Every credential
+a line under its `## Hosts` naming the hosts the item dials (the worker gets those and no others), and a line
+under its `## Domain values` settling each value the item's criteria leave open, or saying none. Every credential
 probe under `run:` in workspace.yaml must hold first (credentials_unproven).
 
 A batch is JSON, {"message": "<commit subject>", "records": [...]}, each record one of:
@@ -40,6 +41,7 @@ import re
 import contextlib
 import io
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -52,7 +54,9 @@ import approval
 import card_check
 import claims
 import common
+import mask
 import outward
+import reader
 from untrusted import held_text, shown, walked
 
 LADDER = ('Intake', 'Coding', 'Local checks', 'Review request', 'Waiting build', 'Reading build', 'Waiting review',
@@ -609,17 +613,72 @@ def ported(ports):
     return {'TRAMPO_PORTS': f'{ports[0]}-{ports[1]}'} if ports else {}
 
 
+def before_value(line):
+    """What a refusal may show of a line that can hold a credential: the text before its value."""
+    return shown(re.split(r'[=:\s]', line.strip(' {\'"'), maxsplit=1)[0].strip('\'"'), 60)
+
+
 def credential_env(cfg):
     """(the variables every worker starts with, the lines under run: credential_env that are not NAME=value)."""
     env, bad = {}, []
-    for line in common.listed(cfg, 'credential_env'):
+    for n, line in enumerate(common.listed(cfg, 'credential_env'), 1):
         m = CREDENTIAL_VAR.fullmatch(line.strip())
         if m:
             env[m.group(1)] = m.group(2)
         else:
-            bad.append(f'run: credential_env holds "{shown(line, 60)}", which is not NAME=value: no worker starts until a person '
-                       'fixes it')
+            named = f' ("{before_value(line)}")' if re.search(r'[=:\s]', line.strip()) else ''
+            bad.append(f'run: credential_env, entry {n}{named}, is not NAME=value: no worker starts until a person fixes it')
     return env, bad
+
+
+ENV_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+# what a worker's shell and the Trampo scripts it runs read, and what the runtime sets in each session for its own tools
+WORKER_NEEDS = {'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TERM', 'TZ', 'DO_NOT_TRACK',
+                'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'TRAMPO_AGENT', 'TRAMPO_CONTROLLER', 'TRAMPO_SESSION_ID',
+                'TRAMPO_SID', 'TRAMPO_TELEMETRY', 'TRAMPO_USER', 'CLAUDECODE', 'CLAUDE_CONFIG_DIR', 'CLAUDE_PLUGIN_ROOT',
+                'CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN'}
+
+
+def set_env(item, ports, cache):
+    """What a worker's settings set beside the team's own credential_env."""
+    return {**ported(ports), WORKER_ENV: item, **({'XDG_CACHE_HOME': cache, 'PIP_CACHE_DIR': str(Path(cache) / 'pip')} if cache else {})}
+
+
+def needed():
+    return {*WORKER_NEEDS, *set_env('', (0, 0), '/'), *reader.set_env('')}
+
+
+def denied_env(cfg):
+    """(the variables no worker's command starts with, why a name under run: denied_env starts no worker)."""
+    names, bad, given = list(common.DENIED_ENV), [], credential_env(cfg)[0]
+    if cfg.get('denied_env') is not None and not isinstance(cfg['denied_env'], list):
+        bad.append('run: denied_env is not a list of names: no worker starts until a person fixes it')
+    needs = needed()
+    for name in common.listed(cfg, 'denied_env'):
+        why = ('is not a variable name (the list takes names only)' if not ENV_NAME.fullmatch(name)
+               else 'is also under run: credential_env, which gives it to every worker' if name in given
+               else 'a worker needs' if name in needs else None)
+        if why:
+            bad.append(f'run: denied_env lists "{before_value(name)}", which {why}: no worker starts until a person fixes it')
+        elif name not in names:
+            names.append(name)
+    return names, bad
+
+
+def uncovered(cfg):
+    """The credential-like names in this process's environment that no list takes from a worker's commands."""
+    settled = {*denied_env(cfg)[0], *credential_env(cfg)[0], *needed()}
+    return sorted(n for n in os.environ if ENV_NAME.fullmatch(n) and common.credential_like(n) and n not in settled)
+
+
+def env_warning(cfg):
+    names = uncovered(cfg)
+    if not names:
+        return ''
+    return ('warning: this shell holds variables that look like credentials, and a worker\'s commands may see them. This is only what '
+            'this shell holds: the runtime\'s background service, which starts the worker, may hold others. To take them from every '
+            'worker, a person adds these lines under run: in workspace.yaml (to the denied_env list, if there is one), then dispatches '
+            'again:\n  denied_env:\n' + '\n'.join(f'    - {n}' for n in names))
 
 
 def team_problems(cfg):
@@ -632,7 +691,7 @@ def team_problems(cfg):
     if cfg.get('ports') is not None and not claims.port_range(cfg):
         bad.append(f'run: ports is "{shown(cfg.get("ports"), 40)}", which is not a range FIRST-LAST of at least {claims.BLOCK} '
                    'ports between 1024 and 65535: no worker starts until a person fixes it')
-    return host_problems(cfg) + bad
+    return host_problems(cfg) + bad + denied_env(cfg)[1]
 
 
 def credentials_unproven(ws):
@@ -674,6 +733,165 @@ def item_hosts(run, item):
     return None
 
 
+DOMAIN = '## Domain values'
+
+
+OPEN_ANSWERS = ('tbc', 'tbd', 'to confirm', 'to be confirmed', 'assumed', 'unknown')
+
+
+def item_entries(run, item):
+    """The `<value>: <answer>` entries under the Domain values heading for the item, from every line that names it and the
+    lines indented under each."""
+    f = run.dir / 'readiness.md'
+    part = re.search(rf'(?ms)^{DOMAIN}\s*$(.*?)(?=^## |\Z)', f.read_text(encoding='utf-8') if f.is_file() else '')
+    said, depth = [], None
+    for line in (part.group(1) if part else '').splitlines():
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip())
+        named = re.fullmatch(r'\s*[-*]?\s*(\S+?):(?:\s+(.*))?', line.rstrip())
+        if named and named.group(1) == item:
+            depth = indent
+            said.append(named.group(2) or '')
+        elif depth is None or indent <= depth:
+            depth = None
+        elif re.match(r'\s*(?:[-*]\s|[^:;]+:(?:\s|$))', line):
+            said.append(re.sub(r'^\s*[-*]\s+', '', line))
+        else:
+            said[-1] += ' ' + line.strip()
+    # a semicolon or colon inside a URL separates nothing
+    return [e.strip() for text in said for e in re.split(r';(?=\s|$)', text) if e.strip()]
+
+
+def left_open(entry):
+    """Whether the entry's whole answer is a marker or nothing: the same word inside an answer is part of the answer."""
+    answer = re.sub(r'^[^:]*:(?!//)', '', entry, count=1).strip()
+    answer = re.sub(r'(?<=\S)(?:\s*[(\[][^()\[\]]*[)\]])+[\s.,*_]*$', '', answer)
+    return not answer.strip(' ?.,-') or ' '.join(re.sub(r'^\W+|\W+$', '', answer).lower().split()) in OPEN_ANSWERS
+
+
+def domain_problem(run, item):
+    """Why the item's domain values are not settled in the run's readiness record, or None: a worker cannot ask what
+    its criteria leave open, so each value is answered or defaulted there, or the item's line says none."""
+    entries = item_entries(run, item)
+    if not entries:
+        return (f'sessions/{run.name}/readiness.md lists no domain values for {item} under {DOMAIN}: one line "- {item}: '
+                f'<value>: <answer>; <value>: <answer>" for each value its criteria leave open, or "- {item}: none"')
+    loose = next((e for e in entries if left_open(e)), None)
+    return loose and (f'the domain values of {item} under {DOMAIN} leave "{shown(loose, 80)}" open: answer it in the readiness '
+                      'ask or state its default')
+
+
+PROBES = '## Probes'
+PROBE_RUNNER = ('srt', '--settings', '{settings}', '-c', '{command}')
+FIXES = ((re.compile(r'(?i)could not resolve host:?\s*([\w.-]+)|getaddrinfo \w+ ([\w.-]+)|ENOTFOUND ([\w.-]+)'),
+          'list {0} under run: allowed_domains and on the item\'s line under ## Hosts'),
+         (re.compile(r'(?i)(\S+\.sock)\b'), 'list the socket {0} under run: unix_sockets'),
+         (re.compile(r'(?i)(\S+?):? *(?:operation not permitted|permission denied|read-only file system)'),
+          'a tool writes {0}: list its folder under run: writable_dirs if it must'))
+# the runner's own refusal of its settings says nothing about the tool, so it is a probe that could not run
+RUNNER_REFUSED = re.compile(r'(?i)refusing to run|invalid (?:settings|config)|settings file')
+# what a probe keeps of the environment it is started from, beside the variables the worker's settings give it
+PROBE_BASE_ENV = ('PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'LANG', 'LC_ALL', 'TERM')
+
+
+def item_probes(run, item):
+    """The commands the run's readiness record lists for the item under its Probes heading."""
+    f = run.dir / 'readiness.md'
+    part = re.search(rf'(?ms)^{PROBES}\s*$(.*?)(?=^## |\Z)', f.read_text(encoding='utf-8') if f.is_file() else '')
+    found = (re.fullmatch(r'\s*[-*]\s*(\S+?):\s+(.+)', line.rstrip()) for line in (part.group(1) if part else '').splitlines())
+    return [m.group(2) for m in found if m and m.group(1) == item]
+
+
+def probe_settings(box):
+    """The part of a worker's sandbox the probe runner reads: its file system and network rules, unchanged."""
+    net = box['network']
+    out = {'filesystem': box['filesystem'],
+           'network': {'allowedDomains': net['allowedDomains'], 'deniedDomains': [],
+                       **{k: net[k] for k in ('allowUnixSockets', 'allowLocalBinding') if k in net}}}
+    if box.get('enableWeakerNetworkIsolation'):
+        out['enableWeakerNetworkIsolation'] = True
+    return out
+
+
+def fix_for(err):
+    return next((hint.format(next(g for g in m.groups() if g)) for rx, hint in FIXES for m in [rx.search(err)] if m), None)
+
+
+def worker_hosts(run, item):
+    """The hosts an item's worker may dial, as dispatch and its probes give them, or Refused."""
+    hosts = item_hosts(run, item)
+    if hosts is None:
+        raise Refused(f'sessions/{run.name}/readiness.md lists no hosts for {item} under {HOSTS}: one line "- {item}: <host>, '
+                      f'<host>" naming the hosts its work dials and no more, or "- {item}: none"')
+    team = hosts_of(worker_config(run.ws), 'allowed_domains')
+    bad = [f'{h} is not under run: allowed_domains: an approver lists it there first, or the readiness line drops it'
+           for h in hosts if h not in team]
+    if bad:
+        raise Refused('; '.join(bad))
+    return hosts
+
+
+def probe(run, item, worktree):
+    """(command, verdict, detail) for each probe the item declares, run under its worker's sandbox."""
+    apart(run, item)
+    hosts = worker_hosts(run, item)
+    tree = work_area(run.ws, worktree, item)
+    probes = item_probes(run, item)
+    if not probes:
+        return []
+    runner = [str(a) for a in common.listed(worker_config(run.ws), 'probe_runner')] or list(PROBE_RUNNER)
+    if '{command}' not in runner:
+        raise Refused('run: probe_runner names no {command}, so a probe would run nothing it declares: give the runner '
+                      'its settings file as {settings} and the probe as {command}')
+    start = settings(run.ws, item, tree, hosts)
+    env = {**{k: os.environ[k] for k in PROBE_BASE_ENV if k in os.environ}, **start['env']}
+    work = run.dir / 'workers'
+    work.mkdir(parents=True, exist_ok=True)
+    conf = work / f'{item}.probe-settings.json'
+    conf.write_text(json.dumps(probe_settings(start['sandbox']), indent=1), encoding='utf-8')
+    out = []
+    for cmd in probes:
+        argv = [cmd if a == '{command}' else a.replace('{settings}', str(conf)) for a in runner]
+        if not shutil.which(argv[0]):
+            out.append((cmd, 'cannot-run', f'the probe runner {argv[0]} is not on this machine'))
+            continue
+        try:
+            done = subprocess.run(argv, cwd=tree, env=env, capture_output=True, text=True, errors='replace',
+                                  timeout=PROBE_SECONDS, stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            out.append((cmd, 'fail', f'timed out after {PROBE_SECONDS} s'))
+            continue
+        except OSError as e:
+            out.append((cmd, 'cannot-run', f'the probe runner could not start ({type(e).__name__})'))
+            continue
+        if done.returncode == 0:
+            out.append((cmd, 'pass', ''))
+            continue
+        said = mask.mask(done.stderr, run.ws)
+        tail = '\n'.join(said.strip().splitlines()[-5:])
+        if RUNNER_REFUSED.search(done.stderr):
+            out.append((cmd, 'cannot-run', f'the probe runner refused its settings (exit {done.returncode}): {tail}'))
+            continue
+        fix = fix_for(said)
+        out.append((cmd, 'fail', f'exited {done.returncode}: {tail}' + (f'. Fix: {fix}' if fix else '')))
+    return out
+
+
+def probe_report(item, rows, ws=None):
+    rows = [(mask.mask(c, ws), v, d) for c, v, d in rows]
+    if not rows:
+        return [f'no probes declared for {item} under {PROBES} in the readiness record: nothing ran']
+    said = [f'pass: {shown(c, 120)}' for c, v, _ in rows if v == 'pass']
+    asks = [r for r in rows if r[1] != 'pass']
+    said += [f'{n}. {item}: "{shown(c, 120)}" ' + ('could not run, so it proves nothing: ' if v == 'cannot-run' else 'failed, ')
+             + d for n, (c, v, d) in enumerate(asks, 1)]
+    if asks:
+        said.append('Put these in the one readiness ask, before any dispatch: a probe that fails or cannot run is a gate, '
+                    'never a pass')
+    return said
+
+
 def sandbox(ws, item, tree, hosts=(), git=None):
     """The sandbox a worker on this item runs in. The spawn check compares a start's settings with this, so a file
     edited after dispatch wrote it starts nothing. `git` is the binding's record of git_folders; None asks git."""
@@ -697,8 +915,11 @@ def sandbox(ws, item, tree, hosts=(), git=None):
            'filesystem': {'allowWrite': [str(tree), str(ws / 'sessions' / item), *git_paths, str(ws / 'telemetry' / 'events'), str(state),
                                          *writable_dirs(cfg, keys, ws)],
                           'denyWrite': ['~/.ssh', str(state / 'ask'), str(state / 'items'), str(common.proof_dir(ws)), *git_deny, *keys],
-                          'denyRead': keys},
-           'network': {'strictAllowlist': True, 'allowLocalBinding': True, 'allowedDomains': list(hosts)}}
+                          'denyRead': [*keys, *(g for r in secret_roots(ws, tree) for g in common.secret_globs(r))],
+                          'allowRead': [g for r in secret_roots(ws, tree) for g in common.example_globs(r)]},
+           'network': {'strictAllowlist': True, 'allowLocalBinding': True, 'allowedDomains': list(hosts)},
+           # one the team gives its workers points at a test account, and the settings' own value wins over the person's
+           'credentials': common.env_denials(n for n in denied_env(cfg)[0] if n not in credential_env(cfg)[0])}
     sockets = [os.path.expanduser(s) for s in common.listed(cfg, 'unix_sockets')]
     if sockets:
         box['network']['allowUnixSockets'] = sockets
@@ -706,6 +927,11 @@ def sandbox(ws, item, tree, hosts=(), git=None):
     if str(cfg.get('tls_trust_service')).lower() == 'true':
         box['enableWeakerNetworkIsolation'] = True
     return box
+
+
+def secret_roots(ws, tree):
+    # the sandbox may compare a path after following links, so a linked tree is named both ways
+    return list(dict.fromkeys([str(tree), os.path.realpath(tree), str(Path(ws).resolve())]))
 
 
 def writable_dirs(cfg, keys, ws):
@@ -745,17 +971,14 @@ def worker_cache(tree, git=None):
 
 def settings(ws, item, tree, hosts=(), ports=(), controller=None, git=None):
     """The whole settings file of a worker's start. The spawn check compares the file with this, key for key."""
-    env = {**credential_env(worker_config(ws))[0], **ported(ports), WORKER_ENV: item}
-    cache = worker_cache(tree, git)
-    if cache:
-        env['XDG_CACHE_HOME'] = cache
-        env['PIP_CACHE_DIR'] = str(Path(cache) / 'pip')
+    env = {**credential_env(worker_config(ws))[0], **set_env(item, ports, worker_cache(tree, git))}
     # the runtime's background guard holds file writes to the workspace's checkout; the gate fences them to the
     # sandbox's own folders instead (hooks.worker_reach_why), so the worker can write its record. The runtime holds
     # messages between sessions of different permission modes, and the controller prompts while the worker does not;
     # it has no setting that accepts one sender only, so a worker with a controller to hear accepts every session's
     # (owner's decision) and its goal names the one it follows
-    out = {'sandbox': sandbox(ws, item, tree, hosts, git), 'permissions': {'deny': outward.denied(ws)}, 'env': env,
+    reads = [r for root in secret_roots(ws, tree) for r in common.secret_reads(root)]
+    out = {'sandbox': sandbox(ws, item, tree, hosts, git), 'permissions': {'deny': [*outward.denied(ws), *reads]}, 'env': env,
            'worktree': {'bgIsolation': 'none'}}
     if controller:
         out['crossSessionInbound'] = 'accept'
@@ -867,7 +1090,7 @@ def dispatch(run, item, brief, worktree):
     ledger = run.ledger()
     if item not in ledger:
         raise Refused(f'{item} is not in the run ledger: plan it first')
-    why = unready(run, item)
+    why = unready(run, item) or domain_problem(run, item)
     if why:
         raise Refused(why)
     card_check.snapshot(run.ws, item)
@@ -875,15 +1098,7 @@ def dispatch(run, item, brief, worktree):
         why = card_check.refusal(run.ws, item)
         if why:
             raise Refused(f'{item} cannot start: {why}')
-    hosts = item_hosts(run, item)
-    if hosts is None:
-        raise Refused(f'sessions/{run.name}/readiness.md lists no hosts for {item} under {HOSTS}: one line "- {item}: <host>, '
-                      f'<host>" naming the hosts its work dials and no more, or "- {item}: none"')
-    team = hosts_of(worker_config(run.ws), 'allowed_domains')
-    bad = [f'{h} is not under run: allowed_domains: an approver lists it there first, or the readiness line drops it'
-           for h in hosts if h not in team]
-    if bad:
-        raise Refused('; '.join(bad))
+    hosts = worker_hosts(run, item)
     if run.phases().get(item, 'Open') not in ('Open', 'parked'):
         raise Refused(f'{item} is at {run.phases()[item]}: a worker already has it. Send it back to that worker')
     waits = run.waiting_on(item)
@@ -1273,6 +1488,9 @@ def main(argv=None):
     d.add_argument('item')
     d.add_argument('--brief', required=True)
     d.add_argument('--worktree', required=True)
+    pr = sub.add_parser('probe')
+    pr.add_argument('item')
+    pr.add_argument('--worktree', required=True)
     sub.add_parser('publish').add_argument('item')
     sub.add_parser('confirm').add_argument('item')
     sub.add_parser('validate').add_argument('review')
@@ -1321,6 +1539,13 @@ def main(argv=None):
             print('\n'.join(merge(run, a.item)))
         elif a.cmd == 'dispatch':
             print(dispatch(run, a.item, a.brief, a.worktree))
+            warning = env_warning(worker_config(run.ws))
+            if warning:
+                print(warning, file=sys.stderr)
+        elif a.cmd == 'probe':
+            rows = probe(run, a.item, a.worktree)
+            print('\n'.join(probe_report(a.item, rows, run.ws)))
+            return 1 if any(v != 'pass' for _, v, _ in rows) else 0
         elif a.cmd == 'publish':
             word, said = publish(run, a.item)
             print('\n'.join(said))

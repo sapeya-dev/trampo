@@ -340,7 +340,35 @@ def text_only(cmd, names, raw=False):
     return interpreter and not form and not write_rules(cmd, names, raw, by_target=True)[1]
 
 
+DOWNLOADER = re.compile(r'(?<![\w-])(curl|wget)\b')
+JOINED_OUTPUT = {'curl': re.compile(r'(?<=\s)(-[a-zA-Z]*?o)(?=\S)'), 'wget': re.compile(r'(?<=\s)(-[a-zA-Z]*?[oO])(?=\S)')}
+INERT_QUOTE = re.compile('\'[^\']*\'|"[^"`$]*"')
+
+
+def joined_outputs_split(cmd):
+    """The command with a download's output option and a value joined to it (`curl -sSLo<path>`) spaced apart, so a
+    name that must start a word is seen as the target it is. A part changes from its first curl or wget outside a
+    string that runs nothing: the same words in a message, an echo string or a search pattern are not a download."""
+    if not DOWNLOADER.search(cmd):
+        return cmd
+    masked = INERT_QUOTE.sub(lambda q: ' ' * len(q.group(0)), cmd)
+    out, start = [], 0
+    for end in [*(m.start() for m in re.finditer(r'[;&|\n]', masked)), len(cmd)]:
+        part = cmd[start:end]
+        m = DOWNLOADER.search(masked, start, end)
+        at = m.end() - start if m else 0
+        out.append(part[:at] + JOINED_OUTPUT[m.group(1)].sub(r'\1 ', part[at:]) if m else part)
+        out.append(cmd[end:end + 1])
+        start = end + 1
+    return ''.join(out)
+
+
+class Split(str):
+    """write_texts output: its downloads are already split, and its unquoted word copies must not be split again."""
+
+
 def write_rules(cmd, names, raw=False, by_target=False):
+    cmd = cmd if isinstance(cmd, Split) else joined_outputs_split(cmd)
     name = '(?:' + '|'.join(names if raw else map(re.escape, names)) + ')'
     if not re.search(name, cmd):
         return False, False
@@ -466,13 +494,15 @@ def write_texts(cmd):
     shell.append(cmd[at:])
     line = ''.join(shell)
     if UNMODELLED.search(line) or comment_or_open_quote(line):
-        return cmd + '\n' + '\n'.join(' '.join(w) for w in words(cmd))
+        cmd = joined_outputs_split(cmd)
+        return Split(cmd + '\n' + '\n'.join(' '.join(w) for w in words(cmd)))
     out = []
     for seg, into_pipe in zip(segments(line), feeds_a_pipe(line)):
         if piped or into_pipe or WRITES_FILE.search(UNQUOTED(seg)) or OUTPUT_OPTION.search(seg) or not ONLY_READS.search(seg) \
                 or RUNS_INSIDE.search(seg) or RUNS_TEXT.search(seg):
+            seg = joined_outputs_split(seg)
             out.extend([seg, *(' '.join(w) for w in words(seg))])
-    return '\n'.join(out + bodies)
+    return Split('\n'.join(out + [joined_outputs_split(b) for b in bodies]))
 
 
 def spoken(cmd):

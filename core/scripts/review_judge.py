@@ -46,7 +46,7 @@ def labelled_changes(ws):
     from review_agent import LABELLED
     seen = {}
     for e in sorted((e for e in load_events(ws)[0] if event.measured(e) and e.get('subject') and e.get('refs')),
-                    key=lambda e: e['ns']):
+                    key=lambda e: e.get('ns', 0)):
         change = seen.setdefault(e['subject'], {'review': None, 'findings': {}})
         found = change['findings'].setdefault(str(e['refs'][0]).split(':', 1)[-1], {'head': None, 'category': None, 'label': None})
         if e['verdict'] == 'posted':
@@ -117,7 +117,7 @@ def session_cost(ws, session):
 
 
 def records(ws, ev):
-    return sorted((e for e in load_events(ws)[0] if e.get('ev') == ev), key=lambda e: e['ns'])
+    return sorted((e for e in load_events(ws)[0] if e.get('ev') == ev), key=lambda e: e.get('ns', 0))
 
 
 def sha_of(path):
