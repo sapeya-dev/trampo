@@ -412,7 +412,7 @@ def control_patterns(ws):
     component, at the start of a word, after ./ or after the workspace's own path."""
     roots = '|'.join(f'(?<={re.escape(str(r))}/)' for r in {Path(ws), Path(os.path.realpath(ws))})
     out = []
-    for rel in approval.CONTROL_FILES:
+    for rel in (f for f in approval.CONTROL_FILES if f not in approval.INSTRUCTIONS):
         out.append((approval.control_label(rel), rf'(?i:(?<![\w.-]){re.escape(rel if rel.startswith(".") else Path(rel).name)})'))
     for d in approval.CONTROL_DIRS:
         start = r'(?<![\w.-])' if d.startswith('.') else rf'(?:(?<=[\s"\'=<>(])|(?<=\./)|{roots})'
@@ -424,11 +424,35 @@ def control_patterns(ws):
 SKILL_PATH = re.compile(r'(?i)(?<![\w.-])\.(?:claude|agents)/skills/[^\s;&|<>"\']*')
 
 
-def written_controls(ws, cmd):
+INSTRUCTION_PATH = re.compile(rf'(?i)[^\s;&|<>"\'=(),]*(?<![\w.-])(?:{"|".join(map(re.escape, approval.INSTRUCTIONS))})(?![\w-]|\.\w)')
+
+
+def instruction_patterns(ws, cmd, cwd):
+    """(label, pattern) for each path in the command that leads to an instruction file at the workspace's top."""
+    bare = re.sub(r"""[\\"']""", '', cmd).casefold()
+    if not any(f.casefold() in bare for f in approval.INSTRUCTIONS):
+        return []
+    # a redirect's file stands as a word, since placed_within() leaves redirects out
+    line = re.sub(r'[&<]?>+[|&]?(?!\()', ' ', shellread.joined_outputs_split(cmd) + shellread.downloads_spelled_out(cmd))
+    placed = shellread.placed_within(line, str(cwd))
+    # a heredoc may hold another language, which placed_within() reads as shell text: its paths count from the last folder
+    placed += [(placed[-1][0] if placed else str(cwd), [body]) for body in shellread.split_heredocs(line)[1]]
+    found = {(folder, m[0]) for folder, toks in placed if folder for tok in toks for m in INSTRUCTION_PATH.finditer(tok)}
+    out = []
+    for folder, word in found:
+        path = os.path.join(folder, os.path.expanduser(word))
+        at_top = [label for p in (os.path.realpath(path), path) if (label := approval.control_label(os.path.basename(p))) in approval.INSTRUCTIONS
+                  and within(os.path.dirname(p), ws) == Path('.')]
+        out += [(label, rf'(?<![^\s;&|<>"\'=(,]){re.escape(word)}(?![\w-]|\.\w)') for label in at_top[:1]]
+    return out
+
+
+def written_controls(ws, cmd, cwd=None):
     """(labels, why): the label of every control path the command writes, or why it is refused outright. A note fed
     to cat or handed to the event script may name a control path."""
+    patterns = [*control_patterns(ws), *instruction_patterns(ws, cmd, cwd or ws)]
     cmd = shellread.write_texts(cmd)
-    labels = {l for l, pat in control_patterns(ws) if shellread.shell_write(cmd, [pat], raw=True)}
+    labels = {l for l, pat in patterns if shellread.shell_write(cmd, [pat], raw=True)}
     for path in {m.group(0) for m in SKILL_PATH.finditer(cmd)}:
         if not shellread.shell_write(cmd, [rf'(?<![\w.-]){re.escape(path)}(?![^\s;&|<>"\'])'], raw=True):
             continue
@@ -452,7 +476,7 @@ def control_why(ws, data, cmd, path):
         rel = within(path, ws).as_posix()
         label = approval.control_label(rel)
     elif cmd:
-        labels, why = written_controls(ws, cmd)
+        labels, why = written_controls(ws, cmd, data.get('cwd'))
         if why:
             return why
         label = next(iter(labels), None)

@@ -8,10 +8,14 @@ does not stop. The code is `scripts/hooks.py` (the gate hook), `scripts/approval
 
 - **The team's gated commands.** `gated_commands:` in `workspace.yaml` maps a plain name to a pattern over the words
   of a shell command (`send to a client: slot\.py \S+ ask notify`). A matching command waits for a yes.
-- **Control files.** `workspace.yaml`, `constitution.md`, `memory/shared/grants.md`,
+- **Control files.** `AGENTS.md` and `CLAUDE.md` at the top of the workspace, `workspace.yaml`, `constitution.md`, `memory/shared/grants.md`,
   `memory/shared/approval-gates.md`, `.claude/settings.json`, and everything under `slots/`, `agents/`, `findings/`,
   `.claude/hooks/`, `.claude/agents/`, `.claude/skills/` and `.agents/skills/`. They decide what the assistant may do,
-  or what it is told. `modes/` is not on the list: working instructions are edited directly.
+  or what it is told. `modes/` is not on the list: working instructions are edited directly. The list is
+  `CONTROL_FILES` and the folders beside it in `scripts/approval.py`; every check reads it there.
+- **`AGENTS.md` and `CLAUDE.md` count at the workspace's top only.** One in a code repository, a worker's checkout or a
+  subfolder is an ordinary file. So the gate hook reads where a shell command's path leads, from the folder the command
+  runs in, and lets the command through when the text can't tell it. "Known ways past" below lists what that misses.
 - **Outside the workspace, when the team turns it on.** With `outside: ask-first`, a file tool's write outside the
   workspace, the temp folder and the working areas a person declared (`areas` in the machine's config folder) waits
   for a yes. Off by default; setup turns it on when the team's changes pass no review before they take effect.
@@ -205,9 +209,14 @@ name does not say its effect is made strong by listing its name under `strong_ga
   yes for that review, whoever types them: the approver types it in other words, such as with the full head commit. A
   record made by hand still opens a merge: one with an invented hash or none, or a copy under the id of the line that
   records the use, which hides that use.
+  **After an upgrade that adds a file to the list**, as with `AGENTS.md` and `CLAUDE.md`: commits already on the team
+  branch need nothing. A commit made before the upgrade and not pushed yet is refused at the push, and the refusal
+  spells out the way: an approver types `Yes, I approve commit <commit>` in a session, `prepush.py adopt <workspace>
+  <commit>` is run, and the session ledger that holds the yes is committed and pushed with it.
 - **storage: files.** The file changes only through `event.py journal --approval proposals/<file>.md`, after an
   approver said yes to that proposal by name; the proposal lists the file under `target:`. The health check fails a
-  control file written any other way.
+  control file written any other way. An `AGENTS.md` or `CLAUDE.md` journaled in a session that an earlier version (0.11.1
+  or older) opened stays valid.
 
 ## Which workspace a call answers to
 
@@ -304,6 +313,11 @@ stop one that is trying. Known ways past, all confirmed on the system these hook
   zsh's own forms `repeat 3 { }`, `=( )`, `{x}` with no spaces and `if [[ ]] { }`.
 - A hook that reads a command is passed by rewording it: quoting, a variable, a wrapper script, a function, command
   substitution, a tool the wiring does not list.
+- A shell write to the workspace's own `AGENTS.md` or `CLAUDE.md` passes the gate hook when the text can't tell which
+  file it is: a folder in a variable (`"$PWD/CLAUDE.md"`, `cd "$DIR" && ...`), after `cd -`, or in another language that
+  changes folder first. A write to another file one of them imports or links to is not asked about either, except
+  `constitution.md`, nor is one to the other files the runtime loads (`CLAUDE.local.md`, `.claude/CLAUDE.md`,
+  `.claude/rules/`). The pre-push check reads the commit, so it refuses every one of the first kind and none of the second.
 - The stop hook sees files written with a file tool, the session's own ledger, and changed files that one of the
   session's shell commands, as the hook reads it, wrote onto. A file written in a way the reader does not
   recognise is not seen.

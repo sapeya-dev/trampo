@@ -1216,6 +1216,90 @@ class ControlFiles(Case):
         self.assertIn('declared by a person', self.bash('echo Robin Vale > ~/.config/trampo/user'))
 
 
+    def test_an_instruction_file_journaled_before_the_upgrade_stays_valid_and_a_later_one_needs_its_proposal(self):
+        for version, sound in (('0.11.1', True), ('0.9.3', True), ('0.12.0', False), (None, False)):
+            for name in approval.INSTRUCTIONS:
+                with self.subTest(version=version, name=name):
+                    events = [{'ev': 'start', 'sid': 's7', 'core_version': version}, {'ev': 'write', 'sid': 's7', 'path': name, 'text': 'x'}]
+                    self.assertEqual(approval.unapproved_control_writes(self.ws, events) == [], sound)
+        events = [{'ev': 'start', 'sid': 's7', 'core_version': '0.11.1'}, {'ev': 'write', 'sid': 's7', 'path': 'constitution.md', 'text': 'x'}]
+        self.assertEqual(len(approval.unapproved_control_writes(self.ws, events)), 1)
+        with self.assertRaises(SystemExit) as cm:
+            self.journal('AGENTS.md', 'x')
+        self.assertIn('approved proposal', str(cm.exception.code))
+        self.assertIn('journal --approval', self.gate('Edit', {'file_path': str(self.ws / 'CLAUDE.md')}))
+
+
+class InstructionFiles(Case):
+    """AGENTS.md and CLAUDE.md are control files at the top of the workspace, and ordinary files everywhere else."""
+    # {f}: the file as the command names it, seen from the workspace's top
+    WRITES = ('echo x > {f}', 'echo x >> {f}', 'echo x > "{f}"', 'echo x 2>{f}', 'echo x &> {f}', 'echo x >& {f}', '> {f}', "sed -i '' s/a/b/ {f}", 'mv new.md {f}',
+              'cp new.md {f}', 'echo x | tee -a {f}', 'curl -o{f} https://x.invalid/a', '"curl" -o{f} https://x.invalid/a', 'f={f}; echo x > $f',
+              "cat > {f} <<'EOF'\nx\nEOF", "bash -c 'echo x > {f}'", "python3 -c \"open('{f}', 'w').write('x')\"",
+              "python3 - <<'EOF'\nfrom pathlib import Path\nPath('{f}').write_text('do not')\nEOF", '(cd code; ls) > {f}',
+              'if true; then echo x > {f}; fi', 'cd sessions && echo x > ../{f}', '(cd code && ls); echo x > {f}')
+    READS = ('cat {f}', 'grep -n x {f} > out.txt', 'git add {f}', 'cp {f} code/{f}', 'cp {f} /tmp/', 'diff {f} new.md', "git commit -m 'Change {f}'")
+
+    def setUp(self):
+        super().setUp()
+        for folder in ('code', 'sessions'):
+            (self.ws / folder).mkdir(exist_ok=True)
+        self.beside = Path(self.tmp.name) / 'shop'
+        self.beside.mkdir()
+
+    def asked(self, name, why, case=''):
+        self.assertIn(f'{name} is a control file', why or 'passed', case)
+        self.assertIn(f'It changes on an approver\'s yes naming {name}, and its commit carries "Approved-by: <approver> <reference>"', why)
+
+    def test_a_file_tool_waits_for_a_yes_naming_the_file_at_the_top_only(self):
+        for name, other in (approval.INSTRUCTIONS, approval.INSTRUCTIONS[::-1]):
+            for tool in ('Write', 'Edit'):
+                for spelled in (name, name.lower(), f'code/../{name}'):
+                    self.asked(name, self.gate(tool, {'file_path': f'{self.ws}/{spelled}', 'content': 'x'}), spelled)
+                self.assertIn('needs a yes', self.gate(tool, {'file_path': f'{self.ws}/{name}'}, ('human', f'Approved {other}')))
+                self.assertIsNone(self.gate(tool, {'file_path': f'{self.ws}/{name}'}, ('human', approval.shortest_yes(name))))
+                for path in (self.ws / 'code' / name, self.ws / 'sessions' / name, self.beside / name):
+                    self.assertIsNone(self.gate(tool, {'file_path': str(path), 'content': 'x'}), path)
+
+    def test_a_shell_command_that_writes_the_one_at_the_top_waits(self):
+        for name in approval.INSTRUCTIONS:
+            for cmd in self.WRITES:
+                self.asked(name, self.bash(cmd.format(f=name)), cmd)
+            for spelled in (f'./{name}', f'{self.ws}/{name}', name.lower(), f'code/../{name}', name.replace('S', '\\S').replace('U', '\\U')):
+                self.asked(name, self.bash(f'echo x > {spelled}'), spelled)
+            self.asked(name, self.bash(f'echo x > ../{name}', cwd=self.ws / 'code'))
+            self.assertIsNone(self.bash(f'echo x > {name}', ('human', f'Approved {name}')))
+
+    def test_a_shell_command_that_writes_another_file_of_the_name_passes(self):
+        for name in approval.INSTRUCTIONS:
+            for cmd in self.READS:
+                self.assertIsNone(self.bash(cmd.format(f=name)), cmd)
+            for cmd in self.WRITES[:15]:
+                for place in (f'code/{name}', f'{self.beside}/{name}'):
+                    self.assertIsNone(self.bash(cmd.format(f=place)), (cmd, place))
+                for folder in (self.ws / 'code', self.beside):
+                    self.assertIsNone(self.bash(cmd.format(f=name), cwd=folder), (cmd, folder))
+                self.assertIsNone(self.bash(f'cd code && {cmd.format(f=name)}'), cmd)
+            for unknown in ("cd code && python3 - <<'EOF'\nopen('{f}', 'w')\nEOF", 'cd "$X" && echo x > {f}', 'echo x > "$X/{f}"', 'echo x > {f}.bak', 'echo x > my-{f}'):
+                self.assertIsNone(self.bash(unknown.format(f=name)), unknown)
+
+    def test_two_of_them_change_one_command_at_a_time(self):
+        self.assertIn('more than one control file', self.bash('echo x > AGENTS.md; echo x > CLAUDE.md'))
+        self.asked('CLAUDE.md', self.bash('cp AGENTS.md CLAUDE.md'))
+
+    def test_a_link_is_judged_by_its_place_and_by_the_file_it_leads_to(self):
+        (self.ws / 'AGENTS.md').write_text('x')
+        (self.ws / 'CLAUDE.md').symlink_to('AGENTS.md')
+        (self.ws / 'code/AGENTS.md').symlink_to(self.ws / 'AGENTS.md')
+        self.asked('AGENTS.md', self.gate('Edit', {'file_path': str(self.ws / 'CLAUDE.md')}))
+        self.asked('AGENTS.md', self.gate('Edit', {'file_path': str(self.ws / 'code/AGENTS.md')}))
+        for cmd in ('echo x > code/AGENTS.md', 'echo x > CLAUDE.md'):
+            self.asked('AGENTS.md', self.bash(cmd), cmd)
+        (self.ws / 'CLAUDE.md').unlink()
+        (self.ws / 'CLAUDE.md').symlink_to('code/rules.md')
+        self.asked('CLAUDE.md', self.bash('echo x > CLAUDE.md'))
+
+
 class Outside(Case):
     who = 'Sam Okoro'
 

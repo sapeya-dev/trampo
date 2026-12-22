@@ -26,7 +26,7 @@ The seeded default:
 
 Answers are strictly `yes` or `no`. Anything else, including `maybe`, a different case or an empty value, refuses the item and is never guessed. An answer for a question the list does not have refuses it too. A question the item text does not answer leaves both colours empty and the sweep posts one comment naming it. The same question is never asked twice.
 
-Some facts raise a colour whatever the answers were: `hand-change` (a person changed a live system by hand), `open-finding` (an open finding from the review or security agent) and `failed-gate` each lift the out colour to Amber; `agent-controls` (the change alters how the agents are controlled, which includes any path `approval.py` counts as a control file) lifts both to Red. A raise never lowers a colour.
+Some facts raise a colour whatever the answers were: `hand-change` (a person changed a live system by hand), `open-finding` (an open finding from the review or security agent) and `failed-gate` each lift the out colour to Amber; `agent-controls` (the change alters how the agents are controlled, which includes any path `approval.py` counts as a control file, except `AGENTS.md` and `CLAUDE.md`: a path in `changed` names no repository, and code repositories hold files of those names) lifts both to Red. A raise never lowers a colour.
 
 ## Who writes it
 

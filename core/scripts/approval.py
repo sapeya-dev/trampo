@@ -38,7 +38,9 @@ REPLIES = ('answer', 'note', 'objection')
 
 # The paths that decide what the assistant may do. modes/ is left out: working instructions are edited directly.
 # A directory counts whole, but only as a path component: hooks-old is not hooks.
-CONTROL_FILES = ('workspace.yaml', 'constitution.md', '.trampo/records_check.py', 'memory/shared/grants.md', 'memory/shared/approval-gates.md',
+# what every session loads from the workspace's top; other repositories hold files of these names, so only the top one counts
+INSTRUCTIONS = ('AGENTS.md', 'CLAUDE.md')
+CONTROL_FILES = (*INSTRUCTIONS, 'workspace.yaml', 'constitution.md', '.trampo/records_check.py', 'memory/shared/grants.md', 'memory/shared/approval-gates.md',
                  '.claude/settings.json')
 CONTROL_DIRS = ('slots', 'agents', 'findings', '.claude/hooks', '.claude/agents')
 # each skill is approved under skills/<name>, never the bare name: a skill called notes is not opened by a yes about notes
@@ -639,17 +641,24 @@ def control_approval(ws, sid, rel, approval):
     return {'approval': approval, 'approval_sha': sha(text)}
 
 
+# the last version whose journal took the instruction files with no proposal
+LAST_WITHOUT = [0, 11, 1]
+
+
 def unapproved_control_writes(ws, events):
     """Journal lines that wrote a control file with no approval behind them: a ledger line someone wrote by hand, or an
     approve line the hook did not write."""
     approvers = listed(approved_config(ws), 'approvers')
     said = {(e.get('proposal'), e.get('text_sha')) for e in events if e.get('ev') == 'approve' and by_approver(e, approvers)
             and proof_problem(ws, e, approvers, strict=False) is None}
+    before = {e.get('sid') for e in events if e.get('ev') == 'start'
+              and [] < [int(n) for n in re.findall(r'\d+', str(e.get('core_version') or ''))] <= LAST_WITHOUT}
     return [f"{shown(e.get('path'), 120)} was written at {shown(e.get('ts'), 30)} with no approved proposal behind it, or one whose "
             'approve line is not tied to a typed message. It is a control file: a person reads the change and either restores '
             'the file or approves a proposal for it'
             for e in events if e.get('ev') in ('write', 'remove') and is_control(str(e.get('path', '')))
-            and (e.get('approval'), e.get('approval_sha')) not in said]
+            and (e.get('approval'), e.get('approval_sha')) not in said
+            and not (e.get('sid') in before and control_label(e.get('path')) in INSTRUCTIONS)]
 
 
 def shortest_yes(key):

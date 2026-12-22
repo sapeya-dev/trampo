@@ -23,7 +23,7 @@ not part of this release.)
 3. **The retrospective** questions the process, not the facts: a gate that did not earn its cost, a template field
    nobody filled, a cause that never discriminates, a question asked twice. What it finds edits the mode file
    (`modes/<mode>.md`) or the template now, in this session, not as a described intention. Mode files are edited
-   directly. A change to a gate, a grant, a slot or a core rule is out of bounds here: it becomes a proposal for an
+   directly. A change to a gate, a grant, a slot, a core rule, or the workspace's own `AGENTS.md` or `CLAUDE.md` is out of bounds here: it becomes a proposal for an
    approver.
 
 ## 2. Judging an earlier edit
@@ -86,7 +86,7 @@ is a session like any other: open one with `--kind review --subject review-<date
 ## 5. Measuring a change with an eval
 
 Use this when an edit is judged on what a model writes, not on how sessions went: a skill's description (does it trigger
-when it should), a skill body, a rule in `AGENTS.md`, a memory read trigger, or a prompt the team ships in its own
+when it should), a skill body, a rule in `AGENTS.md` (an approver's yes first, in the workspace's own), a memory read trigger, or a prompt the team ships in its own
 product. Part 2 judges an edit over weeks of sessions; an eval judges it in one sitting, and it is only as good as these
 rules make it.
 

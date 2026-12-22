@@ -118,7 +118,8 @@ def check_team_rules(ws, files):
         return []
     fix = (f'Add the line `@{TEAM_RULES}` at the end of CLAUDE.md' if ws / 'CLAUDE.md' in files else
            f'Create CLAUDE.md with the lines `@AGENTS.md` and `@{TEAM_RULES}`')
-    return [f"the team's own rules in {TEAM_RULES} are not in force: nothing a session loads at its start brings them in. {fix}"]
+    return [f"the team's own rules in {TEAM_RULES} are not in force: nothing a session loads at its start brings them in. {fix}, with an "
+            "approver's yes naming CLAUDE.md, since it is a control file"]
 
 
 def check_planted(ws):
