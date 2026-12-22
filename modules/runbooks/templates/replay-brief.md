@@ -27,7 +27,8 @@ working copy that may lag it.
 - Cleanup is a step. Run the flow's cleanup even after an earlier step fails, and read back that it took effect.
   Name by id anything that could not be cleaned up.
 - Never edit the flow. Do not commit: the session that briefed you does.
-- Seed your own task list from the Exit section before the first step.
+- Seed your own task list from the Exit section before the first step: in the task tool, or without one under
+  `## Tasks` in your record.
 - Workers do not start servers by hand. A worker that needs one names it, and the controller starts it. Use only the
   ports of your own block (`TRAMPO_PORTS`): nothing binds a default port.
 - Use one named browser session, the name your brief gives. List the browser sessions before the real run and check

@@ -95,6 +95,14 @@ collision, approval-gate, intake, other.>
 | Time | Phase | Cause | What was needed | Why | The answer that already existed |
 | --- | --- | --- | --- | --- | --- |
 
+## Tasks
+
+<Only when the session has no task tool; delete this section otherwise. One line per task, seeded from the goal
+before the first edit. Mark the one in progress; tick a task when its check passes.>
+
+- [ ] <outcome, with its check> (in progress)
+- [ ] session closed, shared with the team
+
 ## Next
 
 <Where the next session starts, concrete enough to take cold.>
