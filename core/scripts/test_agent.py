@@ -5988,7 +5988,7 @@ class ReviewLens(ReviewAgentWorld):
         self.extra = {'review_daily_cost_cap': cap, **({'prices': {'m': '1 1 1 1'}} if prices else {})}
 
     def spend(self, dollars, at=None, session='sess-spent'):
-        agent.diary(self.bot, 'review-agent', 'review', at or self.now, 'spawn', refs=['x'], worker=session)
+        agent.diary(self.bot, 'review-agent', 'review', at or self.now + 60, 'spawn', refs=['x'], worker=session)
         self.cost[session] = dollars
 
     def brief_file(self):
