@@ -217,6 +217,14 @@ class TakenByGit(test_approval.Case):
     def test_what_git_takes_together_is_left_to_a_person_with_the_files_named(self):
         self.assertIn('take these control files off the disk together: agents/feature.yaml, slots/staged. A yes covers one, so a person runs this command', self.bash('cd slots; git reset --hard same'))
         self.assertIn('one command for each', self.bash('rm slots/new agents/feature.yaml'))
+        self.put('constitution.md', 'x')
+        for cmd in ('rm constitution.md; git stash', 'git stash; rm constitution.md'):
+            self.assertIn('(constitution.md, slots/). Each changes on its own yes: one command for each', self.bash(cmd))
+
+    def test_an_error_in_the_question_to_git_leaves_the_rm_check_standing(self):
+        self.put('constitution.md', 'x')
+        with mock.patch.object(hooks, 'git_takes', side_effect=RuntimeError):
+            self.assertEqual(self.asked('git stash; rm constitution.md'), {'constitution.md'})
 
     def test_the_questions_share_one_time_and_fetch_nothing(self):
         asked = []

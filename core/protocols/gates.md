@@ -387,10 +387,11 @@ stop one that is trying. Known ways past, all confirmed on the system these hook
   shares it, except for the ones marked "no commit", which change nothing that git shares:
   - the workspace folder itself, or one above it, renamed or removed by its name (`mv ../ws ../old`, `rm -rf ../ws`), and
     another checkout of the workspace removed whole (no commit);
-  - by a plain `git switch <commit>` or `git checkout <commit>`, also with `-b`, `-c`, `-B` or `-C`, to a commit that lacks it (no commit). The
+  - by a plain `git switch <commit>` or `git checkout <commit>`, also with `-b` or `-c`, to a commit that lacks it (no commit). The
     file stays committed in the branch that was left, and the hooks read the team's rules from the team copy. Asking would refuse
     the everyday way back to any branch older than the team's newest skills;
-  - by git, in a form the check does not read: `git reset --keep`, `git checkout --no-overlay`, `git switch --orphan`,
+  - by git, in a form the check does not read: `git reset --keep`, and `git checkout -B <branch> <commit>` or
+    `git switch -C <branch> <commit>` on the branch you are on, which can leave the file in no branch; `git checkout --no-overlay`, `git switch --orphan`,
     `git stash save`, `pop`, `apply` or `branch`, `git merge`, `pull`, `rebase`, `cherry-pick`, `revert` or `apply`, an alias, `--git-dir` or
     `--work-tree`, a commit or a path in a variable, `git clean -i`, `git clean` with no `-f` where `clean.requireForce` is off, a file an earlier
     command of the same line makes or stages (`git add slots/x && git stash`), and whatever git has not answered in its 2

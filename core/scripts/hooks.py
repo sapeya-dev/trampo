@@ -641,9 +641,9 @@ def git_takes(ws, folder, toks, ends):
 
 
 def removed_controls(ws, cmd, cwd):
-    """The labels of the control files the command removes or moves away, by name, with their folder or by a pattern, and the paths git takes."""
+    """The labels of the control files the command removes or moves away, by name, with their folder or by a pattern, and (label, path) of those git takes."""
     placed, ends = [found for read in (shellread.placed_within, shellread.placed_if_cd_fails) for found in read(cmd, cwd)], time.monotonic() + TAKES_SECONDS
-    by_git = dict.fromkeys(found for folder, toks in placed for found in git_takes(ws, folder, toks, ends))
+    by_git = guarded(ws, 'git_takes', lambda: dict.fromkeys(found for folder, toks in placed for found in git_takes(ws, folder, toks, ends))) or {}
     paths = {**by_git, **dict.fromkeys(found for folder, toks in placed for found in removals(folder, toks) if found[1])}
     reached, real, labels, taken = controls_in(ws) if paths else None, functools.lru_cache(maxsize=None)(os.path.realpath), set(), set()
     for folder, path in paths:
@@ -655,7 +655,7 @@ def removed_controls(ws, cmd, cwd):
             for part in os.path.normpath(rest).split('/'):
                 found = [f for at, _ in found for f in reached(at, part)]
             labels.update(*(gone for _, gone in found))
-            taken.update(os.path.relpath(real(at), real(ws)) for at, gone in found if gone and (folder, path) in by_git)
+            taken.update((label, os.path.relpath(real(at), real(ws))) for at, gone in found if (folder, path) in by_git for label in gone)
     return labels, sorted(taken)
 
 
@@ -675,8 +675,8 @@ def written_controls(ws, cmd, cwd=None):
         label = approval.control_label(path)
         if label:
             labels.add(label)
-    if taken and len(removed) > 1:
-        return labels, f'git would take these control files off the disk together: {shown(", ".join(taken), 600)}. A yes covers one, so a person runs this command'
+    if len(dict(taken)) > 1:
+        return labels, f'git would take these control files off the disk together: {shown(", ".join(sorted({path for _, path in taken})), 600)}. A yes covers one, so a person runs this command'
     if len(labels) > 1 and labels not in instructions:
         return labels, (f'this command changes more than one control file ({", ".join(sorted(labels))}). Each changes on its '
                         'own yes: one command for each')
