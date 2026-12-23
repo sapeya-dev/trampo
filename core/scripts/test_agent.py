@@ -831,6 +831,7 @@ class PromotedRunbooks(CardAgentWorld):
         self.stage('flows/refund.md', '---\nstatus: verified\n---\n' + self.FLOW)
         self.stage('flows/checkout.md', self.FLOW)
         self.stage('ledger.md', '---\nbasis: observed\n---\n- closes at midnight\n')
+        self.put(f'sessions/{self.item}/session.md', f'runbook: sessions/{self.item}/runbooks/ledger.md\n')
         self.stage('billing.md', '- the export moved\n')
         notes = self.notes()
         for rel in (self.REL, 'runbooks/flows/checkout.md', 'runbooks/systems/ledger.md', 'runbooks/systems/billing.md'):
