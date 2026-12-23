@@ -331,7 +331,7 @@ TYPES = ('single', 'lens')
 def benchmark(ws, name, now):
     """Both reviewer types on the last BENCH_CHANGES reviewed changes whose findings all have a known outcome, one replay each,
     under the replay cost cap shared by both. Confirmed is a finding of a category that people fixed or accepted on that change
-    (each such finding matched once); noise is every other finding the replay raised, lens copies of one finding counted once
+    (each such finding matched once); noise is every other finding raised, lens copies of one finding counted once
     (they merge as they do before posting), and one the verifier marked dropped is not raised only when the code host's diff of
     that change confirms the drop (`verified`). Only changes both types replayed are counted."""
     cfg = agent.spec(ws, name)
