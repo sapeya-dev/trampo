@@ -2628,7 +2628,8 @@ class Confirm(Case):
         shown, why = release_gate.other_review(self.ws, 'W-1', ref, head)
         self.assertFalse(shown)
         self.assertIn('no start line says which assistant session did W-1 last', why)
-        self.assertIn('do the item again in a new session', why)
+        for part in ('the session that did it closes its record and opens the item again', 'a review of this head then counts', 'If that session is gone, do the item again'):
+            self.assertIn(part, why)
         self.session('w2', 'W-1', kind='card', bound='W-1')
         self.assertEqual(release_gate.other_review(self.ws, 'W-1', ref, head), (True, ''))
 

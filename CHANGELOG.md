@@ -6,6 +6,9 @@ was built from. Unless an entry says more, upgrading means setting `core_version
 
 ## [Unreleased]
 
+### Fixed
+- `run.py confirm` with `run: review_required` names the short way for an item that an older version opened (issue #304). It said to do the item and its review again. It is enough that the session that did the item closes its record and opens the item again with the new version; a review of the same head then counts. Only where that session is gone is the item done again. The check itself is unchanged. **Upgrade:** nothing to set.
+
 ## [0.13.1] - 2026-12-23
 
 ### Fixed
