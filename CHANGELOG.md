@@ -6,6 +6,8 @@ was built from. Unless an entry says more, upgrading means setting `core_version
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-23
+
 ### Fixed
 - The refusal of a gated command that names its item right after an option now says what to type (issue #225) (new). `./send.sh --force A body.txt` is still refused on a yes for A, because the gate can't know whether `--force` takes a value, and the item it acts on could be another one. The message now names the forms that work: the item before the options, or after a `--` where the program takes one. What the gate lets through is unchanged. `core/protocols/gates.md` now also lists the ways past it that were missing.
 - Removing a control file, or moving it away, now waits for the same yes as writing it (issue #215, first part) (new). `rm constitution.md`, `git rm`, `unlink`, `mv constitution.md old.md`, `rm -r slots` and `mv slots old` passed with no yes, and the next session started without the team's rules. The gate now asks when such a command names a control file, a folder that holds one, or a pattern that matches one. Deleting other files, and files of the same names in a code repository or outside the workspace, asks nothing. `git clean`, a `git checkout` that removes, `find -delete`, names with braces and renaming the workspace folder still pass; `core/protocols/gates.md` lists them. **Upgrade:** nothing to set. A command that takes several control files, such as `rm -r .claude`, is refused: remove each with its own command and yes. To rename a skill, copy it and then remove the old one.
