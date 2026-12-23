@@ -302,7 +302,10 @@ first write a row for every message since the last one. The count that matters i
    staged: a staged file's own front matter is dropped, and the promotion writes the one a new runbook gets. Put a changed step of an existing flow under the close-out
    for a person: they update the flow and set its `status:` back to `not-yet-replayed`. A new flow becomes verified only
    when a second agent replays it. What was checked for this card alone stays in the record. Then write one
-   line in the record's close-out: `runbook: <the staged paths>`, or `runbook: none learned`. In a workspace with no
+   line in the record's close-out: `runbook: <the staged paths>`, on one line or as
+   a list right under it, or `runbook: none learned`. A system with no runbook gets one only when this entry lists its
+   staged file, by its path or its name and not in a remark: any other file stays staged as a note, and the close says what to write or move. Stage
+   nothing under `sessions/<item>/runbooks/systems/`. In a workspace with no
    `runbooks/` folder (the runbooks part is not installed), keep the facts under the close-out and write
    `runbook: left in <where>`; nothing fails. A done close warns when the line is missing, and is refused only when the
    line names a runbook that is not a file.

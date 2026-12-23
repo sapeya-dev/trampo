@@ -831,6 +831,7 @@ class PromotedRunbooks(CardAgentWorld):
         self.stage('flows/refund.md', '---\nstatus: verified\n---\n' + self.FLOW)
         self.stage('flows/checkout.md', self.FLOW)
         self.stage('ledger.md', '---\nbasis: observed\n---\n- closes at midnight\n')
+        self.put(f'sessions/{self.item}/session.md', f'runbook: sessions/{self.item}/runbooks/ledger.md\n')
         self.stage('billing.md', '- the export moved\n')
         notes = self.notes()
         for rel in (self.REL, 'runbooks/flows/checkout.md', 'runbooks/systems/ledger.md', 'runbooks/systems/billing.md'):
@@ -5988,7 +5989,7 @@ class ReviewLens(ReviewAgentWorld):
         self.extra = {'review_daily_cost_cap': cap, **({'prices': {'m': '1 1 1 1'}} if prices else {})}
 
     def spend(self, dollars, at=None, session='sess-spent'):
-        agent.diary(self.bot, 'review-agent', 'review', at or self.now, 'spawn', refs=['x'], worker=session)
+        agent.diary(self.bot, 'review-agent', 'review', at or self.now + 60, 'spawn', refs=['x'], worker=session)
         self.cost[session] = dollars
 
     def brief_file(self):
