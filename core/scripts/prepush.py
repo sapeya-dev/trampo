@@ -20,6 +20,7 @@ import operator
 import os
 import re
 import json
+import shlex
 import stat
 import string
 import subprocess
@@ -855,6 +856,25 @@ def message(ws, args):
         return 0
 
 
+def say_unjudged(ws):
+    """Two lines when no refs reached this check and git runs another hook first. It never stops the push."""
+    try:
+        r = subprocess.run(['git', '-C', str(ws), 'rev-parse', '--path-format=absolute', '--git-path', 'hooks/pre-push'],
+                           capture_output=True, text=True, timeout=5, env=own_env(ws))
+        first = Path(r.stdout.rstrip('\n'))
+        if r.returncode or not first.is_file() or is_stub(first):
+            return
+        given = any('hookspath' in v.lower() for k, v in os.environ.items() if k.startswith(('GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_KEY_')))
+        install = shlex.join([sys.executable, '-B', str(Path(__file__).resolve()), 'install', str(ws)])
+        install = install if install.isprintable() else 'prepush.py install <workspace>'
+        fix = ('To have a push judged, push without the core.hooksPath setting this one was given' if given else
+               f'To put this check first, a person unsets any core.hooksPath this repository sets itself, then runs: {install}')
+        # print would leave the text in a buffer, and an unreadable stderr would then fail the push when Python exits
+        os.write(2, f'the pre-push check was handed no refs, so it judged nothing: another hook runs first, {shown(first, 300)}\n{fix}\n'.encode())
+    except Exception:
+        pass
+
+
 def main(argv=None, beside=()):
     argv = sys.argv[1:] if argv is None else argv
     if len(argv) >= 2 and argv[0] == 'install':
@@ -898,7 +918,7 @@ def main(argv=None, beside=()):
             if text is None and (sys.stdin is None or sys.stdin.isatty()):
                 raise ValueError('no pushed refs reach it: the hook that calls this check has to pass its own input on')
             text = sys.stdin.read() if text is None else text
-            found = run(w, remote, text.splitlines()) if (w == ws or is_asked(w, text.splitlines())) and ours(w) else []
+            found = run(w, remote, text.splitlines()) if (w == ws or is_asked(w, text.splitlines())) and ours(w) else None
         except Exception as e:  # the boundary: unsure is a refusal, with the reason
             print(f'push refused{by}: the pre-push check could not tell whether this push is in order ({e}). Fix what it names '
                   'and push again', file=sys.stderr)
@@ -906,6 +926,8 @@ def main(argv=None, beside=()):
         if found:
             print(f'push refused, nothing was sent{by}:\n- ' + '\n- '.join(found), file=sys.stderr)
             return 1
+        if w == ws and found is not None and not text.strip():
+            say_unjudged(ws)
     # the mark ends the chain and never the check: anyone can set it
     return 0 if marked else then(ws, 'pre-push', argv[2:], text)
 
