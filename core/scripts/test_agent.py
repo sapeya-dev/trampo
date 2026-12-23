@@ -6143,13 +6143,12 @@ class ReviewLens(ReviewAgentWorld):
 
     def test_lenses_and_titles_a_finding_arrives_with_are_ignored(self):
         texts = self.review(self.finding(11, lens='general', lenses=['injected-lens'],
-                                         merged_titles=['An injected merged title'],
                                          also_titles=['An injected also title']),
                             self.finding(11, lens='contracts', severity='MINOR', lenses=['other-injected-lens'],
                                          also_titles=['Another injected title']))
         self.assertIn('Posted 1 of 1 findings', texts[0])
         self.assertIn('Lens: general, contracts.', texts[1])
-        for injected in ('injected-lens', 'other-injected-lens', 'An injected merged title',
+        for injected in ('injected-lens', 'other-injected-lens',
                          'An injected also title', 'Another injected title'):
             self.assertNotIn(injected, '\n'.join(texts))
 
@@ -6179,6 +6178,30 @@ class ReviewLens(ReviewAgentWorld):
         texts = self.review(self.finding(17, lens='general'))[before:]
         self.assertIn('Posted 0 of 1 findings', texts[0])
         self.assertEqual(len(texts), 1)
+
+    def test_rejecting_a_merged_comment_closes_its_copies_lines_too(self):
+        texts = self.review(self.finding(10, lens='general', end_line=14,
+                                         evidence_quote='\n'.join(f'line {n}' for n in range(10, 15))),
+                            self.finding(14, lens='general', severity='MINOR'))
+        self.assertIn('Posted 1 of 1 findings', texts[0])
+        summary = texts[0]
+        self.say(self.lead, self.ref, f"reject {self.theirs(self.ref, 'doubled')}: refunds never reach this path")
+        self.go()
+        self.new_head(self.ref)
+        before = len(self.comments(self.ref))
+        texts = self.review(self.finding(15, lens='general'))[before:]
+        self.assertIn('Posted 1 of 1 findings', texts[0])
+        self.assertEqual(len(texts), 2)
+        self.assertIn('The total is doubled', texts[1])
+        self.assertIn('(app.py:15)', texts[1])
+        self.assertIn('1 duplicate finding was merged into one', summary)
+        self.assertNotIn('several lenses', summary)
+
+    def test_findings_with_no_path_are_left_unmerged(self):
+        found = [{'category': 'correctness', 'line': 12, 'title': 'The total is doubled', 'lens': lens}
+                 for lens in ('general', 'contracts')]
+        kept, duplicates = review_agent.merged_duplicates(found, {})
+        self.assertEqual((len(kept), duplicates), (2, 0))
 
     def test_more_than_twelve_distinct_lens_findings_still_stop_at_the_cap(self):
         texts = self.review(self.finding(11, lens='general'), self.finding(11, lens='failure-paths'),
