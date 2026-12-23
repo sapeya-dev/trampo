@@ -3,17 +3,19 @@
 What is planned and not built yet. An item here is not a promise of a date. Each one names what it adds and what it
 waits on.
 
-When two goals pull against each other, the order is **security, then quality, then velocity**. The releases below
-follow it: the review and findings agents come before the colours, and the colours before unattended delivery, so
-that delivery runs only once both checks it relies on are in place.
+When two goals pull against each other, the order is **security, then quality, then velocity**.
 
-| Release | Adds | Why it is here |
-| --- | --- | --- |
-| 0.6.x | Hardening | The differences from the practice it was built from, listed under "Known differences" in the 0.6.0 entry of `CHANGELOG.md` |
-| 0.11 | PR and QA: the recommended setup in `docs/review-and-qa.md` | Issue #81, in build order: T131 the reviewer reads the verification evidence; T132 the self review and QA leave proof; T133 measures people can trust, and a way to share them; T134 the lens reviewer, its cost cap and its estimate; T135 after release; T136 setup suggests the settings; T137 intake (#74). Released in 0.11.0 except T136, which is still open |
-| 0.12 | Security: the secret-read check, and the write check's joined option form | Issue #159 (`curl -o<path>` passes the control-file check) is ready to build. Issues #131 and #94 wait on an owner decision on the redesign. Security comes first |
-| 0.12 | Readiness that a run does not have to repeat | Issue #153: probe each worker tool in its sandbox before dispatch. Issue #154: settle every open domain value before a run, and count the concept questions a run still asks |
-| 0.12 | Quality, open to outside contributors | Issues #144 (lens duplicates), #147 (no comments by default, held by a check), #151 (stop early under an old Python) and #93 (flow step labels), each with a test that says when it is done |
+## Now: make what is here work
+
+No new features until these are closed. What comes after is planned then.
+
+| What | Why |
+| --- | --- |
+| A workspace moves to a new version while a run is in progress (#248) | A team can't stop its run for an upgrade. A first real run is making the move |
+| The review of a change request holds up in a real run (#248, #144) | A run refuses to close an item that no other session reviewed, and several reviewers don't fill the comments with the same finding |
+| A clear stop under an old Python (#151) | Scripts fail late there, with a message that points elsewhere |
+
+Not now: setup suggesting the review and QA settings (T136, the last open part of #81).
 
 ## On trial: unattended delivery for low-risk work (released in 0.9.0)
 

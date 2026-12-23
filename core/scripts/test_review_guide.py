@@ -56,16 +56,5 @@ class Guide(unittest.TestCase):
         self.assertNotIn('\u2013', text)
 
 
-class Roadmap(unittest.TestCase):
-    def test_the_roadmap_has_a_0_11_row_that_names_the_guide_and_lists_the_slices_in_order(self):
-        row = next((ln for ln in (ROOT / 'ROADMAP.md').read_text(encoding='utf-8').splitlines()
-                    if ln.startswith('| 0.11 ')), None)
-        self.assertIsNotNone(row, 'no 0.11 row')
-        self.assertIn('docs/review-and-qa.md', row)
-        at = [row.find(s) for s in SLICES]
-        self.assertNotIn(-1, at)
-        self.assertEqual(at, sorted(at))
-
-
 if __name__ == '__main__':
     unittest.main()
