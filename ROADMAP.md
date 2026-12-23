@@ -12,7 +12,7 @@ No new features until these are closed. What comes after is planned then.
 | What | Why |
 | --- | --- |
 | A workspace moves to a new version while a run is in progress (#248) | A team can't stop its run for an upgrade. A first real run is making the move |
-| The review of a change request holds up to the release (#297, #144) | The release gate reads the findings that a review recorded, and several reviewers don't fill the comments with the same finding |
+| The review of a change request holds up in a real run (#248, #144) | A run refuses to close an item that no other session reviewed, and several reviewers don't fill the comments with the same finding |
 | A clear stop under an old Python (#151) | Scripts fail late there, with a message that points elsewhere |
 
 Not now: setup suggesting the review and QA settings (T136, the last open part of #81).
