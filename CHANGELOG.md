@@ -6,6 +6,8 @@ was built from. Unless an entry says more, upgrading means setting `core_version
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-23
+
 ### Fixed
 - A script started with a Python older than 3.12 says so (issue #151) (new). It ends with code 1 and one line, `Trampo needs Python 3.12 or later; this is <version> at <path>`; until now it stopped at an unrelated error or ran on untested. Under Python 3.10 and older the session hooks can't load, so no gate asks: that was so before, with an error at each call, and the person is now told once a session. Under 3.11 the gates work as before, but no script runs, the sync at session start included: the session start says that the workspace is not synced. git's pre-push hook refuses every push under a Python before 3.12. **Upgrading:** if a push is refused with that line, start a session with 3.12 or later first on `PATH`, which installs the hook again.
 - A runbook refusal made outside people hours now reaches a person (issue #291) (new). It was held under a name no agent ticks under, so it was never sent, and it was recorded as told. The first promotion of any item, or card agent tick, within people hours now sends what is held as one notice. For every agent, that is at most 20 held notices an hour, oldest first, with the count of those still held, and a failing ask slot is tried once an hour. `agent.py questions <name>` also lists what is still held, for every agent, and shows each held notice in full once it went out. Without an ask slot, held notices are noted there once and no longer at every tick. **Upgrade:** nothing to set. Refusals an earlier version held come out too, and some may be about texts you have dealt with since.
