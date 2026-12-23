@@ -24,6 +24,7 @@ import approval
 import common
 import event
 import pushcheck
+import python_version
 import shellread
 import slot
 from untrusted import shown
@@ -2427,7 +2428,10 @@ def start(data):
             continue
     # a spawned worker does not sync: whoever spawned it does
     if not spawned(data) and hook_mode(ws, 'session-sync') != 'off':
-        detach([sys.executable, '-B', str(SYNC_SCRIPT), str(ws), '--session'], Path(common_dir) / 'trampo-session-sync.log')
+        if sys.version_info < (3, 12):
+            said.append(f"{python_version.LINE}. Here the gates still work, but no script runs, so this workspace isn't synced. Tell the person.")
+        else:
+            detach([sys.executable, '-B', str(SYNC_SCRIPT), str(ws), '--session'], Path(common_dir) / 'trampo-session-sync.log')
     return {'say': '\n'.join(said)} if said else None
 
 
