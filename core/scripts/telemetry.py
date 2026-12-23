@@ -5,7 +5,8 @@
   telemetry.py WORKSPACE preview   print exactly the next export; sends nothing
   telemetry.py WORKSPACE export    send it now, if telemetry is on and this week's export has not gone
   telemetry.py WORKSPACE share     write the anonymous measures export to reports/telemetry-sent/ and print it with a prefilled
-                                   issue link for the public repository; a person reads it and submits it by hand
+                                   issue link for the public repository; a person reads it and submits it by hand. With
+                                   telemetry off it does the same, and telemetry stays off
   telemetry.py WORKSPACE off       stop sending on this machine at once, delete what waits and reset the team id
 
 Off unless workspace.yaml names `telemetry: endpoint:`, and off whenever TRAMPO_TELEMETRY=0 or DO_NOT_TRACK is set.
@@ -46,7 +47,7 @@ FAULT_CLASSES = (
     ('telemetry', r'^telemetry'),
     ('core-version', r'core version mismatch'),
     ('symbolic-link', r'is a symbolic link'),
-    ('ledger', r'unreadable ledger line'),
+    ('ledger', r'unreadable ledger line|^ledger file skipped'),
     ('journal', r'journal|concurrent edit'),
     ('secret', r'looks like (?:a cloud access key|a private key|a code-host token|an api key|a password)'),
     ('personal-data', r'looks like|look sensitive'),
@@ -156,14 +157,13 @@ def counts(ws, start, end):
         key = tuple(attrs)
         out[name][key] = out[name].get(key, 0) + 1
 
-    kinds = {}
-    for e in inside:
-        kinds.setdefault(e.get('sid'), allowed(e.get('kind'), event.KINDS))
+    opened = common.ledger_kinds(events)
+    kinds = {e.get('sid'): allowed(opened[e.get('sid')], event.KINDS) for e in inside}
     for kind in kinds.values():
         add('trampo.sessions', ('kind', kind))
     for e in inside:
         if e.get('ev') == 'end':
-            add('trampo.outcomes', ('kind', allowed(e.get('kind'), event.KINDS)), ('outcome', allowed(e.get('outcome'), event.OUTCOMES)))
+            add('trampo.outcomes', ('kind', kinds[e.get('sid')]), ('outcome', allowed(e.get('outcome'), event.OUTCOMES)))
         elif e.get('ev') == 'block':
             add('trampo.blocks', ('ask', allowed(e.get('ask'), event.ASKS) if e.get('ask') else 'none'),
                 ('cause', allowed(e.get('cause'), event.CAUSES)))
@@ -382,12 +382,13 @@ def share_doc(ws, now):
 
 def share(ws, now=None):
     """(text, exit code). Writes the export under reports/telemetry-sent/ and says how to submit it; makes no network call.
-    Nothing is written when telemetry is off, and a worker never runs it."""
+    With telemetry off that file is all it writes, and a worker never runs it."""
     now = now or time.time()
     if in_worker():
         return 'The share command is a person\'s: it is not run from a worker or an agent.', 1
-    if not endpoint(ws):
-        return 'Telemetry is off, so there is nothing to share and nothing was written.', 1
+    unless = 'you submit it yourself.' if endpoint(ws) else (
+        'you open the link below, which already hands the text to that site, or submit it yourself.\n\nTelemetry stays off: no '
+        'setting was changed, and this export is not queued. The file holds no team id.')
     text = json.dumps(share_doc(ws, now), indent=2)
     path = sent_dir(ws) / f"share-{datetime.fromtimestamp(now, timezone.utc):%Y-%m-%d}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -395,7 +396,7 @@ def share(ws, now=None):
     body = f'Anonymous Trampo measures, written by `telemetry.py . share`.\n\n```json\n{text}\n```\n'
     link = f"{ISSUES}?{urllib.parse.urlencode({'title': 'Measures export', 'body': body}, quote_via=urllib.parse.quote)}"
     return (f'{text}\n\nWritten to {path.relative_to(ws)}. Read all of it above. Nothing has been sent, and nothing is sent '
-            f'unless you submit it yourself.\n\nTo share it, open this link and submit the issue:\n{link}\n\n'
+            f'unless {unless}\n\nTo share it, open this link and submit the issue:\n{link}\n\n'
             f'Or paste this text into a new issue at {ISSUES}:\n{body}'), 0
 
 

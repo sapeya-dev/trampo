@@ -84,5 +84,29 @@ class Case(unittest.TestCase):
         self.assertEqual(common.read_only_git(held), held)
 
 
+class NothingAfterTheCall(unittest.TestCase):
+    """git starts maintenance in the background, and it would write into a made-up repository while a test compares it."""
+
+    def test_no_git_call_of_a_test_starts_maintenance_whatever_settings_the_test_gives(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws, origin, conf = testenv.workspace(Path(tmp) / 'ws'), Path(tmp) / 'origin.git', Path(tmp) / 'gitconfig'
+            conf.write_text('[color]\n\tui = never\n')
+            testenv.sh(tmp, 'git', 'init', '-q', '--bare', '-b', 'main', str(origin))
+            own = {'GIT_CONFIG_COUNT': '1', 'GIT_CONFIG_KEY_0': 'color.ui', 'GIT_CONFIG_VALUE_0': 'never'}
+            for n, given in enumerate(({}, {'GIT_CONFIG_GLOBAL': str(conf)}, own)):
+                trace = Path(tmp) / f'trace-{n}'
+                with self.subTest(given=given), mock.patch.dict(os.environ, {**given, 'GIT_TRACE': str(trace)}):
+                    testenv.sh(ws, 'git', 'commit', '-q', '--allow-empty', '-m', 'x')
+                    testenv.sh(ws, 'git', 'push', '-q', str(origin), 'main')
+                    testenv.sh(ws, 'git', 'fetch', '-q', str(origin), 'main')
+                    self.assertIn('receive-pack', trace.read_text())
+                    self.assertNotRegex(trace.read_text(), r'git (?:maintenance|gc)\b')
+
+    def test_the_settings_a_machines_git_ships_with_reach_no_test(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            read = testenv.sh(tmp, 'git', 'config', '--list', '--show-origin').splitlines()
+        self.assertEqual([line for line in read if line.startswith('file:')], [f'file:{testenv.ROOT}/gitconfig\tmaintenance.auto=false'])
+
+
 if __name__ == '__main__':
     unittest.main()

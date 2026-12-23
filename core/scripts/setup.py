@@ -171,7 +171,10 @@ def answers_of(path):
     f = Path(path)
     if not f.is_file():
         raise Refused(f'{path} is not a file: the setup skill writes the interview\'s answers there first')
-    a = common.parse_yaml(f.read_text(encoding='utf-8'))
+    aside = []
+    a = common.parse_yaml(f.read_text(encoding='utf-8'), aside)
+    if aside:
+        raise Refused(f'line {aside[0][0]} of the answers fits nothing above it or names a setting again: write it where it belongs')
     if a.get('setup') == 'lite':
         a = lite(a)
     a['storage'] = a.get('storage') or 'git'
@@ -352,10 +355,10 @@ def agreed(ws, a, sitting):
     if pinned is None:
         raise Refused('the transcript the session start pinned for this sitting is not there, and setup reads the person\'s yes only '
                       'from it. Start a new session with the Trampo hooks installed, show the summary again and wait for their answer')
-    said = [t for t in approval.typed(pinned) if t['sitting'] == sitting and t['at'] > float(seen.get('at', 0))]
-    read = [(t, approval.verdict(t['text'], KEY)) for t in sorted(said, key=lambda t: t['at'])]
-    read = [(t, v) for t, v in read if v]
-    if not read or read[-1][1] != 'yes':
+    said = [t for t in approval.said_by_person(pinned) if t['sitting'] == sitting and t['at'] > float(seen.get('at', 0))]
+    read = [{**t, 'yes': v == 'yes'} for t in said if (v := approval.verdict(t['text'], KEY))]
+    last = approval.latest(read)
+    if not last or not last['yes']:
         if not said:
             why = 'they have not answered since it was shown'
         elif read:
@@ -364,7 +367,7 @@ def agreed(ws, a, sitting):
             why = 'their latest answer about the setup is not an agreement (it needs an explicit yes phrase such as yes, go ahead or approve)'
         raise Refused(f'{shown(me, 60)} has not agreed to the summary: {why}. Show the summary and wait for a typed sentence that says '
                       f'yes to the setup, such as "{AGREE}"')
-    return me, read[-1][0]
+    return me, last
 
 
 def write_control_files(ws, a):

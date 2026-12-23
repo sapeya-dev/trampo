@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Text other people wrote is printed as data: one capped line, a checked name, a quoted argument."""
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -39,6 +41,103 @@ class Untrusted(unittest.TestCase):
             block, write = common.load_events(ws)[0]
             self.assertTrue(block['subject'].startswith('[invalid subject '))
             self.assertEqual((block['note'], write['text']), ('line one line two', 'one\ntwo\n'))
+
+
+class WrongTypes(unittest.TestCase):
+    AT = '"ts": "2026-01-05T09:00:00Z"'
+    NO_NAMES = (None, True, 7, 7.5, [], ['s1'], {}, {'a': 1}, '', 'a b', '.s1', '../s1', 's1/a', 's1\n', 's' * 81)
+    GOOD = [{'ts': '2026-01-05T09:00:00Z', 'ns': n, 'event_id': f'g{n}', 'sid': 's1', 'ev': 'note'} for n in (3, 1, 2)]
+
+    def load(self, fields, sid='"sid": "s1"'):
+        """(the ids loaded, the lines reported) of a ledger with this line second, between good lines out of order."""
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / 's1.jsonl'
+            first, *rest = map(json.dumps, self.GOOD)
+            f.write_text('\n'.join([first, f'{{{sid}, "ev": "note", {fields}}}', *rest]) + '\n')
+            events, bad = common.load_events(tmp, [f])
+            return [e.get('event_id') for e in events], bad
+
+    def test_a_line_whose_time_order_or_id_has_the_wrong_type_is_reported_and_the_rest_load_in_order(self):
+        wrong = {'ts': ('7', '7.5', 'null', 'true', 'NaN', '["a"]', '{"a": 1}', '[' * 100000 + ']' * 100000),
+                 'ns': ('"5"', 'null', 'true', 'false', 'NaN', '[1]', '{"a": 1}'),
+                 'event_id': ('7', 'null', 'true', '[]', '["a"]', '{}', '{"a": 1}')}
+        for field, values in wrong.items():
+            for value in values:
+                with self.subTest(field=field, value=value[:20]):
+                    at = '' if field == 'ts' else f'{self.AT}, '
+                    self.assertEqual(self.load(f'{at}"{field}": {value}'), (['g1', 'g2', 'g3'], ['s1.jsonl:2']))
+
+    def test_a_line_with_no_valid_session_name_is_reported_and_shadows_no_other_line(self):
+        for sid in ('"note": "no sid"', *(f'"sid": {json.dumps(v)}' for v in self.NO_NAMES)):
+            for fields in (self.AT, '"event_id": "g1"'):
+                with self.subTest(sid=sid, fields=fields):
+                    self.assertEqual(self.load(fields, sid), (['g1', 'g2', 'g3'], ['s1.jsonl:2']))
+
+    def test_the_writer_refuses_every_session_name_the_loader_leaves_out_and_takes_the_longest_it_loads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = testenv.workspace(Path(tmp) / 'ws')
+            for sid in self.NO_NAMES:
+                with self.subTest(sid=sid), self.assertRaises(SystemExit):
+                    common.append(ws, sid, {'ev': 'note'})
+            self.assertEqual(common.load_events(ws), ([], []))
+            written = common.append(ws, 'A-z_0.9' + 's' * 73, {'ev': 'note'})
+            self.assertEqual(common.load_events(ws), ([written], []))
+
+    def test_a_line_with_a_field_missing_or_an_odd_value_of_the_right_type_loads_where_it_did(self):
+        first, last = ([None, 'g1', 'g2', 'g3'], []), (['g1', 'g2', 'g3', None], [])
+        for fields, want in {'"note": "no ts, ns or id"': first, self.AT: first, '"ts": ""': first, '"ts": "soon"': last,
+                             f'{self.AT}, "ns": 1.5': (['g1', None, 'g2', 'g3'], []), f'{self.AT}, "ns": -Infinity': first,
+                             f'{self.AT}, "ns": Infinity': last, f'{self.AT}, "ns": 1{"0" * 400}': last}.items():
+            with self.subTest(fields=fields[:60]):
+                self.assertEqual(self.load(fields), want)
+
+
+class BadFiles(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.ws = testenv.workspace(Path(self.tmp.name) / 'ws')
+        self.good = common.append(self.ws, 'good', {'ev': 'note'})
+        self.bad = self.ws / 'telemetry/events/bad.jsonl'
+
+    def test_a_file_that_cannot_be_read_is_skipped_by_name_and_the_others_load(self):
+        for how in testenv.BAD_LEDGERS:
+            with self.subTest(how):
+                mend = testenv.spoil(self.bad, how)
+                events, bad = common.load_events(self.ws)
+                self.assertEqual(events, [self.good])
+                self.assertEqual([b.split(': ')[0] for b in bad], ['bad.jsonl'])
+                self.assertIn('A person', bad[0])
+                with self.assertRaises(SystemExit) as cm:
+                    common.whole_ledger(self.ws)
+                self.assertIn('bad.jsonl', str(cm.exception.code))
+                self.assertEqual(common.session_ledger(self.ws, 'bad'), ([], bad))
+                mend()
+        self.assertEqual(common.whole_ledger(self.ws), [self.good])
+
+    def test_a_pipe_is_skipped_and_never_waited_on(self):
+        os.mkfifo(self.bad)
+        self.assertEqual(common.load_events(self.ws)[0], [self.good])
+        self.assertEqual(len(common.skipped_files(common.load_events(self.ws)[1])), 1)
+
+    def test_a_file_that_disappears_while_the_ledger_is_read_is_skipped_by_name(self):
+        self.bad.write_text('')
+        real = Path.read_bytes
+
+        def gone(f):
+            if f.name == self.bad.name:
+                f.unlink()
+            return real(f)
+        with mock.patch.object(Path, 'read_bytes', gone):
+            events, bad = common.load_events(self.ws)
+        self.assertEqual((events, [b.split(': ')[0] for b in bad]), ([self.good], ['bad.jsonl']))
+        self.assertEqual(common.load_events(self.ws), ([self.good], []))
+
+    def test_an_empty_file_one_that_is_not_utf8_and_a_bad_line_leave_the_ledger_whole(self):
+        for raw in (b'', b'\xff\xfe\n', b'not json\n'):
+            with self.subTest(raw):
+                self.bad.write_bytes(raw)
+                self.assertEqual(common.whole_ledger(self.ws), [self.good])
 
 
 if __name__ == '__main__':

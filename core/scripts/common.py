@@ -11,7 +11,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from untrusted import SID_RE, clean
+from untrusted import SID_RE, clean, shown
 
 HERE = Path(__file__).resolve().parent
 TS = '%Y-%m-%dT%H:%M:%SZ'
@@ -49,34 +49,77 @@ def machine_zone():
     return at[1] if at and known_zone(at[1]) else ''
 
 
-def parse_yaml(text):
+# what a setting may read as before anything is written under it
+NOTHING_YET = (None, '', [], '{}', 'null', '~')
+# the lists under run: that hold a worker back: an item lost from one leaves it less guarded than the team believes
+GUARD_LISTS = ('credential_dirs', 'credential_env', 'denied_env', 'forbidden_domains', 'outward_tools', 'probe_must_fail', 'probe_must_pass')
+AGAIN = ' (before line {})'
+
+
+def parse_yaml(text, aside=None):
     """The subset workspace.yaml uses: scalars, one level of nested maps, lists of scalars, and a list of scalars under
-    a key of a nested map."""
-    out, key, sub = {}, None, None
-    for raw in text.splitlines():
+    a key of a nested map. A line that does not fit takes no gate and no guard away. Of a name given twice the last counts, since
+    an earlier one could allow more, but what only holds a session back is joined: the GUARD_LISTS, `gated_commands` and
+    `strong_gates`. `aside` gets (number, block) of each such line."""
+    out, key, sub, column = {}, None, None, 0
+    aside = [] if aside is None else aside
+    for n, raw in enumerate(text.splitlines(), 1):
         line = raw.split(' #', 1)[0].rstrip()
-        if not line.strip() or line.lstrip().startswith('#'):
+        body = line.strip()
+        if not body or body.startswith('#'):
             continue
+        k, colon, v = (part.strip() for part in line.partition(':'))
+        held, depth = out.get(key), len(line) - len(line.lstrip())
+        table = held if isinstance(held, dict) else {}
+        # under approvers a stray dash ends the list as any name does: an item below it could become an approver
+        dash = body[0] == '-' and line != '---' and key != 'approvers'
+        odd = not colon or body[0] == '-' or key is None
         if not line.startswith(' '):
-            k, _, v = line.partition(':')
-            key, sub, v = k.strip(), None, v.strip()
-            out[key] = scalar(v) if v else None
-        elif line.strip().startswith('- '):
-            item = scalar(line.strip()[2:].strip())
-            nested = out.get(key) if isinstance(out.get(key), dict) else {}
-            if sub in nested and (nested[sub] == '' or isinstance(nested[sub], list)):
-                nested[sub] = [*(nested[sub] or []), item]
-                continue
-            if not isinstance(out.get(key), list):
-                out[key] = []
-            out[key].append(item)
+            odd = (not colon or body[0] == '-' or line[0] == '\t' or k in out) and (line != '---' or bool(out))
+            if not dash:
+                key, sub = k, None
+                kept = out.get(k) if k in ('gated_commands', 'strong_gates', 'run') and isinstance(out.get(k), (dict, list)) else {}
+                if k == 'run':
+                    kept = {g: kept[g] for g in GUARD_LISTS if g in kept and isinstance(kept[g], list)} if isinstance(kept, dict) else {}
+                out[k] = kept or (scalar(v) if v else None)
+        elif body.startswith('- ') or body == '-' and takes_items(held, sub):
+            into, at = (table, sub) if sub in table and (table[sub] == '' or isinstance(table[sub], list)) else (out, key)
+            odd = key is None or into is out and not isinstance(held, list) and held not in NOTHING_YET
+            if not odd or key in ('approvers', 'strong_gates'):
+                into[at] = into[at] if isinstance(into.get(at), list) else []
+                into[at].append(scalar(body[2:].strip()))
+        elif key == 'strong_gates':
+            odd = True
         else:
-            if not isinstance(out.get(key), dict):
-                out[key] = {}
-            k, _, v = line.strip().partition(':')
-            sub = k.strip()
-            out[key][sub] = scalar(v.strip())
+            before = table.get(k)
+            odd = (odd or k in table or held is not table and held not in NOTHING_YET
+                   or isinstance(table.get(sub), list) and depth > column)
+            out[key] = table
+            if key == 'gated_commands' and isinstance(before, str) and before:
+                table[k + AGAIN.format(n)] = before
+            if key != 'run' or k not in GUARD_LISTS or not (before and isinstance(before, list)):
+                table[k] = scalar(v)
+            if not dash:
+                sub, column = k, depth
+        if odd:
+            aside.append((n, key))
     return out
+
+
+def takes_items(value, sub):
+    """Whether a bare `-` is an empty item here: an item among a table's settings would replace the whole table."""
+    return not isinstance(value, dict) or sub != '-' and (value.get(sub) == '' or isinstance(value.get(sub), list))
+
+
+def unplaced(text, copy=''):
+    """Why no worker may start under this workspace.yaml: each line that does not fit, with no text of it and no block name
+    Trampo does not know, since a person may have pasted a secret there."""
+    aside = []
+    parse_yaml(text, aside)
+    seed = (HERE.parent / 'seeds' / 'workspace.yaml').read_text(encoding='utf-8') if aside else ''
+    known = {'gates', 'strong_gates', *re.findall(r'(?m)^(?:# )?([a-z_]+):', seed)}
+    return [f'workspace.yaml{copy}, line {n}, ' + (f'under {block}:, ' if block in known else '')
+            + 'does not fit what stands above it or names a setting again: no worker starts until a person fixes it' for n, block in aside]
 
 
 def scalar(v):
@@ -91,6 +134,46 @@ def find_workspace(start):
         if (d / 'workspace.yaml').exists():
             return d
     return None
+
+
+def folder_id(folder):
+    """What tells one folder from another however its path is spelled."""
+    try:
+        st = os.stat(folder)
+        return st.st_dev, st.st_ino
+    except (OSError, ValueError):
+        return str(folder)
+
+
+def workspaces_above(*starts):
+    """Every folder with a workspace.yaml above one of these paths, nearest first, as given and as links resolve."""
+    found = {}
+    for way in (w for start in starts for w in (Path(start), Path(os.path.realpath(start)))):
+        for d in (way, *way.parents):
+            if os.path.exists(d / 'workspace.yaml'):
+                found.setdefault(folder_id(d), d)
+    return list(found.values())
+
+
+# many times a real one, and small enough to read several times within a hook's time
+SETTINGS_CAP = 65536
+
+
+def small_settings(ws):
+    """Whether its workspace.yaml is a plain file of at most SETTINGS_CAP bytes, told without opening it."""
+    try:
+        f = os.stat(Path(ws) / 'workspace.yaml')
+        return stat.S_ISREG(f.st_mode) and f.st_size <= SETTINGS_CAP
+    except (OSError, ValueError):
+        return False
+
+
+def names_a_workspace(ws):
+    """Whether its workspace.yaml reads as Trampo's: with neither key it is another tool's file of that name."""
+    try:
+        return bool({'storage', 'approvers'} & set(config(ws)))
+    except (OSError, ValueError):
+        return False
 
 
 # dispatch names each binding by a hash of its worktree's path, so a file of another name was never a binding
@@ -254,9 +337,38 @@ def branch_of(ws):
     return str(config(ws).get('branch') or 'main')
 
 
-def listed(cfg, key):
+def entries(cfg, key):
+    """[(position, text or '' for an empty item)] of a list setting; a setting in another form has none."""
     value = cfg.get(key)
-    return [str(v) for v in value] if isinstance(value, list) else []
+    return [(n, str(v) if str(v).strip() else '') for n, v in enumerate(value, 1)] if isinstance(value, list) else []
+
+
+def listed(cfg, key):
+    return [v for _, v in entries(cfg, key) if v]
+
+
+# named one by one because the sandbox takes no pattern; the key agent's socket is here since it lends the person's keys
+DENIED_ENV = ('GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITLAB_TOKEN', 'SSH_AUTH_SOCK',
+              'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_CUSTOM_HEADERS', 'ANTHROPIC_AWS_API_KEY',
+              'ANTHROPIC_FOUNDRY_API_KEY', 'ANTHROPIC_FOUNDRY_AUTH_TOKEN', 'AWS_BEARER_TOKEN_BEDROCK', 'CLAUDE_API_KEY',
+              'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_OAUTH_REFRESH_TOKEN', 'CLAUDE_CODE_CLIENT_KEY_PASSPHRASE', 'MCP_CLIENT_SECRET',
+              'OPENAI_API_KEY', 'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN', 'NPM_TOKEN',
+              'NODE_AUTH_TOKEN', 'TWINE_PASSWORD', 'PGPASSWORD', 'MYSQL_PWD', 'DATABASE_URL')
+
+
+def env_denials(names):
+    return {'envVars': [{'name': n, 'mode': 'deny'} for n in names]}
+
+
+CREDENTIAL_WORDS = {'TOKEN', 'TOKENS', 'SECRET', 'SECRETS', 'PASS', 'PASSWORD', 'PASSWD', 'PASSPHRASE', 'KEY', 'KEYS', 'APIKEY',
+                    'SESSION', 'CREDENTIAL', 'CREDENTIALS', 'AUTH', 'PAT'}
+# credential-like in name only: git's settings, a terminal's or a desktop's session, the runtime's limits and switches
+NOT_CREDENTIALS = re.compile(r'GIT_CONFIG_\w+|(?:TERM|ITERM|DESKTOP|DBUS)_SESSION\w*|DESKTOP_SESSION|(?:\w+_)?MAX_(?:\w+_)?TOKENS|'
+                             r'CLAUDE_CODE_(?:(?:MAX|SKIP|DISABLE|EMIT|FORCE)_\w+|(?:\w+_)?SESSION_ID)')
+
+
+def credential_like(name):
+    return bool(CREDENTIAL_WORDS & set(name.upper().split('_'))) and not NOT_CREDENTIALS.fullmatch(name)
 
 
 # the files hooks.secret_path calls secret, as sandbox globs; test_secretsandbox keeps the two in step
@@ -357,13 +469,13 @@ def team_ref(ws):
     return f'refs/remotes/origin/{branch_of(ws)}'
 
 
-def git(ws, *args, timeout=8):
+def git(ws, *args, timeout=8, strip=True):
     """(ok, stdout) of one git call in the workspace."""
     try:
         r = subprocess.run([*GIT, '-C', str(ws), *args], capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.SubprocessError):
         return False, ''
-    return r.returncode == 0, r.stdout.strip()
+    return r.returncode == 0, r.stdout.strip() if strip else r.stdout
 
 
 def config_dir():
@@ -493,43 +605,111 @@ def active(ws, session=None):
 
 
 def ledger_files(ws):
-    return [f for f in sorted((Path(ws) / 'telemetry' / 'events').glob('*.jsonl'))
-            if not path_problem(ws, f'telemetry/events/{f.name}')]
+    return sorted((Path(ws) / 'telemetry' / 'events').glob('*.jsonl'))
+
+
+class SkippedFile(str):
+    """What load_events reports for a ledger file it did not read: its name, why, and what a person does."""
+
+
+def skipped_files(bad):
+    return [b for b in bad if isinstance(b, SkippedFile)]
+
+
+def ledger_text(ws, f):
+    """The text of a ledger file, or the SkippedFile that stands for it."""
+    why = 'it is a link, is in a linked folder or is not a file'
+    try:
+        if not path_problem(ws, f'telemetry/events/{f.name}') and stat.S_ISREG(f.stat().st_mode):
+            return f.read_bytes().decode('utf-8', 'replace')
+    except OSError as e:
+        why = f'it could not be read ({e.strerror})'
+    return SkippedFile(shown(f'{f.name}: {why}. A person makes it a ledger this account can read again, with all its lines (from git '
+                             'or a copy), and takes it away only if no ledger ever had this name', 800))
+
+
+EVENT_TYPES = {'ts': str, 'ns': (int, float), 'event_id': str}
+
+
+def valid_sid(sid):
+    """Whether this can name a session, and so its ledger file."""
+    return isinstance(sid, str) and SID_RE.fullmatch(sid) is not None and not sid.startswith('.')
+
+
+def well_formed(event):
+    """Whether the line has a valid sid, and each field of EVENT_TYPES it holds has its type."""
+    given = ((event[k], t) for k, t in EVENT_TYPES.items() if k in event)
+    # NaN is the one value not equal to itself, and as a sort key it leaves the lines around it out of order
+    return valid_sid(event.get('sid')) and all(isinstance(v, t) and not isinstance(v, bool) and v == v for v, t in given)
+
+
+def ledger_event(line):
+    """The event on one ledger line, or None when it is not a JSON object that is well_formed."""
+    try:
+        e = json.loads(line)
+        return clean(e) if isinstance(e, dict) and well_formed(e) else None
+    except (ValueError, RecursionError):
+        return None
 
 
 def load_events(ws, files=None):
-    """(events in time order, unreadable lines). A line a sync client copied twice counts once, by its event_id."""
+    """(events in time order, what was not read: a line as `<file>:<line>`, a file as a SkippedFile). A line a sync client
+    copied twice counts once, by its event_id."""
     events, bad, seen = [], [], set()
     for f in (ledger_files(ws) if files is None else files):
-        for n, line in enumerate(f.read_bytes().decode('utf-8', 'replace').splitlines(), 1):
+        text = ledger_text(ws, f)
+        if isinstance(text, SkippedFile):
+            bad.append(text)
+            continue
+        for n, line in enumerate(text.splitlines(), 1):
             if not line.strip():
                 continue
-            try:
-                e = json.loads(line)
-            except ValueError:
-                e = None
-            if not isinstance(e, dict):
-                bad.append(f'{f.name}:{n}')
+            e = ledger_event(line)
+            if e is None:
+                bad.append(f'{shown(f.name)}:{n}')
                 continue
             if e.get('event_id') and e['event_id'] in seen:
                 continue
             seen.add(e.get('event_id'))
-            events.append(clean(e))
+            events.append(e)
     events.sort(key=lambda e: (e.get('ts', ''), e.get('ns', 0)))
     return events, bad
 
 
+def whole_ledger(ws):
+    """The events, for a reader that allows or repeats something when a line is missing: SystemExit when a file was skipped."""
+    events, bad = load_events(ws)
+    for skipped in skipped_files(bad):
+        raise SystemExit(f'a ledger file was skipped, so what it records is unknown: {skipped}')
+    return events
+
+
 def session_ledger(ws, sid):
-    """(the events of a session, the unreadable lines of the files they come from)."""
+    """(the events of a session, what was not read of the files they come from)."""
     if not sid:
         return [], []
     direct = Path(ws) / 'telemetry' / 'events' / f'{sid}.jsonl'
     if storage_of(ws) != 'files':
-        files = [direct] if direct.is_file() and not path_problem(ws, f'telemetry/events/{sid}.jsonl') else []
+        files = [direct] if os.path.lexists(direct) else []
     else:
         files = [f for f in ledger_files(ws) if str(sid) in f.stem]
     events, bad = load_events(ws, files)
     return [e for e in events if e.get('sid') == sid], bad
+
+
+def ledger_kind(events):
+    """The kind one ledger was opened with, from all its events in time order: its first start's, or with no start its first
+    line's that is not a spawn, whose kind is the helper's. None when neither says."""
+    said = [(e.get('ev'), e['kind']) for e in events if e.get('kind') and e.get('ev') != 'spawn']
+    return next((kind for ev, kind in said if ev == 'start'), said[0][1] if said else None)
+
+
+def ledger_kinds(events):
+    """{sid: ledger_kind} of the events of many ledgers, which must not be cut to a window first."""
+    by_sid = {}
+    for e in events:
+        by_sid.setdefault(e.get('sid'), []).append(e)
+    return {sid: ledger_kind(es) for sid, es in by_sid.items()}
 
 
 def session_events(ws, sid):
@@ -537,7 +717,7 @@ def session_events(ws, sid):
 
 
 def append(ws, sid, event, ts=None):
-    if not SID_RE.fullmatch(str(sid)) or str(sid).startswith('.'):
+    if not valid_sid(sid):
         raise SystemExit(f'a sid is a file name: letters, digits, _ . - only, got {sid!r}')
     meta = {'ts': ts or datetime.now(timezone.utc).strftime(TS), 'ns': time.time_ns(), 'event_id': uuid.uuid4().hex, 'sid': sid}
     # meta is spread twice: first for key order, last so no caller sets when or which session
@@ -547,13 +727,29 @@ def append(ws, sid, event, ts=None):
         raise SystemExit(why)
     path = Path(ws) / 'telemetry' / 'events' / f'{sid}.jsonl'
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open('a', encoding='utf-8') as fh:
-        fh.write(json.dumps(event, ensure_ascii=False) + '\n')
+    line = (json.dumps(event, ensure_ascii=False) + '\n').encode('utf-8')
+    with path.open('ab', buffering=0) as fh:
+        done = fh.write(line)
+        if done != len(line):
+            end = fh.tell()
+            # a line another session added since then stays
+            if fh.seek(0, os.SEEK_END) == end:
+                fh.truncate(end - done)
+            raise OSError(f'{path.name} took only part of a line: is the disk full?')
     return event
+
+
+# the checks already logged for a call the gate reads twice, or None
+LOGGED = None
 
 
 def hook_log(ws, row):
     """One line per hook decision, so a check's hit rate can be read before, and after, it is allowed to block."""
+    if LOGGED is not None:
+        check = (str(ws), row.get('hook'), row.get('skipped'))
+        if check in LOGGED:
+            return
+        LOGGED.add(check)
     try:
         state_dir(ws).mkdir(parents=True, exist_ok=True)
         with (state_dir(ws) / 'hook-log.jsonl').open('a', encoding='utf-8') as fh:

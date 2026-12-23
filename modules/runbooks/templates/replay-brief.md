@@ -27,7 +27,8 @@ working copy that may lag it.
 - Cleanup is a step. Run the flow's cleanup even after an earlier step fails, and read back that it took effect.
   Name by id anything that could not be cleaned up.
 - Never edit the flow. Do not commit: the session that briefed you does.
-- Seed your own task list from the Exit section before the first step.
+- Seed your own task list from the Exit section before the first step: in the task tool, or without one under
+  `## Tasks` in your record.
 - Workers do not start servers by hand. A worker that needs one names it, and the controller starts it. Use only the
   ports of your own block (`TRAMPO_PORTS`): nothing binds a default port.
 - Use one named browser session, the name your brief gives. List the browser sessions before the real run and check
@@ -36,7 +37,10 @@ working copy that may lag it.
   <item> --cwd <your folder>` (the listeners in your port block and working directory), names each process, and only then
   stops it.
 - If there is no runbook for a flow on the path, write one as you replay: stage the flow's steps in
-  `sessions/<item>/runbooks/flows/<flow>.md` and the system facts in `sessions/<item>/runbooks/<system>.md`. Stage no
+  `sessions/<item>/runbooks/flows/<flow>.md`, each a heading under `## Steps` that ends with `(observed)` or
+  `(traced from code)`, and the system facts in `sessions/<item>/runbooks/<system>.md`. Name every
+  staged file in `sessions/<item>/session.md`, `runbook: <the staged paths>`: a system with no runbook gets one only
+  when that entry names its file. Stage no
   front matter: once your session has ended, the runbook promotion creates the flow as `not-yet-replayed` and appends the
   system facts, and a second agent's replay is what verifies it.
 

@@ -129,10 +129,29 @@ class Pushes(Case):
         self.push('echo git push')
         self.assertEqual('', self.log())
 
+    def test_a_push_read_in_two_forms_is_checked_in_both_and_told_once(self):
+        sha = self.commit('app/a.py', 'y = 2\n')
+        self.assertIsNone(self.push('git push -u \\\n origin feature'))
+        self.assertIsNone(self.push('git push -u origin feat\\\nure'))
+        self.assertEqual(2, self.log().count(f'Pushed feature at {sha} with no passing check on record.'))
+
     def test_nothing_new_to_push_writes_nothing(self):
         SH(self.repo, 'git', 'checkout', '-q', 'main')
         self.push('git push')
         self.assertEqual('', self.log())
+
+
+class PushesInGroups(unittest.TestCase):
+    def test_a_grouped_push_is_read_in_the_folder_it_runs_in(self):
+        for cmd, want in (('if true; then git push; fi; cd ../b', ['/w/a']), ('(git push); cd ../b && ls', ['/w/a']), ('(cd ../b && ls); (git push)', ['/w/a']),
+                          ('(cd ../b && git push)', ['/w/a/../b']), ('(cd ../b && git push); (cd ../c && git push)', ['/w/a/../b', '/w/a/../c']),
+                          ('(cd ../b && echo x); (git push)', ['/w/a']), ('git push', ['/w/a']), ('if true; then\ncd code\ngit push\nfi', ['/w/a/code']),
+                          ('{ cd ../b; }; git push', ['/w/a', '/w/a/../b']), ('f() { git push; }; cd ../b; f', [])):
+            with self.subTest(cmd):
+                self.assertEqual(list(dict.fromkeys(repo for repo, _, _ in pushcheck.pushes(cmd, '/w/a'))), want)
+
+    def test_a_folder_main_read_a_push_in_stays(self):
+        self.assertEqual([repo for repo, _, _ in pushcheck.pushes('{ cd ../b; git push; }', '/w/a')], ['/w/a', '/w/a/../b'])
 
 
 class Proof(Case):
@@ -279,7 +298,7 @@ class Proof(Case):
     def test_a_spent_deadline_is_logged_not_refused_in_block_mode(self):
         self.mode()
         self.commit('app/a.py', 'y = 2\n')
-        self.assertEqual([], pushcheck.run(self.ws, 'refund-letter', 'git push -u origin feature', str(self.repo), deadline=0, mode='block'))
+        self.assertEqual([], pushcheck.run(self.ws, 'refund-letter', ['git push -u origin feature'], str(self.repo), deadline=0, mode='block'))
         self.assertIn('the check ran out of time', self.log())
 
 
@@ -770,7 +789,7 @@ class Order(Case):
 class Budget(Case):
     def test_a_spent_deadline_is_logged_as_unread(self):
         self.commit('app/a.py', 'y = 2\n')
-        pushcheck.run(self.ws, 'refund-letter', 'git push -u origin feature', str(self.repo), deadline=0)
+        pushcheck.run(self.ws, 'refund-letter', ['git push -u origin feature'], str(self.repo), deadline=0)
         self.assertIn('Pushed with no check read: the check ran out of time.', self.log())
 
 

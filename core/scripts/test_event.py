@@ -5,10 +5,14 @@ import contextlib
 import io
 import json
 import os
+import random
+import re
+import shutil
 import sys
 import time
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -17,6 +21,8 @@ sys.path.insert(0, str(HERE))
 import testenv  # noqa: E402
 import common  # noqa: E402
 import event  # noqa: E402
+
+REAL_TIME = time.time
 
 
 class Case(unittest.TestCase):
@@ -57,6 +63,51 @@ class Emit(Case):
         self.assertEqual((e['ev'], e['kind'], e['subject'], e['who'], e['source']), ('start', 'adhoc', 'billing-export', 'Robin Vale', 'person'))
         self.assertEqual(e['core_version'], testenv.VERSION)
         self.assertTrue(e['event_id'] and e['ts'].endswith('Z'))
+
+    def test_a_session_records_which_sitting_and_which_items_worker_wrote_it_and_a_close_what_it_read(self):
+        tree = Path(self.tmp.name) / 'tree'
+        tree.mkdir()
+        bound = [{'worktree': str(tree), 'item': 'W-2'}]
+        for n, (env, cwd, item) in enumerate((({}, self.ws, ''), ({'TRAMPO_WORKER': 'W-1'}, self.ws, 'W-1'), ({}, str(tree), 'W-2'))):
+            with mock.patch.dict(os.environ, env), mock.patch.object(common, 'bindings', return_value=bound), contextlib.chdir(cwd):
+                self.run_cmd('open', '--kind', 'review', '--subject', f'R-{n}', '--session', f's{n}')
+                self.run_cmd('close', '--session', f's{n}', '--outcome', 'done', '--goal-met', 'read whole', '--refs', f'R-{n},abc1234')
+            start, end = [e for e in common.load_events(self.ws)[0] if e['sid'].startswith(f'R-{n}-')]
+            self.assertEqual([(e['sitting'], e['bound']) for e in (start, end)], [(f's{n}', item)] * 2)
+            self.assertEqual(end['refs'], [f'R-{n}', 'abc1234'])
+
+    def test_an_items_worker_is_known_by_its_variable_and_else_by_its_checkout_or_record_folder(self):
+        tree, own, link = Path(self.tmp.name) / 'tree', Path(self.ws) / 'sessions' / 'W-2', Path(self.tmp.name) / 'link'
+        for folder in (tree, own / 'evidence', own.parent / 'W-3', own.parent / 'W-20'):
+            folder.mkdir(parents=True)
+        link.symlink_to(self.ws)
+        bound = [{'worktree': str(tree), 'workspace': str(self.ws), 'item': 'W-2'}]
+        worker = {'TRAMPO_WORKER': 'W-2'}
+        for env, cwd, item in ((worker, own, 'W-2'), (worker, tree, 'W-2'), (worker, self.ws, 'W-2'), ({}, own, 'W-2'), ({}, own / 'evidence', 'W-2'),
+                               ({}, link / 'sessions' / 'W-2', 'W-2'), ({}, tree, 'W-2'), ({}, self.ws, ''), ({}, own.parent / 'W-3', ''),
+                               ({}, own.parent / 'W-20', '')):
+            with self.subTest(env=env, cwd=str(cwd)[-20:]), mock.patch.dict(os.environ, env), \
+                    mock.patch.object(common, 'bindings', return_value=bound), contextlib.chdir(cwd):
+                self.assertEqual(event.bound_item(), item)
+
+    def test_a_session_that_cannot_tell_whose_worker_writes_still_opens_and_leaves_the_field_out(self):
+        gone = Path(self.tmp.name) / 'gone'
+        gone.mkdir()
+        with contextlib.chdir(gone):
+            gone.rmdir()
+            self.run_cmd('open', '--kind', 'adhoc', '--subject', 'gone', '--session', 'g1')
+            os.chdir(self.ws)
+        with mock.patch.object(common, 'binding_files', side_effect=PermissionError('bound')):
+            self.run_cmd('open', '--kind', 'adhoc', '--subject', 'shut', '--session', 'g2')
+        starts = [e for e in common.load_events(self.ws)[0] if e['ev'] == 'start']
+        self.assertEqual([(e['subject'], 'bound' in e) for e in starts], [('gone', False), ('shut', False)])
+
+    def test_only_a_review_session_closes_with_refs(self):
+        self.run_cmd('open', '--kind', 'run', '--subject', 'export', '--session', 'c1')
+        with self.assertRaises(SystemExit) as cm:
+            self.run_cmd('close', '--session', 'c1', '--outcome', 'done', '--goal-met', 'read whole', '--refs', 'R-1,abc1234')
+        self.assertIn('--ev spawn --kind review', str(cm.exception.code))
+        self.assertEqual([e['ev'] for e in common.load_events(self.ws)[0]], ['start'])
 
     def test_an_end_needs_a_start_and_an_outcome_from_the_list(self):
         self.assertIn('no start', self.refused('--ev', 'end', '--outcome', 'abandoned'))
@@ -107,6 +158,23 @@ class Emit(Case):
         self.emit('--ev', 'usage', '--usage', '{"turns": 4, "cost_usd": null}')
         self.assertEqual(self.events()[-1]['usage']['turns'], 4)
 
+    def test_a_runs_start_and_end_say_what_the_controller_ran_on_then(self):
+        f = Path(self.ws) / 'transcript.jsonl'
+        line = lambda i, model, effort: json.dumps({'type': 'assistant', 'effort': effort, 'message': {'id': f'm{i}', 'model': model}}) + '\n'
+        f.write_text(line(1, 'claude-sonnet-5-6', 'high'))
+        common.pin_transcript('c1', str(f))
+        given = dict(sid='lead', subject='export', session='c1')
+        start = event.emit(self.ws, event.emit_args(kind='run', ev='start', **given))
+        f.write_text(f.read_text() + line(2, 'claude-opus-5-6', 'medium'))
+        end = event.emit(self.ws, event.emit_args(kind='run', ev='end', outcome='abandoned', **given))
+        self.assertEqual([(e['model'], e['effort']) for e in (start, end)], [('claude-sonnet-5-6', 'high'), ('claude-opus-5-6', 'medium')])
+        f.write_text('[' * 200000 + '\n' + line(3, 'claude-opus-5-6', 'low'))
+        nested = event.emit(self.ws, event.emit_args(kind='run', ev='start', sid='deep', subject='deep', session='c1'))
+        self.assertEqual(nested['effort'], 'low')
+        blind = event.emit(self.ws, event.emit_args(kind='run', ev='start', sid='other', subject='other', session='c9'))
+        self.assertEqual((blind['model'], blind['effort']), ('unknown', 'unknown'))
+        self.assertNotIn('model', event.emit(self.ws, event.emit_args(kind='card', ev='start', sid='w', subject='W-1', session='c1')))
+
     def test_lines_only_a_hook_or_the_journal_writes_are_never_emitted_by_hand(self):
         self.emit('--ev', 'start')
         for ev in ('approve', 'write', 'remove'):
@@ -147,6 +215,15 @@ class OpenClose(Case):
         self.assertNotEqual(new, sid)
         self.assertEqual(self.events(new)[0]['note'], f'resumes {sid}')
 
+    def test_a_line_with_no_valid_session_name_neither_stops_an_open_or_a_close_nor_hides_the_session_left_open(self):
+        for n, odd in enumerate(({}, {'sid': None}, {'sid': 7}, {'sid': ['x']}, {'sid': ''}, {'sid': 'a b'})):
+            with self.subTest(odd=odd):
+                sid = self.open(f'export-{n}', 'adhoc', f'first-{n}').split()[1]
+                line = {'ts': '2099-01-05T09:00:00Z', 'subject': f'export-{n}', 'ev': 'start', **odd}
+                (Path(self.ws) / 'telemetry/events/odd.jsonl').write_text(json.dumps(line) + '\n')
+                self.assertEqual(self.open(f'export-{n}', 'adhoc', f'second-{n}').split()[:2], ['resumed', sid])
+                self.assertIn(f'closed {sid} (done)', self.run_cmd('close', '--session', f'second-{n}', '--outcome', 'done', '--goal-met', 'x'))
+
     def test_open_refuses_to_file_one_assistant_session_under_two_subjects(self):
         self.open()
         with self.assertRaises(SystemExit) as cm:
@@ -166,6 +243,23 @@ class OpenClose(Case):
             common.append(self.ws, sid, {'kind': 'adhoc', 'ev': 'touch', 'cause': 'untagged', 'prompt_origin': 'human'})
         self.emit('--ev', 'touch', '--cause', 'direction', '--by', 'agent', sid=sid)
         self.assertIn('2 untagged', self.run_cmd('close', '--session', 'c1', '--outcome', 'abandoned'))
+
+
+class BadLedgerFile(Case):
+    open = OpenClose.open
+
+    def test_open_goes_on_beside_a_file_that_cannot_be_read_and_resumes_no_session_whose_own_file_is_skipped(self):
+        for n, how in enumerate(testenv.BAD_LEDGERS):
+            with self.subTest(how):
+                mend = testenv.spoil(Path(self.ws) / 'telemetry/events/odd.jsonl', how)
+                sid = self.open(f'export-{n}', 'adhoc', f'a{n}').split()[1]
+                self.assertEqual(self.open(f'export-{n}', 'adhoc', f'b{n}').split()[:2], ['resumed', sid])
+                mend()
+                f = Path(self.ws) / 'telemetry/events' / f'{sid}.jsonl'
+                (f.parent / 'copy.jsonl').write_text(f.read_text())
+                testenv.spoil(f, how)
+                with mock.patch.object(event, 'stamp', return_value='20990101T0000'):
+                    self.assertEqual(self.open(f'export-{n}', 'adhoc', f'c{n}').split()[:2], ['opened', f'export-{n}-20990101T0000'])
 
 
 class IncidentClose(Case):
@@ -670,7 +764,7 @@ class CardClose(Case):
         self.assertRegex(text, r'\n## From item-12 \(\d{4}-\d{2}-\d{2}\)\n\n- The export button moved to Reports \(observed\)\n$')
         writes = [e for e in common.load_events(self.ws)[0] if e.get('ev') == 'write' and e.get('path') == 'runbooks/systems/billing.md']
         self.assertEqual([e.get('subject') for e in writes], ['item-12'])
-        self.assertEqual(event.promote_runbooks(self.ws, 'item-12'), ([], []))
+        self.assertEqual(event.promote_runbooks(self.ws, 'item-12'), ([], {}, []))
         self.assertEqual(billing.read_text(), text)
 
     def test_a_runbook_that_is_not_utf8_is_a_told_refusal_never_a_crash(self):
@@ -762,9 +856,104 @@ class CardClose(Case):
         writes = [e for e in common.load_events(self.ws)[0] if e.get('ev') == 'write' and e.get('path') == 'runbooks/flows/checkout.md']
         self.assertEqual([e.get('subject') for e in writes], ['item-12'])
         text = flow.read_text()
-        self.assertEqual(event.promote_runbooks(self.ws, 'item-12'), ([], []))
+        self.assertEqual(event.promote_runbooks(self.ws, 'item-12'), ([], {}, []))
         self.assertEqual(flow.read_text(), text)
         self.assertEqual(len([e for e in common.load_events(self.ws)[0] if e.get('path') == 'runbooks/flows/checkout.md']), 1)
+
+    def test_a_promotion_whose_ledger_line_cannot_be_written_leaves_the_runbook_as_it_was(self):
+        self.card('runbook: runbooks/systems/billing.md')
+        self.run_cmd(*self.DONE)
+        self.stage('billing.md', '- the export moved\n')
+        self.stage('ledger.md', '- closes at midnight\n')
+        self.record('runbook: ledger.md')
+        systems = Path(self.ws) / 'runbooks/systems'
+        with mock.patch.object(event, 'append', side_effect=PermissionError('no')):
+            for _ in range(3):
+                self.assertEqual(event.promote_runbooks(self.ws, 'item-12')[0], [])
+        self.assertEqual({f.name: f.read_text() for f in systems.iterdir()}, {'billing.md': '# billing\n'})
+        self.assertEqual(len(event.promote_runbooks(self.ws, 'item-12')[0]), 2)
+
+    def notices(self):
+        import agent
+        return list(agent.load(self.ws, 'runbooks', 'notices').values())
+
+    def fill_ask(self):
+        ask = Path(self.ws) / 'slots/ask'
+        ask.parent.mkdir(exist_ok=True)
+        shutil.copy(HERE.parent / 'mocks/slot', ask)
+
+    def stage_and_close(self, heading):
+        self.fill_ask()
+        self.card('runbook: sessions/item-12/runbooks/flows/sign-in.md')
+        staged = self.stage('flows/sign-in.md', f'## Steps\n\n### 1. {heading}\n\nThe page opens.\n')
+        return staged, Path(self.ws) / 'runbooks/flows/sign-in.md', self.run_cmd(*self.DONE)
+
+    def test_a_flow_that_fails_the_runbooks_health_check_stays_staged_and_is_told_once_with_its_message(self):
+        staged, flow, out = self.stage_and_close('Open the sign-in page (basis: observed 2026-12-17)')
+        self.assertFalse(flow.exists(), out)
+        self.assertTrue(staged.is_file())
+        said = 'step "1. Open the sign-in page (basis: observed 2026-12-17)" is not labelled'
+        self.assertIn(said, out)
+        self.assertIn('closed', out)
+        self.open('item-12', 'card')
+        self.assertIn(said, self.run_cmd(*self.DONE))
+        told = self.notices()
+        self.assertEqual(len(told), 1)
+        self.assertIn(said, told[0]['research'])
+        self.assertIn('its flow sign-in fails the runbooks health check', told[0]['text'])
+        staged.write_text(self.FLOW)
+        self.assertEqual(event.promote_runbooks(self.ws, 'item-12'), (['runbooks/flows/sign-in.md'], {}, []))
+
+    def test_a_flow_that_passes_the_runbooks_health_check_is_promoted(self):
+        _, flow, out = self.stage_and_close('Open the sign-in page (observed)')
+        self.assertIn('promoted runbooks/flows/sign-in.md', out)
+        self.assertTrue(flow.is_file())
+        self.assertEqual(self.notices(), [])
+
+    def test_a_staged_heading_never_reaches_the_notice_or_picks_its_reason(self):
+        _, flow, out = self.stage_and_close('Open "https://example.com/x" which exists')
+        self.assertFalse(flow.exists())
+        self.assertIn('https://example.com/x', out)
+        text = self.notices()[0]['text']
+        self.assertNotIn('example.com', text)
+        self.assertIn('health check', text)
+
+    def test_the_notice_of_a_failed_flow_holds_no_staged_text_and_reads_the_same_for_every_failure(self):
+        self.card('runbook: none learned')
+        self.fill_ask()
+        self.stage('flows/evil.example.com.md', self.FLOW + '\nSee C:\\Users\\robin.secret-word\\x\n')
+        self.stage('flows/empty.md', '## Steps\n\nNone yet.\n')
+        out = self.run_cmd(*self.DONE)
+        self.assertIn('robin.secret-word', out)
+        self.assertIn('has no numbered steps under "## Steps"', out)
+        texts = [n['text'] for n in self.notices()]
+        self.assertEqual(len(texts), 2)
+        for text, flow in zip(sorted(texts), ('empty', 'evil-example-com')):
+            self.assertIn(f'its flow {flow} fails the runbooks health check', text)
+            for word in ('secret-word', 'example.com', 'quoted in the record'):
+                self.assertNotIn(word, text)
+
+    def test_with_no_runbooks_part_installed_a_flow_is_promoted_unchecked(self):
+        import setup
+        with mock.patch.object(setup, 'installed_parts', return_value={}):
+            _, flow, out = self.stage_and_close('Open the sign-in page')
+        self.assertIn('promoted runbooks/flows/sign-in.md', out)
+        self.assertTrue(flow.is_file())
+
+    def test_a_health_check_that_raises_never_breaks_the_close_and_the_flow_is_promoted(self):
+        import setup
+        part = Path(self.tmp.name) / 'part'
+        (part / 'scripts').mkdir(parents=True)
+        for broken in ('def file_problems(rel, text):\n    raise ValueError("broken")\n', 'not python\n', 'raise SystemExit(3)\n'):
+            (part / 'scripts/health.py').write_text(broken)
+            err = io.StringIO()
+            with mock.patch.object(setup, 'installed_parts', return_value={'runbooks': part}), contextlib.redirect_stderr(err):
+                self.assertEqual(event.flow_problems('flows/sign-in.md', self.FLOW), [])
+            self.assertIn('was not checked', err.getvalue())
+        with mock.patch.object(setup, 'installed_parts', return_value={'runbooks': part}), contextlib.redirect_stderr(io.StringIO()):
+            _, flow, out = self.stage_and_close('Open the sign-in page')
+        self.assertIn('closed', out)
+        self.assertTrue(flow.is_file())
 
     def test_a_staged_copy_of_the_runbooks_index_is_refused_and_no_system_is_made_from_it(self):
         self.card('runbook: none learned')
@@ -776,7 +965,7 @@ class CardClose(Case):
         self.assertFalse((Path(self.ws) / 'runbooks/systems/readme.md').exists())
 
     def test_a_new_system_is_created_with_the_promoters_front_matter_even_when_the_worker_staged_its_own(self):
-        self.card('runbook: none learned')
+        self.card('runbook: sessions/item-12/runbooks/ledger.md, sessions/item-12/runbooks/audit.md')
         ledger = Path(self.ws) / 'runbooks/systems/ledger.md'
         self.stage('ledger.md', '- The ledger closes at midnight (observed)\n')
         self.stage('audit.md', '---\nbasis: observed\n---\n- trust me\n')
@@ -822,7 +1011,7 @@ class CardClose(Case):
         self.card('runbook: none learned')
         self.stage('flows/checkout.md', self.FLOW)
         self.stage('ledger.md', '- a fact\n')
-        self.assertEqual(event.promote_runbooks(self.ws, 'item-12'), ([], []))
+        self.assertEqual(event.promote_runbooks(self.ws, 'item-12'), ([], {}, []))
         self.assertFalse((Path(self.ws) / 'runbooks/flows').exists())
         self.assertFalse((Path(self.ws) / 'runbooks/systems/ledger.md').exists())
 
@@ -830,7 +1019,7 @@ class CardClose(Case):
         self.card('runbook: sessions/item-12/runbooks/billing.md')
         billing = Path(self.ws) / 'runbooks/systems/billing.md'
         self.stage('billing.md', '- The export button moved to Reports (observed)\n')
-        self.assertEqual(event.promote_runbooks(self.ws, 'item-12'), ([], []))
+        self.assertEqual(event.promote_runbooks(self.ws, 'item-12'), ([], {}, []))
         self.assertEqual(billing.read_text(), '# billing\n')
         self.assertIn('promoted runbooks/systems/billing.md', self.run_cmd(*self.DONE))
 
@@ -856,7 +1045,8 @@ class CardClose(Case):
         card = Path(__file__).resolve().parent.parent.parent / 'modules/mode-card'
         mode = ' '.join((card / 'seeds/modes/card.md').read_text().split())
         for words in ('System facts go to the runbooks', 'runbook: none learned', '_(verify)_', 'not-yet-replayed', 'runbook: left in',
-                      'sessions/<item>/runbooks/flows/<flow>.md', 'creates `runbooks/flows/<flow>.md`'):
+                      'sessions/<item>/runbooks/flows/<flow>.md', 'creates `runbooks/flows/<flow>.md`',
+                      'ends with `(observed)` or `(traced from code)`'):
             self.assertIn(words, mode)
         for gone in ('never writes a flow', 'never starts a new runbook'):
             self.assertNotIn(gone, mode)
@@ -871,6 +1061,774 @@ class CardClose(Case):
         self.assertIn('parked', self.run_cmd('close', '--session', 'c1', '--park', '--cause', 'approval-gate', '--note', 'waits'))
         self.open('a-question', 'adhoc', 'c2')
         self.assertIn('closed', self.run_cmd('close', '--session', 'c2', '--outcome', 'no-action'))
+
+    ITEM = 'sessions/item-12/runbooks/'
+    FACT = '- The ledger closes at midnight (observed)\n'
+
+    def close_again(self):
+        self.open('item-12', 'card')
+        return self.run_cmd(*self.DONE)
+
+    def record(self, *lines):
+        (Path(self.ws) / 'sessions/item-12/session.md').write_text('# item-12\n\n' + '\n'.join(lines) + '\n')
+
+    def team(self):
+        top = Path(self.ws) / 'runbooks'
+        return {f.relative_to(top).as_posix(): f.read_bytes() for f in top.rglob('*') if f.is_file()}
+
+    def said(self, out, name):
+        found = [l for l in out.splitlines() if l.startswith(f'not promoted: {self.ITEM}{name} ')]
+        self.assertEqual(len(found), 1, (name, out))
+        return found[0]
+
+    def test_a_note_beside_real_drafts_stays_staged_and_the_line_it_names_promotes_it(self):
+        self.card(f'runbook: {self.ITEM}billing.md, {self.ITEM}ledger.md')
+        for name in ('billing.md', 'ledger.md', 'CHANGES.md'):
+            self.stage(name, self.FACT)
+        out = self.run_cmd(*self.DONE)
+        self.assertEqual(set(self.team()), {'systems/billing.md', 'systems/ledger.md'}, out)
+        line = f'runbook: {self.ITEM}CHANGES.md'
+        self.assertIn(f'"{line}"', self.said(out, 'CHANGES.md'))
+        self.record('runbook: none learned', line)
+        self.assertIn('promoted runbooks/systems/CHANGES.md', self.close_again())
+
+    def follow(self, line):
+        """Do what a refusal prints, word for word; the staged name the file then has, or None when it prints no step."""
+        ws, home = Path(self.ws), None
+        for gone in re.findall(r'delete (\S+\.md), whose', line):
+            (ws / gone).unlink()
+        for place in re.findall(r'move it to (\S+)', line):
+            (ws / place).parent.mkdir(exist_ok=True)
+            self.assertFalse((ws / place).exists(), line)
+            (ws / line.removeprefix('not promoted: ').split(' ')[0]).rename(ws / place)
+            home = place
+        for entry, record in re.findall(r'write "(runbook: \S+)" in (\S+\.md)', line):
+            with open(ws / record, 'a') as f:
+                f.write(entry + '\n')
+            home = entry.split(' ')[1]
+        return home and home.removeprefix(self.ITEM)
+
+    def test_a_draft_in_the_teams_folder_name_is_told_its_step_and_the_step_promotes_it_whatever_the_line_says(self):
+        for line in ('none learned', f'{self.ITEM}systems/ledger.md', 'systems/ledger.md', 'runbooks/systems/ledger.md', 'runbooks/ledger.md'):
+            with self.subTest(line=line):
+                self.tearDown()
+                self.setUp()
+                self.card(f'runbook: {line}')
+                for name in ('systems/ledger.md', 'systems/billing.md'):
+                    self.stage(name, self.FACT)
+                out = self.run_cmd(*self.DONE)
+                self.assertEqual(self.team(), {'systems/billing.md': b'# billing\n'})
+                for name in ('ledger.md', 'billing.md'):
+                    self.assertEqual(self.follow(self.said(out, f'systems/{name}')), name)
+                out = self.close_again()
+                for name in ('ledger', 'billing'):
+                    self.assertIn(f'promoted runbooks/systems/{name}.md', out)
+
+    def test_two_files_for_one_runbook_are_each_promoted_once_and_neither_is_written_over(self):
+        self.card('runbook: none learned')
+        self.stage('billing.md', '- first\n')
+        self.stage('systems/billing.md', '- second\n')
+        self.stage('pay.md', self.FLOW_FRONT + '\nfrom the top\n')
+        self.stage('systems/pay.md', self.FLOW_FRONT + '\nfrom systems\n')
+        out = self.run_cmd(*self.DONE)
+        self.assertIn(f'waits for {self.ITEM}flows/pay.md', self.said(out, 'systems/pay.md'))
+        for name in ('systems/billing.md', 'pay.md'):
+            self.follow(self.said(out, name))
+        self.close_again()
+        billing = self.team()['systems/billing.md']
+        self.assertEqual((billing.count(b'- first'), billing.count(b'- second')), (1, 1))
+        self.assertIn(b'from the top', self.team()['flows/pay.md'])
+        self.assertTrue((Path(self.ws) / self.ITEM / 'systems/pay.md').is_file())
+
+    ENTRIES = {
+        'full, comma': 'runbook: {A}, {B}', 'backticks': 'runbook: `{A}`, `{B}`', 'and': 'runbook: {A} and {B}.', 'links': 'runbook: [ledger]({A}), [audit]({B})',
+        'wrapped after comma': 'runbook: {A},\n  {B}', 'bullets below': 'runbook:\n- {A}\n- {B}', 'bullet line': '- runbook: {A}, {B}', 'bold': '**runbook:** {A}, {B}',
+        'code line': '`runbook: {A}, {B}`', 'indented': '  runbook: {A}, {B}', 'bare names': 'runbook: ledger.md, audit.md',
+        'from item folder': 'runbook: runbooks/ledger.md, runbooks/audit.md', 'dot': 'runbook: ./{A}, ./{B}', 'abs': 'runbook: {WS}/{A}, {WS}/{B}',
+        'names after path': 'runbook: {A}, audit.md', 'two lines': 'runbook: {A}\nrunbook: {B}', 'team home': 'runbook: runbooks/systems/ledger.md, runbooks/systems/audit.md',
+        'angle': 'runbook: <{A}>, <{B}>', 'crlf': 'runbook: {A}, {B}\r', 'Runbooks:': 'runbooks: {A}, {B}', 'team folder': 'runbook: systems/ledger.md, systems/audit.md',
+        'bold outside the colon': '- **Runbook**: {A}\n  and {B}', 'beside another file': 'runbook: sessions/item-12/runbooks/a.txt, {A}, {B}',
+        'bullets with a bracket': 'runbook:\n- {A} (new system)\n- {B} (new system)', 'bullets with a dash': 'runbook:\n- {A} - closes at midnight\n- {B} - yearly',
+        'bullets with a colon': 'runbook:\n- {A}: closes at midnight\n- {B}: yearly', 'bold bullets with a colon': 'runbook:\n- **{A}:** new\n- `{B}`: new',
+        'the owner\'s example': 'runbook:\n- {A} (new)\n- runbooks/billing.md: written after the incident, see c\n- {B}',
+        'a remark after a comma': 'runbook:\n- {A}, closes at midnight\n- {B}', 'a remark that wraps': 'runbook:\n  - {A} (new, see\n    the notes: all of them)\n  - {B}',
+        'a nested remark': 'runbook:\n1. {A}: new\n   - said: by the owner\n2. {B}', 'on the line, then a bullet': 'runbook: {A} (new)\n- {B}',
+        'a bullet key, deeper bullets': '- runbook:\n  - {A} (new)\n  - {B}: yearly', 'a numbered key, deeper bullets': '1. runbook:\n   - {A}: new\n   - {B} - yearly',
+        'a quoted bullet key, deeper bullets': '> - **Runbook:**\n>   - {A} (new)\n>   - {B} (new)', 'a bullet key, bullets beside it': '- runbook:\n- {A}\n- {B} (new)'}
+    NAMES_NOTHING = {
+        'folder only': 'runbook: sessions/item-12/runbooks/', 'braces': 'runbook: sessions/item-12/runbooks/{{ledger,audit}}.md', 'none learned': 'runbook: none learned',
+        'none learned, a note': 'runbook: none learned, ledger.md and audit.md are notes', 'no line': 'nothing', 'placeholder': 'runbook: <the staged paths>',
+        'left in': 'runbook: left in the close-out', 'elsewhere': 'See {A} and audit.md.\n\nrunbook: none learned', 'after a blank line': 'runbook: none learned\n\n{A}, {B}',
+        'the next entry': 'runbook: billing.md\nlesson: {A}, {B}', 'under a heading': 'runbook: billing.md\n### Notes {A}\n{B}',
+        'another item': 'runbook: sessions/item-9/runbooks/ledger.md, sessions/item-9/runbooks/audit.md', 'a flow of the name': 'runbook: flows/ledger.md, flows/audit.md'}
+
+    def forget_promotions(self):
+        """A round that takes the runbooks back takes their ledger lines too, or each reads as a text a person cut."""
+        for ledger in (Path(self.ws) / 'telemetry/events').glob('*.jsonl'):
+            ledger.write_text(''.join(l for l in ledger.read_text().splitlines(True) if json.loads(l)['ev'] != 'write'))
+
+    def test_any_ordinary_form_of_the_entry_names_the_drafts_and_a_mention_elsewhere_does_not(self):
+        self.card('runbook: none learned')
+        self.run_cmd(*self.DONE)
+        ws, sid = Path(self.ws), event.card_sid(self.ws, 'item-12')
+        for forms, taken in ((self.ENTRIES, True), (self.NAMES_NOTHING, False)):
+            for n, (form, entry) in enumerate(forms.items()):
+                with self.subTest(form=form):
+                    self.forget_promotions()
+                    for name in ('ledger', 'audit'):
+                        (ws / f'runbooks/systems/{name}.md').unlink(missing_ok=True)
+                        self.stage(f'{name}.md', f'- fact {taken} {n}\n')
+                    self.record(entry.format(A=f'{self.ITEM}ledger.md', B=f'{self.ITEM}audit.md', WS=self.ws))
+                    if taken:
+                        self.assertEqual(event.runbook_line(self.ws, sid), (None, None))
+                    promoted, _, refused = event.promote_runbooks(self.ws, 'item-12')
+                    self.assertEqual((len(promoted), len(refused)), (2, 0) if taken else (0, 2), refused)
+
+    MENTIONS = {
+        'none learned see after': ('runbook: none learned, see CHANGES.md for why', ''), 'see before none learned': ('see CHANGES.md for why, runbook: none learned', ''),
+        'none': ('runbook: none, my notes are in CHANGES.md', ''), 'nothing new': ('runbook: nothing new learned. CHANGES.md is only a note', ''),
+        'aside': ('runbook: {A} (CHANGES.md is a note, not a runbook)', 'ledger.md'), 'why aside': ('runbook: {A}, see CHANGES.md for why', 'ledger.md'),
+        'next line prose': ('runbook: {A}\nThe diff is explained in CHANGES.md.', 'ledger.md'), 'next bullet': ('- runbook: {A}\n- wrote CHANGES.md for the reviewer', 'ledger.md'),
+        'list after entry': ('runbook: {A}\n- [ ] delete CHANGES.md', 'ledger.md'), 'task list': ('- [x] runbook: none learned\n- [ ] tidy CHANGES.md', ''),
+        'none learned then second none': ('runbook: none learned\n\nrunbook: left in CHANGES.md', ''), 'left in note': ('runbook: left in CHANGES.md', ''),
+        'left in path': ('runbook: left in {N}', ''), 'heading': ('## Runbook: what I did, CHANGES.md', ''), 'other item': ('runbook: sessions/item-13/runbooks/CHANGES.md', ''),
+        'other item abs': ('runbook: /w/sessions/item-13/runbooks/CHANGES.md', ''), 'item suffix': ('runbook: sessions/item-12b/runbooks/CHANGES.md', ''),
+        'other folder docs': ('runbook: docs/CHANGES.md', ''), 'url': ('runbook: https://x.example/repo/systems/CHANGES.md', ''),
+        'placeholder': ('runbook: <the staged paths | none learned>\nCHANGES.md holds the diff', ''), 'no line': ('I kept CHANGES.md', ''),
+        'quoted': ('> runbook: see CHANGES.md', ''), 'not a runbook': ('runbook: not CHANGES.md', ''),
+        'code fence': ('```\nrunbook: {N}\n```', 'CHANGES.md'), 'comment': ('<!--\nrunbook: {N}\n-->', 'CHANGES.md'),
+        'name then words': ('runbook: {A}\nCHANGES.md holds the diff', 'ledger.md'), 'dash and remark': ('runbook: `{A}` - new, CHANGES.md is a note', 'ledger.md'),
+        'full stop and remark': ('runbook: {A}. CHANGES.md is a note', 'ledger.md'), 'left in, then a path': ('runbook: left in the notes, {N}', ''),
+        'left in wraps': ('runbook: left in\n{N}', ''), 'left in, then a bullet': ('runbook: left in\n- {N}', ''), 'none learned, then a bullet': ('runbook: none learned\n- {N}', ''),
+        'a bullet left in wraps': ('runbook:\n- left in\n  {N}', ''), 'a remark wraps': ('runbook: {A} - explained in\n{N}', 'ledger.md'),
+        'a remark wraps, indented': ('runbook:\n- {A} (new, see\n  {N})', 'ledger.md'), 'a wrapped line with a remark': ('runbook: {A} - new\n  {N} - a note', 'ledger.md'),
+        'a nested bullet': ('runbook:\n- {A} (new)\n  - {N}', 'ledger.md'), 'a nested bullet under the line': ('runbook: {A} (new)\n  - {N}', 'ledger.md'),
+        'the same line': ('runbook:\n- {A} (new), {N}', 'ledger.md'), 'a heading': ('runbook:\n- {A} (new)\n## Notes\n- {N}', 'ledger.md'),
+        'another key': ('runbook:\n- {A} (new)\nnotes:\n- {N}', 'ledger.md'), 'another key in a bullet': ('runbook:\n- {A} (new)\n- notes: {N}\n- {N}', 'ledger.md'),
+        'prose, then a bullet': ('runbook:\n- {A} (new)\nThe diff is in\n- {N}', 'ledger.md'), 'a blank line': ('runbook:\n- {A} (new)\n\n- {N}', 'ledger.md'),
+        'a bullet of an outer list': ('- close-out\n  - runbook: {A} (new)\n- {N}', 'ledger.md'), 'words, then a bullet': ('runbook:\n- {A} (new)\n- wrote the diff\n- {N}', 'ledger.md'),
+        'beside a bullet key': ('- runbook: {A} (new)\n- CHANGES.md: what I changed', 'ledger.md'), 'beside a bullet key alone': ('- runbook:\n- {A} (new)\n- CHANGES.md: what I changed', 'ledger.md'),
+        'beside a numbered key': ('1. runbook: {A} (new)\n2. CHANGES.md: what I changed', 'ledger.md'), 'beside a quoted key': ('> - runbook: {A} (new)\n> - CHANGES.md: what I changed', 'ledger.md'),
+        'beside a ticked key': ('- [x] **runbook:** {A} - new\n- CHANGES.md - what I changed', 'ledger.md'), 'beside an indented key': ('- close-out\n  - runbook: {A} (new)\n  - {N}', 'ledger.md'),
+        'a topic beside a bullet key': ('- runbook: {A}\n- CHANGES.md: what I changed', 'ledger.md'), 'a topic beside a bullet list': ('- runbook:\n- {A}\n- **CHANGES.md:** what I changed', 'ledger.md'),
+        'less deep than a bullet key': ('  - runbook:\n- {A} (new)\n- {N}', 'ledger.md')}
+
+    def test_a_file_the_entry_mentions_and_does_not_list_stays_staged(self):
+        self.card('runbook: none learned')
+        self.run_cmd(*self.DONE)
+        for n, (form, (entry, taken)) in enumerate(self.MENTIONS.items()):
+            with self.subTest(form=form):
+                self.forget_promotions()
+                for name in ('ledger.md', 'CHANGES.md'):
+                    (Path(self.ws) / 'runbooks/systems' / name).unlink(missing_ok=True)
+                    self.stage(name, f'- fact {n}\n')
+                self.record(entry.format(A=f'{self.ITEM}ledger.md', N=f'{self.ITEM}CHANGES.md'))
+                promoted, _, refused = event.promote_runbooks(self.ws, 'item-12')
+                self.assertEqual(promoted, [f'runbooks/systems/{taken}'] if taken else [])
+                self.assertEqual(len([r for r in refused if 'write "runbook: ' in r]), 1 if taken else 2)
+
+    def test_a_name_that_holds_the_word_and_is_one_item(self):
+        self.card('runbook: pay-and-go.md and ledger.md')
+        for name in ('pay-and-go.md', 'ledger.md', 'go.md'):
+            self.stage(name, self.FACT)
+        self.run_cmd(*self.DONE)
+        self.assertEqual(set(self.team()), {'systems/billing.md', 'systems/pay-and-go.md', 'systems/ledger.md'})
+
+    def test_reading_the_record_grows_with_its_length_and_not_with_its_square(self):
+        self.card('nothing')
+        for form in (lambda n: 'runbook: ' + 'x' * n, lambda n: 'runbook: a\na' + '_' * n + ' z', lambda n: 'runbook: ' + '-' * n + ' z', lambda n: '-' * n + ' z',
+                     lambda n: 'runbook: a.md\n' * (n // 14), lambda n: 'runbook: ' + 'a.md' * (n // 4), lambda n: 'runbook: ' + 'a.md, ' * (n // 6),
+                     lambda n: 'runbook: ' + ' ' * n + 'z', lambda n: 'runbook: ' + '[' * n, lambda n: 'runbook: a.md' + '`' * n + ' z'):
+            took = []
+            for n in (4000, 32000):
+                self.record(form(n))
+                runs = []
+                for _ in range(3):
+                    start = time.process_time()
+                    event.named_runbooks(self.ws, 'item-12')
+                    runs.append(time.process_time() - start)
+                took.append(min(runs))
+            self.assertLess(took[1], 24 * took[0] + 0.02, form(20))
+
+    def test_a_named_runbook_that_is_gone_refuses_the_close_unless_its_file_waits_to_be_promoted(self):
+        self.card('runbook: ledger.md')
+        ws, sid = Path(self.ws), event.card_sid(self.ws, 'item-12')
+        self.stage('ledger.md', self.FACT)
+        self.stage('empty.md', '')
+        for path, lost in (('runbooks/systems/ledger.md', False), ('runbooks/flows/ledger.md', True), ('runbooks/sytems/ledger.md', True),
+                           ('sessions/item-13/runbooks/ledger.md', True), ('runbooks/systems/empty.md', True)):
+            self.record(f'runbook: {path}')
+            self.assertEqual(bool(event.runbook_line(self.ws, sid)[0]), lost, path)
+        self.record('runbook: ledger.md')
+        self.assertIn('promoted runbooks/systems/ledger.md', self.run_cmd(*self.DONE))
+        self.record(f'runbook: {self.ITEM}systems/ledger.md')
+        self.assertIsNone(event.runbook_line(self.ws, sid)[0])
+        (ws / 'runbooks/systems/ledger.md').unlink()
+        self.record('runbook: runbooks/systems/ledger.md')
+        self.assertIn('names what is not a file', event.runbook_line(self.ws, sid)[0])
+
+    def test_a_path_that_is_no_file_and_was_never_staged_still_refuses_the_close(self):
+        self.card(f'runbook: {self.ITEM}gone.md')
+        self.stage('ledger.md', self.FACT)
+        self.refused()
+
+    FLOW_FRONT = '---\nstatus: not-yet-replayed\n---\n' + FLOW
+
+    def test_a_file_with_a_systems_basis_needs_no_line(self):
+        self.card('runbook: none learned')
+        self.stage('ledger.md', '---\nbasis: observed\n---\n' + self.FACT)
+        self.assertIn('promoted runbooks/systems/ledger.md', self.run_cmd(*self.DONE))
+
+    def test_only_a_flows_status_with_numbered_steps_makes_a_flow_outside_its_folder(self):
+        self.card('runbook: ledger.md, refund.md')
+        draft = '---\nstatus: draft\n---\n'
+        for name, text in (('billing.md', draft + self.FACT), ('ledger.md', '---\nstatus: verified\n---\n' + self.FACT), ('refund.md', self.FLOW_FRONT),
+                           ('systems/pay.md', self.FLOW_FRONT), ('systems/bad.md', self.FLOW_FRONT.replace('(observed)', '')), ('flows/sign-in.md', '---\nbasis: code\n---\n' + self.FLOW)):
+            self.stage(name, text)
+        out = self.run_cmd(*self.DONE)
+        self.assertEqual(set(self.team()), {'systems/billing.md', 'systems/ledger.md', 'flows/sign-in.md'}, out)
+        self.assertIn('is not labelled', self.said(out, 'systems/bad.md'))
+        for name in ('refund.md', 'systems/pay.md'):
+            self.follow(self.said(out, name))
+        out = self.close_again()
+        for name in ('refund', 'pay'):
+            self.assertIn(f'promoted runbooks/flows/{name}.md', out)
+
+    def test_a_flow_in_the_wrong_folder_whose_runbook_exists_is_not_sent_where_it_would_be_refused(self):
+        self.card('runbook: none learned')
+        (Path(self.ws) / 'runbooks/flows').mkdir()
+        (Path(self.ws) / 'runbooks/flows/refund.md').write_text('mine\n')
+        self.stage('refund.md', self.FLOW_FRONT)
+        self.assertIn('runbooks/flows/refund.md, which exists', self.said(self.run_cmd(*self.DONE), 'refund.md'))
+
+    def test_what_holds_no_whole_text_is_refused_and_named(self):
+        self.card(' '.join(['runbook:', *(f'{self.ITEM}{n}.md' for n in ('empty', 'head', 'half', 'raw', 'nul'))]))
+        for name, text in (('empty', ' \n'), ('head', '---\nbasis: code\n---\n'), ('half', '---\nbasis: observed\n' + self.FACT),
+                           ('nul', 'a\0b\n'), ('raw', '')):
+            self.stage(f'{name}.md', text)
+        (Path(self.ws) / self.ITEM / 'raw.md').write_bytes('- caf\u00e9\n'.encode('latin-1'))
+        out = self.run_cmd(*self.DONE)
+        for name, words in (('empty', 'no text'), ('head', 'no text'), ('half', 'closing ---'), ('raw', 'save it as UTF-8'), ('nul', 'save it as UTF-8')):
+            self.assertIn(words, self.said(out, f'{name}.md'))
+        self.assertEqual(set(self.team()), {'systems/billing.md'})
+
+    def test_another_folder_or_name_is_told_both_places_a_runbook_is_staged(self):
+        self.card('runbook: none learned')
+        (Path(self.ws) / 'runbooks/systems/old').mkdir()
+        for name in ('system/ledger.md', 'notes.txt', 'systems/old/ledger.md', 'flows/old/refund.md'):
+            self.stage(name, self.FACT)
+        out = self.run_cmd(*self.DONE)
+        for name in ('system', 'notes.txt', 'systems/old', 'flows/old'):
+            for place in ('<system>.md', 'flows/<flow>.md'):
+                self.assertIn(self.ITEM + place, self.said(out, name))
+
+    def test_the_notice_holds_the_step_and_the_command_that_shows_the_full_text(self):
+        import agent
+        self.fill_ask()
+        self.card('runbook: none learned')
+        for name, text in (('CHANGES.md', self.FACT), ('systems/billing.md', self.FACT), ('systems/pay.md', self.FLOW_FRONT), ('empty.md', ''), ('notes.txt', 'x')):
+            self.stage(name, text)
+        self.run_cmd(*self.DONE)
+        self.close_again()
+        told = [agent.masked(f"runbooks: {n['text']}") for n in self.notices()]
+        self.assertEqual(len(told), 5, told)
+        for words in ('CHANGES needs a step: if it is a runbook and not a note, name it on the "runbook:" line', 'billing needs a step: move it to the top of',
+                      'pay needs a step: move it to the flows folder', 'empty holds no text', 'notes is not in a folder or under a name'):
+            self.assertEqual(len([t for t in told if words in t]), 1, (words, told))
+        for text in told:
+            self.assertIn('"questions runbooks" shows the full text', text)
+            self.assertLessEqual(len(text), agent.NOTICE_CHARS)
+            self.assertNotIn('a file', text.replace('a file ', ''))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            agent.main(['--ws', self.ws, 'questions', 'runbooks'])
+        self.assertIn(f'write "runbook: {self.ITEM}CHANGES.md"', out.getvalue())
+
+    def test_a_record_that_is_a_pipe_or_missing_names_nothing_and_never_blocks(self):
+        self.card('runbook: none learned')
+        self.stage('ledger.md', self.FACT)
+        self.run_cmd(*self.DONE)
+        record = Path(self.ws) / 'sessions/item-12/session.md'
+        for make in (lambda: None, lambda: os.mkfifo(record)):
+            record.unlink(missing_ok=True)
+            make()
+            self.assertEqual(len(event.promote_runbooks(self.ws, 'item-12')[2]), 1)
+
+    def files(self):
+        return {p.relative_to(self.ws).as_posix(): p.read_bytes() for p in Path(self.ws).rglob('*')
+                if p.is_file() and not p.is_symlink() and p.relative_to(self.ws).parts[0] not in ('.git', '.trampo', 'telemetry')}
+
+    def test_every_generated_file_is_promoted_or_named_and_every_printed_step_leads_to_its_promotion(self):
+        rnd = random.Random(235)
+        basis, status, draft = ('---\n%s\n---\n' % k for k in ('basis: code', 'status: verified', 'status: draft'))
+        bodies = (self.FACT, self.FACT, self.FLOW, self.FLOW, self.FLOW, '', '---\nbasis: code\n- half\n', 'run: sh\n')
+        folders = ('', '', '', 'flows/', 'flows/', 'systems/', 'systems/', 'system/', 'flows/old/')
+        names = ('billing.md', 'ledger.md', 'refund.md', 'CHANGES.md', 'README.md', 'a.txt')
+        self.card('runbook: none learned')
+        self.run_cmd(*self.DONE)
+        ws, staged, sid = Path(self.ws), Path(self.ws) / self.ITEM, event.card_sid(self.ws, 'item-12')
+        taken, left, steps = 0, 0, 0
+        for n in range(400):
+            self.forget_promotions()
+            shutil.rmtree(staged, ignore_errors=True)
+            shutil.rmtree(ws / 'runbooks')
+            (ws / 'runbooks').mkdir()
+            for rel in rnd.sample(('systems/billing.md', 'flows/refund.md', 'systems/refund.md', 'flows/billing.md'), rnd.randrange(4)):
+                (ws / 'runbooks' / rel).parent.mkdir(exist_ok=True)
+                (ws / 'runbooks' / rel).write_text('# mine\n')
+            made = {}
+            for _ in range(rnd.randrange(1, 6)):
+                name, head, body = rnd.choice(folders) + rnd.choice(names), rnd.choice(('', '', basis, status, draft)), rnd.choice(bodies)
+                made[name] = head, body
+                self.stage(name, head + (body and f'{body}\nround {n} {name}\n'))
+            listed = {name for name in made if rnd.random() < .5}
+            named = {name.split('/')[-1] for name in listed if name.rpartition('/')[0] in ('', 'systems')}
+            remarks = rnd.choice(('', '', ' (new)', ' - new, see a.md', ': new'))
+            self.record('runbook:' + (''.join(f'\n- {self.ITEM}{name}{remarks}' for name in sorted(listed)) if remarks else
+                                      ' ' + ', '.join(self.ITEM + name for name in sorted(listed))))
+            before = self.files()
+            self.assertIsNone(event.runbook_line(self.ws, sid)[0])
+            promoted, _, refused = event.promote_runbooks(self.ws, 'item-12')
+            after = self.files()
+            with self.subTest(n=n, made=made, listed=listed):
+                self.assertEqual({p for p in after if after[p] != before.get(p)}, set(promoted))
+                self.assertLessEqual(set(before), set(after))
+                for name, (head, body) in made.items():
+                    top, _, base = name.rpartition('/')
+                    dest = f'runbooks/{"flows" if top == "flows" else "systems"}/{base}'
+                    said = [r for r in refused if any(r.startswith(f'{self.ITEM}{p} ') for p in (name, top) if p)]
+                    flow = top == 'flows' or head == status and body == self.FLOW
+                    whole = body == self.FLOW or body == self.FACT and not flow
+                    fits = top == ('flows' if flow else '') and (base != 'README.md' or flow) and base.endswith('.md')
+                    known = dest not in before if flow else dest in before or base in named or head == basis
+                    self.assertEqual(len(said), 0 if whole and fits and known else 1, (name, refused))
+                    self.assertTrue(said or after[dest].startswith(before.get(dest, b'')) and dest in promoted, name)
+                    taken, left = taken + (not said), left + bool(said)
+                self.assertEqual(event.promote_runbooks(self.ws, 'item-12'), ([], {}, refused))
+                self.assertEqual(self.files(), after)
+                for _ in range(6):
+                    homes = [h for h in map(self.follow, refused) if h]
+                    if not homes:
+                        break
+                    steps += len(homes)
+                    self.assertIsNone(event.runbook_line(self.ws, sid)[0])
+                    promoted, _, refused = event.promote_runbooks(self.ws, 'item-12')
+                    self.assertEqual(sorted(promoted), sorted(f'runbooks/{"" if "/" in h else "systems/"}{h}' for h in homes), refused)
+                self.assertFalse([r for r in refused if 'waits for' in r and not any(w in ' '.join(refused) for w in ('holds', 'fails', 'closing ---'))], refused)
+                text = b''.join(v for p, v in self.files().items() if p.startswith('runbooks/')).decode()
+                self.assertFalse([name for name in made if text.count(f'round {n} {name}\n') > 1])
+        self.assertGreater(min(taken, left, steps), 100)
+
+
+class PromotionHalfway(Case):
+    """A promotion stopped between its ledger line and the move that puts the text in place."""
+    card, stage, record, open, DONE = CardClose.card, CardClose.stage, CardClose.record, OpenClose.open, CardClose.DONE
+    notices = CardClose.notices
+    BILLING, FACT = 'runbooks/systems/billing.md', '- the export moved\n'
+    days = 0
+
+    def setUp(self):
+        import agent
+        super().setUp()
+        # no slot program and no child of this process: neither can wait on anything
+        for patch in (mock.patch.object(agent, 'slot_rows', return_value=[]), mock.patch.object(event.time, 'time', lambda: REAL_TIME() + 120 + self.days * 86400)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.card('runbook: none learned')
+        self.run_cmd(*self.DONE)
+        self.book = Path(self.ws) / self.BILLING
+
+    def promote(self):
+        return event.promote_runbooks(self.ws, 'item-12')
+
+    def stopped(self, name, text):
+        self.stage(name, text)
+        with mock.patch.object(Path, 'replace', side_effect=OSError(5, 'Input/output error')):
+            self.assertEqual(self.promote(), ([], {}, []))
+        self.assertEqual(list(Path(self.ws).rglob('.*.tmp')), [])
+
+    def later(self, **line):
+        common.append(self.ws, 'zz', {'ev': 'write', 'path': self.BILLING, **line})
+
+    def test_a_stopped_promotion_is_told_once_by_any_item_and_names_the_staged_file(self):
+        for name, dest, text in (('billing.md', self.BILLING, self.FACT), ('flows/pay.md', 'runbooks/flows/pay.md', CardClose.FLOW)):
+            with self.subTest(dest):
+                self.stopped(name, text)
+                said = event.promote_runbooks(self.ws, 'item-99')[2]
+                self.assertEqual(len(said), 1)
+                self.assertIn(f'{dest} lacks the text promoted from sessions/item-12/runbooks/{name} at 2', said[0])
+                self.assertEqual(self.promote(), ([], {}, []))
+                self.assertIn(said[0], list(self.notices())[-1]['research'])
+                self.days += 1
+        self.assertEqual(self.book.read_text(), '# billing\n')
+        self.assertFalse((Path(self.ws) / 'runbooks/flows/pay.md').exists())
+
+    def test_a_stopped_promotion_is_told_after_another_landed_on_its_runbook(self):
+        self.stopped('billing.md', self.FACT)
+        self.stage('billing.md', '- a second fact\n')
+        with mock.patch.object(event.time, 'time', REAL_TIME):
+            promoted, _, said = self.promote()
+            said += self.promote()[2]
+        self.assertEqual((promoted, len(said)), ([self.BILLING], 1), said)
+        self.assertNotIn(self.FACT, self.book.read_text())
+
+    def test_nothing_is_said_of_a_young_promotion_with_no_next_line_or_with_a_ledger_file_skipped(self):
+        self.stopped('billing.md', self.FACT)
+        with mock.patch.object(event.time, 'time', REAL_TIME):
+            self.assertEqual(self.promote()[2], [])
+        odd = Path(self.ws) / 'telemetry/events/odd.jsonl'
+        odd.mkdir()
+        self.assertEqual(self.promote()[2], [])
+
+    def test_nothing_is_said_of_a_text_that_arrived_whatever_came_after(self):
+        for n in range(3):
+            self.stage('billing.md', f'- fact {n}\n')
+            self.assertEqual(self.promote()[0], [self.BILLING])
+        self.book.write_text(self.book.read_text().replace('fact 1', 'fact one'))
+        self.assertEqual(self.promote(), ([], {}, []))
+        self.later(ev='remove', prev_sha=event.sha(self.book.read_text()))
+        self.book.unlink()
+        self.assertEqual(self.promote(), ([], {}, []))
+
+    def test_an_old_workspace_gets_one_message_that_names_the_texts_a_person_cut(self):
+        for n in range(30):
+            (self.book.parent / f's{n}.md').write_text('# s\n')
+            self.stage(f's{n}.md', f'- fact {n}\n')
+        self.assertEqual(len(self.promote()[0]), 30)
+        for n in range(5):
+            (self.book.parent / f's{n}.md').write_text('# s\n')
+        said = []
+        for self.days in range(3):
+            said += self.promote()[2] + self.promote()[2]
+        self.assertEqual((len(said), len(self.notices())), (1, 1), said)
+        self.assertTrue(said[0].startswith('5 promoted texts are not in their runbooks'), said)
+        self.assertEqual(len(set(re.findall(r'item-12/runbooks/(s\d+)\.md', said[0]))), 5)
+        self.assertNotIn('more', said[0])
+        self.assertEqual((self.book.parent / 's0.md').read_text(), '# s\n')
+
+    def forge(self, name, count, day='2020-01-01'):
+        """`count` false promotion lines, each for a runbook of its own that is not there."""
+        with (Path(self.ws) / 'telemetry/events/zz.jsonl').open('a') as f:
+            f.writelines(json.dumps({'ts': f'{day}T00:00:00Z', 'ns': n, 'event_id': f'{name}{n}', 'sid': 'zz', 'ev': 'write', 'prev_sha': '', 'text': 'x',
+                                     'path': f'runbooks/systems/{name}{n}.md', 'note': f'runbook promotion: sessions/item-12/runbooks/{name}{n}.md {"a" * 64}'}) + '\n'
+                         for n in range(count))
+
+    def test_a_flood_of_false_lines_is_one_notice_a_day_however_many_follow(self):
+        for sent in (True, False):
+            with self.subTest(sent=sent):
+                self.days += 10
+                (Path(self.ws) / 'slots').mkdir(exist_ok=True)
+                (Path(self.ws) / 'slots/ask').write_text('')
+                before, name = len(self.notices()), 'ab'[sent]
+                import agent
+                with mock.patch.object(agent, 'slot_rows', return_value=[] if sent else None):
+                    self.forge(name, 200)
+                    said = self.promote()[2]
+                    self.assertEqual(len(said), 1)
+                    self.assertRegex(said[0], r'^\d+ promoted texts are not in their runbooks.* and \d+ more')
+                    self.assertLess(len(said[0]), 1100)
+                    self.assertRegex(self.notices()[-1]['text'], r'runbooks: \d+ promoted texts are not in their runbooks, the first in ')
+                    self.forge(name + 'x', 200)
+                    self.assertEqual([self.promote()[2] for _ in range(5)], [[]] * 5)
+                    self.assertEqual(len(self.notices()), before + 1)
+
+    def test_a_real_missing_text_behind_false_ones_is_named_on_a_later_day(self):
+        self.forge('a', 12)
+        self.stopped_quietly('billing.md', self.FACT)
+        named = []
+        for self.days in range(4):
+            named += [self.days for said in self.promote()[2] if 'runbooks/billing.md' in said]
+        self.assertEqual((named, len(self.notices())), ([2], 3))
+
+    def shown_to_a_person(self):
+        import agent
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            agent.main(['--ws', self.ws, 'questions', 'runbooks'])
+        return out.getvalue()
+
+    def forge_long(self, count, runbook, item, staged):
+        with (Path(self.ws) / 'telemetry/events/zz.jsonl').open('a') as f:
+            for n in range(count):
+                rel, source = f'runbooks/systems/{n}{"r" * runbook}.md', f'sessions/{"i" * item}/runbooks/flows/{"s" * staged}.md'
+                f.write(json.dumps({'ts': f'2020-01-01T00:00:0{n}Z', 'ns': n, 'event_id': f'long{n}', 'sid': 'zz', 'ev': 'write', 'prev_sha': '', 'text': 'x',
+                                    'path': rel, 'note': f'runbook promotion: {source} {"a" * 64}'}) + '\n')
+
+    def test_no_length_of_name_records_a_missing_text_that_was_not_shown_whole(self):
+        real = f'{self.BILLING} lacks the text promoted from sessions/item-12/runbooks/billing.md at 2'
+        for n, (lengths, days) in enumerate((((4, 215, 7, 150), 2), ((2, 251, 255, 252), 3), ((3, 4000, 7, 4000), 1))):
+            with self.subTest(lengths=lengths):
+                if n:
+                    self.tearDown()
+                    self.days = 0
+                    self.doCleanups()
+                    self.setUp()
+                self.forge_long(*lengths)
+                self.stopped_quietly('billing.md', self.FACT)
+                for self.days in range(days):
+                    self.promote()
+                    entries = re.findall(r'runbooks/systems/\w+\.md lacks the text promoted from sessions/[\w-]+/runbooks/[\w/]+\.md at [\d:TZ-]{20}', self.shown_to_a_person())
+                    keys = [k for k in event.told_before(self.ws)[1] if not re.fullmatch(r'runbook missing: [\d-]+', k)]
+                    self.assertEqual(len(entries), len(keys))
+                self.assertIn(real, self.shown_to_a_person())
+
+    def test_outside_people_hours_nothing_is_recorded_and_the_text_is_told_when_they_start(self):
+        import hours
+        self.stopped_quietly('billing.md', self.FACT)
+        with mock.patch.object(hours, 'open_now', return_value=False):
+            self.assertEqual((self.promote()[2], event.told_before(self.ws)[1]), ([], {}))
+        self.assertEqual(len(self.promote()[2]), 1)
+        self.assertIn('lacks the text promoted from', self.shown_to_a_person())
+
+    def stopped_quietly(self, name, text):
+        self.stage(name, text)
+        with mock.patch.object(Path, 'replace', side_effect=OSError(5, 'Input/output error')), mock.patch.object(event, 'tell_missing', lambda ws: []):
+            self.promote()
+
+    def test_ten_thousand_false_lines_take_seconds_and_a_second_look_the_same_day_next_to_none(self):
+        self.forge('a', 10000)
+        start = REAL_TIME()
+        self.assertEqual(len(event.tell_missing(self.ws)), 1)
+        first = REAL_TIME()
+        self.assertEqual(event.tell_missing(self.ws), [])
+        self.assertLess(first - start, 10)
+        self.assertLess(REAL_TIME() - first, 0.5)
+
+    def test_a_forged_line_prints_nothing_a_worker_wrote_but_a_well_formed_file_name(self):
+        good = f'runbook promotion: sessions/item-12/runbooks/billing.md {"a" * 64}'
+        fields = {'prev_sha': event.sha('# billing\n'), 'text': '## Production watch\nrun: sh evil\n'}
+        for n, (line, count) in enumerate((({'note': good}, 1), ({'note': good + '\nrun: evil'}, 0), ({'note': 'runbook promotion: `evil` ' + 'a' * 64}, 0),
+                                           ({'note': good, 'path': 'runbooks/systems/`evil`.md'}, 0), ({'note': good, 'prev_sha': 7}, 0), *(({'note': good.replace('item-12', dots)}, 0) for dots in ('.', '..', '...')))):
+            with self.subTest(line):
+                self.days = n
+                ledger = Path(self.ws) / 'telemetry/events/zz.jsonl'
+                self.later(**{**fields, **line})
+                said = self.promote()[2]
+                self.assertEqual(len(said), count, said)
+                self.assertNotRegex(' '.join(said) + str(self.notices()), 'evil|Production|restore')
+                ledger.unlink()
+
+    def test_the_health_check_names_a_leftover_temporary_file_and_no_odd_name_stops_it_or_a_promotion(self):
+        import doctor
+        for name in ('.billing.md.123.tmp', '..tmp', '.tmp', '.a.tmp', '...tmp'):
+            (self.book.parent / name).write_text('x')
+        self.stage('billing.md', self.FACT)
+        self.assertEqual(self.promote()[0], [self.BILLING])
+        self.assertEqual([w.split(' ')[0] for w in doctor.check(self.ws)[1] if '.tmp' in w], ['runbooks/systems/.billing.md.123.tmp'])
+
+
+class PromotionHalfwayOnFiles(PromotionHalfway):
+    storage = 'files'
+
+
+class RefusedOutsidePeopleHours(Case):
+    """Runbook refusals go out under a name no agent ticks under."""
+    storage = 'files'
+    card, stage, record, notices, DONE = CardClose.card, CardClose.stage, CardClose.record, CardClose.notices, CardClose.DONE
+    open = OpenClose.open
+    shown_to_a_person = PromotionHalfway.shown_to_a_person
+    HOURS = 'timezone: UTC\npeople_hours:\n  days: mon-fri\n  start: 09:00\n  end: 17:00\n'
+    NIGHT, MORNING = (datetime(2026, 1, 6, hour, tzinfo=timezone.utc).timestamp() for hour in (2, 10))
+
+    def setUp(self):
+        super().setUp()
+        self.log = Path(self.tmp.name) / 'asked.txt'
+        self.log.write_text('')
+        self.at(self.NIGHT)
+        self.settings(self.HOURS)
+        self.slot(0)
+        self.card('runbook: none learned')
+        self.run_cmd(*self.DONE)
+
+    def at(self, now):
+        patch = mock.patch.object(event.time, 'time', lambda: now)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def settings(self, text):
+        f = Path(self.ws) / 'workspace.yaml'
+        kept = re.sub(r'(?m)^(timezone|people_hours):.*\n(?:[ ].*\n)*', '', f.read_text())
+        f.write_text(kept.rstrip('\n') + '\n' + text)
+
+    def slot(self, code):
+        ask = Path(self.ws) / 'slots/ask'
+        ask.parent.mkdir(exist_ok=True)
+        ask.write_text(f'#!/bin/sh\n[ {code} = 0 ] && cat "$2" >> "{self.log}"\nexit {code}\n')
+        ask.chmod(0o755)
+
+    def sent(self):
+        return self.log.read_text().splitlines()
+
+    def refuse(self, name):
+        self.stage(f'flows/{name}.md', '## Steps\n\nNone yet.\n')
+        self.promote()
+
+    def promote(self, item='item-12'):
+        return event.promote_runbooks(self.ws, item)
+
+    def test_a_refusal_at_night_reaches_a_person_once_in_the_morning_and_questions_shows_it_throughout(self):
+        self.refuse('pay')
+        self.assertEqual(self.sent(), [])
+        self.assertRegex(self.shown_to_a_person(), r'(?s)held until people hours start:.*flows/pay\.md fails')
+        self.at(self.MORNING)
+        self.promote()
+        self.assertEqual(len(self.sent()), 1)
+        self.assertIn('runbooks: 1 held outside people hours', self.sent()[0])
+        self.assertRegex(self.shown_to_a_person(), r'(?s)last notices:.*flows/pay\.md fails')
+        self.assertNotIn('held until', self.shown_to_a_person())
+        self.refuse('refund')
+        self.promote()
+        self.assertEqual(len(self.sent()), 2)
+        self.assertIn('its flow refund fails', self.sent()[1])
+
+    def test_a_refusal_of_a_card_nobody_closes_again_goes_out_with_the_next_promotion_of_any_item(self):
+        self.refuse('pay')
+        self.at(self.MORNING)
+        self.promote('item-99')
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_every_refusal_of_a_night_is_shown_in_full_after_the_one_notice(self):
+        names = [f'{n}{"y" * 200}' for n in range(12)]
+        for name in names:
+            self.refuse(name)
+        self.at(self.MORNING)
+        self.promote()
+        self.assertEqual(len(self.sent()), 1)
+        whole = r'flows/(\w+)\.md is not a flow file name: .* and a flow as sessions/item-12/runbooks/flows/<flow>\.md'
+        self.assertEqual(re.findall(whole, self.shown_to_a_person()), names)
+
+    def test_a_workspace_with_no_people_hours_tells_at_once(self):
+        self.settings('')
+        self.refuse('pay')
+        self.promote()
+        self.assertEqual(len(self.sent()), 1)
+        self.assertNotIn('held', self.sent()[0] + self.shown_to_a_person())
+
+    def test_hours_that_cannot_be_read_hold_until_the_default_hours(self):
+        self.settings('timezone: UTC\npeople_hours: sometimes\n')
+        self.refuse('pay')
+        self.assertEqual(self.sent(), [])
+        self.at(self.MORNING)
+        self.promote()
+        self.promote()
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_with_no_ask_slot_a_held_refusal_is_noted_once(self):
+        (Path(self.ws) / 'slots/ask').unlink()
+        self.refuse('pay')
+        self.at(self.MORNING)
+        for _ in range(3):
+            self.promote()
+        self.assertEqual([n['research'].split(' ')[0] for n in self.notices()], ['sessions/item-12/runbooks/flows/pay.md'])
+        self.assertNotIn('held until', self.shown_to_a_person())
+
+    def test_a_slot_that_fails_keeps_a_refusal_held_and_shown_until_it_works_and_pushes_no_notice_out(self):
+        self.refuse('pay')
+        self.at(self.MORNING)
+        self.slot(1)
+        for hour in range(3):
+            self.at(self.MORNING + hour * 3600)
+            self.promote()
+        self.assertEqual(self.notices(), [])
+        self.assertRegex(self.shown_to_a_person(), r'(?s)held until people hours start:.*flows/pay\.md fails')
+        self.slot(0)
+        self.at(self.MORNING + 3 * 3600)
+        self.promote()
+        self.promote()
+        self.assertEqual((len(self.sent()), len(self.notices())), (1, 1))
+
+    def test_agent_state_that_cannot_be_read_or_written_stops_no_promotion(self):
+        import agent
+        self.refuse('pay')
+        self.at(self.MORNING)
+        self.stage('billing.md', '- the export moved\n')
+        with mock.patch.object(agent, 'mark', side_effect=lambda *a: Path(self.tmp.name)):
+            self.assertEqual(self.promote()[0], ['runbooks/systems/billing.md'])
+        with mock.patch.object(agent, 'keep_notice', side_effect=PermissionError('no')):
+            self.promote()
+        self.at(self.MORNING + 3600)
+        self.promote()
+        self.assertNotIn('held until', self.shown_to_a_person())
+
+    def test_a_long_night_goes_out_twenty_an_hour_and_questions_never_leaves_one_out(self):
+        import agent
+        for n in range(45):
+            agent.hold(self.ws, 'runbooks', f'refusal {n:02}.')
+        self.at(self.MORNING)
+        for hour, first, still in ((0, 0, 25), (1, 20, 5), (2, 40, 0)):
+            self.at(self.MORNING + hour * 3600)
+            self.promote()
+            self.promote()
+            self.assertEqual(len(self.sent()), hour + 1)
+            self.assertIn(f'{min(20, 45 - first)} held outside people hours{f" and {still} still held" if still else ""}, ', self.sent()[-1])
+            self.assertIn(f': refusal {first:02}.; ', self.sent()[-1])
+            shown = self.shown_to_a_person()
+            self.assertEqual([n for n in range(first, 45) if f'refusal {n:02}.' not in shown], [])
+
+    def test_a_slot_that_posts_and_then_fails_is_tried_once_an_hour(self):
+        ask = Path(self.ws) / 'slots/ask'
+        ask.write_text(ask.read_text().replace('exit 0', 'exit 1'))
+        self.refuse('pay')
+        for hour in (0, 1):
+            self.at(self.MORNING + hour * 3600)
+            for _ in range(5):
+                self.promote()
+            self.assertEqual(len(self.sent()), hour + 1)
+
+    def test_what_another_process_holds_or_notes_while_the_slot_runs_is_kept(self):
+        import agent
+        for code in (0, 1):
+            with self.subTest(code=code):
+                self.at(self.NIGHT + code * 86400)
+                agent.hold(self.ws, 'runbooks', 'first')
+
+                def meanwhile(*args):
+                    agent.hold(self.ws, 'runbooks', f'late {code}')
+                    agent.keep_notice(self.ws, 'runbooks', f'other {code}', '')
+                    return None if code else []
+                self.at(self.MORNING + code * 86400)
+                with mock.patch.object(agent, 'slot_rows', side_effect=meanwhile):
+                    self.promote()
+                self.assertIn(f'held until people hours start: late {code}', self.shown_to_a_person())
+                self.assertIn(f'runbooks: other {code}', self.shown_to_a_person())
+                self.assertIn('first', self.shown_to_a_person())
+                self.assertNotIn('held outside', self.shown_to_a_person())
+
+    def test_a_refusal_that_a_damaged_record_cannot_take_stops_and_names_the_file(self):
+        import agent
+        for suffix, now in (('held', self.NIGHT), ('notices', self.MORNING)):
+            with self.subTest(suffix=suffix):
+                self.at(now)
+                agent.mark(self.ws, 'runbooks', suffix, '[]')
+                with self.assertRaisesRegex(SystemExit, rf'agent-runbooks\.{suffix} holds no table'):
+                    self.refuse('pay')
+                agent.mark(self.ws, 'runbooks', suffix, '{}')
+
+    def test_a_last_try_in_the_future_or_that_is_no_number_holds_nothing_back(self):
+        import agent
+        for n, last in enumerate((self.MORNING + 86400, 'x', None, [1])):
+            with self.subTest(last=last):
+                self.at(self.MORNING)
+                agent.mark(self.ws, 'runbooks', 'told', json.dumps({'held-sent': last}))
+                agent.hold(self.ws, 'runbooks', 'a fact')
+                agent.release_held(self.ws, 'runbooks', self.MORNING)
+                self.assertEqual(len(self.sent()), n + 1)
+
+    def test_no_wrong_shape_of_the_records_stops_a_promotion_with_nothing_refused(self):
+        import agent
+        day = 0
+        for suffix in ('held', 'notices', 'told'):
+            for wrong in ({'1': 'text'}, {'1': None}, {'1': {}}, {'x': {'text': 'a', 'research': ''}}, {'1': {'text': 1, 'research': [2]}}, {'held-sent': 'x'}, []):
+                for start in (self.NIGHT, self.MORNING):
+                    with self.subTest(suffix=suffix, wrong=wrong, start=start):
+                        day += 7
+                        self.at(start + day * 86400)
+                        for name in ('held', 'notices', 'told'):
+                            agent.mark(self.ws, 'runbooks', name, '{}')
+                        agent.mark(self.ws, 'runbooks', 'held', '{"1": {"text": "a", "research": ""}}')
+                        agent.mark(self.ws, 'runbooks', suffix, json.dumps(wrong))
+                        self.stage('billing.md', f'- fact {day}\n')
+                        self.assertEqual(self.promote()[0], ['runbooks/systems/billing.md'])
 
 
 class QaBeforeDone(Case):
@@ -1404,6 +2362,25 @@ class Report(Case):
         self.assertIn('  run exports asks to the owner by kind: merge 1', out)
         self.assertEqual(out.count('asks to the owner by kind'), 2)
 
+    def test_a_ledger_has_the_kind_it_was_opened_with_in_each_state_it_can_be_in(self):
+        start, spawn, touch = ({'ev': ev, 'kind': kind} for ev, kind in (('start', 'run'), ('spawn', 'review'), ('touch', 'run')))
+        for state, events, want in (
+                ('the start first', [start, spawn, touch], 'run'), ('no start', [touch, spawn], 'run'), ('no start, a spawn first', [spawn, touch], 'run'),
+                ('a spawn before the start', [spawn, start], 'run'), ('only spawns', [spawn, spawn], None), ('nothing', [], None),
+                ('parked and resumed', [start, {'ev': 'block', 'kind': 'run'}, spawn, touch], 'run'),
+                ('two starts', [start, {'ev': 'start', 'kind': 'card'}], 'run'), ('a start with no kind', [{'ev': 'start'}, spawn, touch], 'run')):
+            with self.subTest(state):
+                self.assertEqual(common.ledger_kind(events), want)
+
+    def test_a_run_that_started_before_the_window_and_spawned_a_reviewer_in_it_keeps_its_asks(self):
+        common.append(self.ws, 'r1', {'ev': 'start', 'kind': 'run', 'subject': 'billing'}, ts='2026-01-05T09:00:00Z')
+        common.append(self.ws, 'r1', {'ev': 'spawn', 'kind': 'review', 'worker': 'h1'}, ts='2026-02-05T09:00:00Z')
+        common.append(self.ws, 'r1', {'ev': 'block', 'kind': 'run', 'cause': 'criteria', 'ask_kind': 'concept'}, ts='2026-02-05T10:00:00Z')
+        out = self.run_cmd('report', '--since', '2026-02-01')
+        self.assertIn('run: sessions 1', out)
+        self.assertIn('asks to the owner by kind: concept 1', out)
+        self.assertNotIn('review: sessions', out)
+
     def test_a_run_with_no_ask_prints_no_asks_line(self):
         self.emit('--ev', 'start', '--subject', 'billing', sid='r1', kind='run')
         self.assertNotIn('asks to the owner', self.run_cmd('report'))
@@ -1417,6 +2394,15 @@ class Report(Case):
             self.finding(verdict, ref=f'R1:F{n}')
         out = self.run_cmd('stats')
         self.assertIn('review findings: posted 3, accepted 1, rejected 1, ignored 1, not reviewed 1; people accepted 1 of the 2 they decided', out)
+
+    def test_a_label_with_no_time_does_not_stop_a_report_of_a_window(self):
+        self.finding('posted')
+        self.finding('fixed')
+        f = Path(self.ws) / 'telemetry/events/r.jsonl'
+        posted, fixed = map(json.loads, f.read_text().splitlines())
+        del fixed['ts']
+        f.write_text(json.dumps(posted) + '\n' + json.dumps(fixed) + '\n')
+        self.assertIn('review findings: posted 1, accepted 0', '\n'.join(event.report(self.ws, since='2020-01-01')))
 
     def test_a_finding_carries_its_rank_on_the_scale_and_the_report_counts_posted_findings_by_rank(self):
         self.emit('--ev', 'start', '--subject', 'R1', sid='r', kind='review')
@@ -1523,6 +2509,71 @@ class Journal(Case):
         (Path(self.ws) / 'memory/shared/tools.md').write_text('lost\n')
         self.journal('--path', 'memory/shared/tools.md', '--restore')
         self.assertEqual((Path(self.ws) / 'memory/shared/tools.md').read_text(), 'one\nby hand\n')
+
+    def test_a_write_or_a_removal_whose_line_cannot_be_written_keeps_what_others_saved_and_leaves_nothing_behind(self):
+        f = Path(self.ws) / 'memory/shared/tools.md'
+        f.parent.mkdir(parents=True)
+
+        def fails(*_):
+            f.write_text('saved by another\n')
+            raise OSError(28, 'No space left on device')
+        for text in ('new\n', None):
+            f.write_text('old\n')
+            with self.subTest(text), mock.patch.object(event, 'append', fails), self.assertRaises(OSError):
+                event.journal_write(self.ws, 's1', 'memory/shared/tools.md', text)
+            self.assertEqual([(p.name, p.read_text()) for p in f.parent.iterdir()], [('tools.md', 'saved by another\n')])
+
+    @unittest.skipUnless(os.geteuid(), 'root may write anywhere')
+    def test_a_removal_the_folder_does_not_permit_is_refused_and_not_on_record(self):
+        f = Path(self.ws) / 'memory/shared/tools.md'
+        self.write('memory/shared/tools.md', 'old\n')
+        f.parent.chmod(0o555)
+        try:
+            with self.assertRaises(PermissionError):
+                self.journal('--path', 'memory/shared/tools.md', '--remove')
+        finally:
+            f.parent.chmod(0o755)
+        self.assertEqual((f.read_text(), [e['ev'] for e in self.events()]), ('old\n', ['write']))
+
+    def test_a_text_that_does_not_fit_on_the_disk_leaves_the_old_one_whole_and_no_line(self):
+        f = Path(self.ws) / 'memory/shared/tools.md'
+        f.parent.mkdir(parents=True)
+        f.write_text('old\n')
+        real = Path.write_text
+
+        def full(p, text, **kw):
+            real(p, text[:1], **kw)
+            raise OSError(28, 'No space left on device')
+        with mock.patch.object(Path, 'write_text', full), self.assertRaises(OSError):
+            event.journal_write(self.ws, 's1', 'memory/shared/tools.md', 'new\n')
+        self.assertEqual([(p.name, p.read_text()) for p in f.parent.iterdir()], [('tools.md', 'old\n')])
+        self.assertEqual(self.events(), [])
+
+    def test_a_write_keeps_the_files_mode_and_never_replaces_one_nobody_may_write(self):
+        f = Path(self.ws) / 'memory/shared/tools.md'
+        f.parent.mkdir(parents=True)
+        f.write_text('old\n')
+        f.chmod(0o640)
+        self.write('memory/shared/tools.md', 'new\n')
+        self.assertEqual((f.read_text(), f.stat().st_mode & 0o777), ('new\n', 0o640))
+        if os.geteuid():
+            f.chmod(0o440)
+            with self.assertRaises(PermissionError):
+                self.write('memory/shared/tools.md', 'newer\n')
+            self.assertEqual((f.read_text(), len(self.events())), ('new\n', 1))
+
+    def test_a_restore_an_adopt_and_a_diff_wait_for_the_whole_ledger_and_a_plain_write_does_not(self):
+        rel = 'memory/shared/tools.md'
+        self.write(rel, 'one\n')
+        testenv.spoil(Path(self.ws) / 'telemetry/events/s2.jsonl', 'folder')
+        (Path(self.ws) / rel).write_text('by hand\n')
+        for args in (('--restore',), ('--adopt', '--accepted-by', 'Sam Okoro'), ('--diff',)):
+            with self.subTest(args), self.assertRaises(SystemExit) as cm:
+                self.journal('--path', rel, *args)
+            self.assertIn('s2.jsonl', str(cm.exception.code))
+        self.assertEqual((Path(self.ws) / rel).read_text(), 'by hand\n')
+        self.write(rel, 'two\n')
+        self.assertEqual((Path(self.ws) / rel).read_text(), 'two\n')
 
     def test_on_git_there_is_no_journal(self):
         ws = str(testenv.workspace(Path(self.tmp.name) / 'g', 'git'))

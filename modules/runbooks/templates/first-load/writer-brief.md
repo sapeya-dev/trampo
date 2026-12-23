@@ -36,7 +36,8 @@ every step so it can be run without you.
 - Do not commit: the session that briefed you does.
 - You cannot ask anyone. Decide from the evidence and say what you chose, or stop and say what is missing, who owns
   it and what would resume the work.
-- Seed your own task list from the Write section before the first read.
+- Seed your own task list from the Write section before the first read: in the task tool, or without one under
+  `## Tasks` in your notes.
 
 Final message: under 200 words, each file you wrote by its path from the workspace root, and the count of questions
 and unblock rows you added.

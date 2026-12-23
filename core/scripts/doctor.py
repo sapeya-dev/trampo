@@ -6,6 +6,7 @@
 Exit 1 on any FAIL. On storage: files the journal in telemetry/events/ is what a missing or changed memory file
 is checked against, and --rebuild puts back what is missing. Size and routing only warn: a team tunes the caps.
 """
+import json
 import math
 import os
 import re
@@ -16,7 +17,10 @@ from pathlib import Path
 import checks
 import common
 import hours
+import handover
+import instructions
 from common import config, listed, load_events, path_problem
+from instructions import TEAM_RULES
 from slot import team_names, team_slot, used
 from untrusted import shown, suggest
 
@@ -93,6 +97,50 @@ def check_sensitive(ws, files, patterns):
                     hits.append(f'{f.relative_to(ws).as_posix()}:{n} looks like {kind}. Nothing sensitive lives in the workspace: '
                                 'take it out, or keep a reference to where the real thing is stored')
     return hits[:SENSITIVE_SHOWN] + ([f'... and {len(hits) - SENSITIVE_SHOWN} more lines that look sensitive'] if len(hits) > SENSITIVE_SHOWN else [])
+
+
+def loaded_at_start(ws, files):
+    """The workspace files the runtime loads at a session's start: its instruction files and what they import."""
+    return instructions.imported(ws, instructions.loaded_by_itself(ws, files)) & set(files)
+
+
+def start_hook_names(ws, files, name):
+    """True when a start hook in the workspace's own settings names the file."""
+    f = ws / '.claude' / 'settings.json'
+    try:
+        return f in files and name in json.dumps(json.loads(f.read_text(encoding='utf-8'))['hooks']['SessionStart'])
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
+def check_team_rules(ws, files):
+    if ws / TEAM_RULES not in files or ws / TEAM_RULES in loaded_at_start(ws, files) or start_hook_names(ws, files, TEAM_RULES):
+        return []
+    fix = (f'Add the line `@{TEAM_RULES}` at the end of CLAUDE.md' if ws / 'CLAUDE.md' in files else
+           f'Create CLAUDE.md with the lines `@AGENTS.md` and `@{TEAM_RULES}`')
+    return [f"the team's own rules in {TEAM_RULES} are not in force: nothing a session loads at its start brings them in. {fix}, with an "
+            "approver's yes naming CLAUDE.md, since it is a control file"]
+
+
+def check_planted(ws):
+    """What would steer a session, where workers write: one that takes it follows a worker's words as the team's."""
+    return [f'{folder}/{shown(rel)} is {instructions.STEERS}, in a folder workers write: a person reads it and removes it'
+            for folder in instructions.WORKERS_WRITE for rel in instructions.planted(ws / folder)]
+
+
+def check_excludes(ws):
+    """Whether the team's settings keep a session from loading instructions out of the folders workers write."""
+    line = f'"claudeMdExcludes": {json.dumps(instructions.SHARED_EXCLUDES)}'
+    try:
+        has = handover.value(handover.team_settings(ws), 'claudeMdExcludes')
+    except (OSError, ValueError) as e:
+        return [f'{handover.SETTINGS} cannot be read ({shown(str(e))}): no worker starts until a person fixes it, and it needs the line {line}']
+    if not set(instructions.SHARED_EXCLUDES) <= set(has):
+        return [f'a session that reads a record would load an instruction file left there: add the line {line} to {handover.SETTINGS}']
+    if 'sessions' in ws.parent.parts:
+        return [f'{ws} is under a folder named sessions, so the claudeMdExcludes line in {handover.SETTINGS} hides the workspace\'s own rules '
+                'too: move the workspace']
+    return []
 
 
 def check_journal(ws, events, rebuild):
@@ -312,19 +360,29 @@ def packages_filled(ws):
     return f.is_file() and 'is not filled in' not in f.read_text(encoding='utf-8', errors='ignore')
 
 
+def part_health(name):
+    """The scripts/health.py of an installed part, loaded, or None."""
+    import importlib.util
+    import setup
+    top = setup.installed_parts().get(name)
+    f = top / 'scripts' / 'health.py' if top else None
+    if not f or not f.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location('health_' + re.sub(r'\W', '_', name), f)
+    part = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(part)
+    return part
+
+
 def part_checks(ws):
     """(fails, warns, names) from each installed part that ships scripts/health.py. Only parts under modules/ beside
     the core at the core's version load."""
-    import importlib.util
     import setup
     fails, warns, names = [], [], []
-    for name, top in sorted(setup.installed_parts().items()):
-        f = top / 'scripts' / 'health.py'
-        if not f.is_file():
+    for name in sorted(setup.installed_parts()):
+        part = part_health(name)
+        if not part:
             continue
-        spec = importlib.util.spec_from_file_location('health_' + re.sub(r'\W', '_', name), f)
-        part = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(part)
         f2, w2 = part.check(ws)
         fails, warns, names = fails + f2, warns + w2, names + [name]
     return fails, warns, names
@@ -421,12 +479,11 @@ def check_unshared(ws):
         out.append(f"origin has no {branch} branch as this checkout last fetched it: nothing this workspace holds is shared, control "
                    'files are read from this copy, and the first push of the branch is not checked. Run sync.py to share it, or '
                    'fetch if it was shared from another machine')
-    ok, roots = common.git(ws, 'rev-list', '--max-parents=0', 'HEAD')
-    if not ok or len(roots.split()) != 1:
+    ok, root = common.git(ws, 'rev-list', '--first-parent', '--max-parents=0', 'HEAD')
+    if not ok or not root:
         return out
     import approval
     import prepush  # here, not at the top: prepush imports this file
-    root = roots.split()[0]
     try:
         said = prepush.problems(ws, root, 'HEAD')
     except Exception:
@@ -445,6 +502,10 @@ def check(ws, rebuild=False):
     fails, warns = [], []
     if not (ws / 'workspace.yaml').exists():
         return [f'no workspace.yaml in {ws}'], []
+    size = (ws / 'workspace.yaml').stat().st_size
+    if size > common.SETTINGS_CAP:
+        warns.append(f'workspace.yaml is {size} bytes, over the {common.SETTINGS_CAP} the hooks read when another folder above a '
+                     'call holds one too: its gates say nothing on that call, so a person shortens it')
     cfg = config(ws)
     storage, caps = cfg.get('storage'), cfg.get('caps') if isinstance(cfg.get('caps'), dict) else {}
     if storage not in ('files', 'git'):
@@ -465,7 +526,9 @@ def check(ws, rebuild=False):
     fails += [p for p in dict.fromkeys(hours.problem(cfg, k) for k in ('people_hours', 'agent_hours', 'release_days')) if p]
     import learning
     fails += [p for p in [learning.problem(cfg)] if p]
-    for key in ('gates', 'approvers'):
+    for key in ('gates', 'approvers', 'strong_gates'):
+        fails += [f'{key}: in workspace.yaml, entry {n}, is not filled in: a person writes it or removes the line'
+                  for n, v in common.entries(cfg, key) if not v]
         if cfg.get(key) is not None and not isinstance(cfg[key], list):
             fails.append(f'{key}: in workspace.yaml must be a list, one "- item" per line; a person fixes it')
     if (cfg.get('gates') or cfg.get('gated_commands')) and not listed(cfg, 'approvers'):
@@ -503,14 +566,20 @@ def check(ws, rebuild=False):
                          'read and the cap holds nothing; a person adds the prices')
 
     files, links = walk(ws)
-    fails += [f'{l.relative_to(ws).as_posix()} is a symbolic link. A link can point anywhere on the machine that opens it, so nothing '
-              'behind it was read. A person replaces it with the real file or folder, or removes it' for l in links]
+    fails += [f'{shown(l.relative_to(ws).as_posix())} is a symbolic link. A link can point anywhere on the machine that opens it, so nothing '
+              'behind it was read. A person replaces it with the real file or folder; only a link outside telemetry/ may just be removed' for l in links]
     events, bad = load_events(ws)
-    fails += [f'unreadable ledger line {b}' for b in bad]
-    if storage == 'files':
+    skipped = common.skipped_files(bad)
+    fails += [f'ledger file skipped: {b}. Until then other results here that read the ledger may be wrong' if b in skipped
+              else f'unreadable ledger line {b}' for b in bad]
+    # a journal with a file missing would restore an older text over a newer one
+    if storage == 'files' and not skipped:
         fails += check_journal(ws, events, rebuild)
         files = walk(ws)[0] if rebuild else files
+    files = [f for f in files if f.parent != ws / 'telemetry' / 'events' or f.is_file() and os.access(f, os.R_OK)]
 
+    warns += [f'{shown(f.relative_to(ws).as_posix())} is left from a write that was stopped: a person compares it with the file it is named for, then deletes it'
+              for f in files if re.fullmatch(r'\..+\.\d+\.tmp', f.name)]
     index = ws / 'memory.md'
     if index not in files:
         fails.append('memory.md, the index of the category indexes, is missing')
@@ -538,6 +607,9 @@ def check(ws, rebuild=False):
     (fails if storage == 'files' else warns).extend(secrets)
     warns += check_sensitive(ws, files, PERSONAL_PATTERNS)
     warns += check_stale_paths(ws, files)
+    warns += check_team_rules(ws, files)
+    fails += check_planted(ws)
+    warns += check_excludes(ws)
     if storage == 'git':
         warns += check_unshared(ws)
         warns += check_file_types(ws)
@@ -552,7 +624,12 @@ def check(ws, rebuild=False):
     fails += check_reviews(ws, events, files)
     fails += check_improvements(ws, files)
     import run
+    fails += common.unplaced((ws / 'workspace.yaml').read_text(encoding='utf-8'))
     fails += run.team_problems(cfg.get('run') if isinstance(cfg.get('run'), dict) else {})
+    try:
+        run.worker_model(cfg)
+    except run.Refused as e:
+        fails.append(str(e))
     f2, w2 = extra_checks(ws, cfg, events, files)
     f4, w4 = check_findings(ws)
     f2, w2 = f2 + f4, w2 + w4

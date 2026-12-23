@@ -2,24 +2,30 @@
 """A worker writes no outward state: it leaves its commit, proof and question as files in its own record, and the
 controller or the agent's tick does every outward act from them, deploying only while it holds the test environment's
 one lock."""
+import contextlib
+import io
 import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from random import Random
 from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import testenv  # noqa: E402,F401
 import agent  # noqa: E402
+import approval  # noqa: E402
 import claims  # noqa: E402
 import colours  # noqa: E402
 import common  # noqa: E402
+import event  # noqa: E402
 import outward  # noqa: E402
 import run  # noqa: E402
 import test_agent  # noqa: E402
@@ -54,10 +60,11 @@ def area(ws, item, text):
     (d / 'area.md').write_text(text)
 
 
-def hand(ws, item, commit=None, proof=None, ask=None):
+def hand(ws, item, commit=None, proof=None, ask=None, final=True):
     """What a worker leaves in its own record before its last word."""
     d = ws / 'sessions' / item
     d.mkdir(parents=True, exist_ok=True)
+    proof = f'{proof}Status: final\n' if proof and final else proof
     for name, text in (('report.md', commit and f'# Report: {item}\n\nCommit: {commit}\n'), ('proof.md', proof), ('ask.md', ask)):
         if text:
             (d / name).write_text(text)
@@ -149,6 +156,736 @@ class Publish(test_run.Case):
         self.assertEqual(outward.locks(self.ws), [])
 
 
+class Handed(test_run.Case):
+    """What publish does with each file a worker may have left, one at a time and together."""
+    PROOF = '**W-1: the export works**\n'
+    SHARES = 'run:\n  publish: agents/publish.sh\n'
+
+    def setUp(self):
+        super().setUp()
+        self.cmd('plan', 'W-1', 'W-2', 'W-3')
+        self.top = Path(self.tmp.name)
+        programs(self.ws, self.top)
+        self.addCleanup(shutil.rmtree, common.config_dir() / 'locks', True)
+
+    def publish(self, item='W-1', status=0):
+        """(what it printed, each slot call it made as (slot, verb, what it had printed by then))"""
+        calls, real = [], run.slot_rows
+
+        def spy(ws, slot, verb, *args):
+            calls.append((slot, verb, sys.stdout.getvalue()))
+            return real(ws, slot, verb, *args)
+        with mock.patch.object(run, 'slot_rows', spy):
+            said = self.cmd('publish', item, status=status)
+        return said, calls
+
+    def posted(self, item='W-1'):
+        return [c['text'] for c in self.slot('tracker', 'read', item)[0]['comments']]
+
+    def told(self, item='W-1'):
+        f = self.ws / 'sessions' / item / 'outward.md'
+        return f.read_text() if f.exists() else ''
+
+    def test_a_work_area_grant_makes_no_slot_call_whatever_proof_the_worker_left(self):
+        self.team(self.SHARES)
+        for item, proof, final in (('W-1', None, False), ('W-2', self.PROOF, False), ('W-3', self.PROOF, True)):
+            with self.subTest(item):
+                area(self.ws, item, f'app\n- src/{item}\n')
+                hand(self.ws, item, proof=proof, final=final)
+                said, calls = self.publish(item)
+                self.assertEqual(calls, [])
+                self.assertIn(f'{item}: claimed the work area app (src/{item})', said)
+                self.assertEqual('its proof is not posted' in said, bool(proof) and not final, said)
+                self.assertEqual('its final proof did not go out' in said, bool(proof) and final, said)
+                self.assertTrue(claims.holding(self.ws, 'area', 'app', item, [f'src/{item}']))
+
+    def test_an_area_grant_with_a_deploy_program_and_an_interim_proof_is_not_a_failure(self):
+        self.team(TEAM)
+        area(self.ws, 'W-1', 'app\n')
+        hand(self.ws, 'W-1', proof=self.PROOF, final=False)
+        self.assertEqual(self.publish()[1], [])
+        self.assertEqual(lines(self.top / 'deployed'), [])
+
+    def test_an_interim_proof_is_not_posted_and_the_output_and_the_worker_are_told_which_line_is_missing(self):
+        hand(self.ws, 'W-1', proof=self.PROOF, final=False)
+        for _ in range(2):
+            said, calls = self.publish()
+            self.assertEqual(calls, [])
+            self.assertIn('its proof is not posted', said)
+            self.assertIn('Status: final', said)
+        self.assertEqual(self.told().count('its proof is not posted'), 1)
+        self.assertIn('Status: final', self.told())
+        hand(self.ws, 'W-1', proof=self.PROOF)
+        self.publish()
+        self.assertEqual(self.posted(), [self.PROOF])
+
+    def test_it_says_what_it_posts_and_where_before_it_posts(self):
+        self.team(self.SHARES)
+        hand(self.ws, 'W-1', 'aaa1111', proof=self.PROOF)
+        (slot, verb, before), = self.publish()[1]
+        self.assertEqual((slot, verb), ('tracker', 'comment'))
+        self.assertIn('W-1: posting sessions/W-1/proof.md as a comment on the tracker item W-1', before)
+        self.assertIn('W-1: sharing aaa1111 through the publish program', before)
+        hand(self.ws, 'W-2', ask=GOOD)
+        (slot, verb, before), = self.publish('W-2')[1]
+        self.assertEqual((slot, verb), ('ask', 'ask'))
+        self.assertIn('W-2: putting the question in sessions/W-2/ask.md to a person through the ask slot', before)
+
+    def test_a_final_proof_left_with_a_new_work_area_goes_out_at_the_next_publish(self):
+        area(self.ws, 'W-1', 'app\n')
+        hand(self.ws, 'W-1', proof=self.PROOF)
+        self.assertIn('its final proof did not go out with the claim: the next hand-over or publish', self.publish()[0])
+        self.assertIn('did not go out with the claim', self.told())
+        self.assertEqual(self.posted(), [])
+        self.publish()
+        self.assertEqual(self.posted(), [self.PROOF])
+
+    def test_a_commit_left_with_a_new_work_area_is_shared_and_deployed_at_the_next_publish(self):
+        self.team(TEAM)
+        area(self.ws, 'W-1', 'app\n')
+        hand(self.ws, 'W-1', 'aaa1111')
+        self.assertIn('its commit aaa1111 did not go out with the claim', self.publish()[0])
+        self.assertEqual((lines(self.top / 'published'), lines(self.top / 'deployed')), ([], []))
+        self.assertNotIn('did not go out', self.publish()[0])
+        self.assertEqual((lines(self.top / 'published'), lines(self.top / 'deployed')), (['W-1 aaa1111'], ['W-1 aaa1111 staging']))
+
+    def second_round(self, team):
+        """Round 1 is posted. Round 2 keeps its area and is not Ready until its own proof is posted, whatever is run between."""
+        self.team(team)
+        area(self.ws, 'W-1', 'app\n')
+        self.publish()
+        hand(self.ws, 'W-1', 'aaa1111')
+        self.publish()
+        hand(self.ws, 'W-1', 'aaa1111', proof=self.PROOF)
+        self.assertIn('move it on to Ready', self.publish()[0])
+
+        def held(why):
+            said, calls = self.publish()
+            self.assertEqual(calls, [])
+            self.assertNotIn('Ready', said)
+            self.assertNotIn('proof posted', said)
+            self.assertIn(why, said)
+            self.assertTrue(claims.holding(self.ws, 'area', 'app', 'W-1', []))
+            area(self.ws, 'W-2', 'app\n')
+            self.assertIn('waits for the work area app, held by W-1', self.publish('W-2')[0])
+        held('claimed the work area app')
+        for _ in range(3):
+            held('its work area was claimed again after it was posted')
+        hand(self.ws, 'W-1', 'bbb2222')
+        for _ in range(3):
+            held('bbb2222 is the newest shared commit')
+        self.assertIn('bbb2222 is the newest shared commit', self.told())
+        self.assertEqual(lines(self.top / 'published'), ['W-1 aaa1111', 'W-1 bbb2222'])
+        hand(self.ws, 'W-1', 'bbb2222', proof='**W-1: bbb2222 works**\n')
+        self.assertIn('move it on to Ready', self.publish()[0])
+        self.assertEqual(self.posted(), [self.PROOF, '**W-1: bbb2222 works**\n'])
+        self.assertFalse(claims.holding(self.ws, 'area', 'app', 'W-1', []))
+
+    def test_a_second_round_keeps_its_area_until_its_own_proof_is_posted(self):
+        self.second_round(self.SHARES)
+
+    def test_a_second_round_with_a_deploy_program_keeps_its_area_until_its_own_proof_is_posted(self):
+        self.second_round(TEAM)
+        self.assertEqual(lines(self.top / 'deployed')[-1], 'W-1 bbb2222 staging')
+
+    def test_a_proof_already_on_the_item_is_not_posted_twice(self):
+        hand(self.ws, 'W-1', proof=self.PROOF)
+        self.publish()
+        said, calls = self.publish()
+        self.assertEqual(calls, [])
+        self.assertIn('its proof is on the item already', said)
+        self.assertNotIn('proof posted', said)
+        self.assertIn('move it on to Ready', said)
+
+    def upgraded(self, **record):
+        """The item as an earlier version left it: its proof posted, the record holding the digest of the whole file."""
+        store, _ = outward.progress(self.ws)
+        store.parent.mkdir(parents=True, exist_ok=True)
+        store.write_text(json.dumps({'W-1': {'proof': outward.digest(self.PROOF), **record}}))
+
+    def test_a_proof_an_older_version_posted_is_held_for_want_of_a_record_until_its_text_changes(self):
+        self.upgraded(commit='aaa1111', review='R-W-1')
+        for final in (False, True):
+            hand(self.ws, 'W-1', 'aaa1111', proof=self.PROOF, final=final)
+            said, calls = self.publish()
+            self.assertEqual(calls, [])
+            self.assertIn('no record says which commit it was posted for', said)
+            self.assertNotIn('Ready', said)
+        again = self.PROOF + 'Checked again at aaa1111.\n'
+        hand(self.ws, 'W-1', 'aaa1111', proof=again)
+        self.assertIn('move it on to Ready', self.publish()[0])
+        self.assertEqual(self.posted(), [again])
+
+    def test_an_item_with_no_commit_whose_proof_an_older_version_posted_goes_on(self):
+        self.upgraded()
+        hand(self.ws, 'W-1', proof=self.PROOF, final=False)
+        said, calls = self.publish()
+        self.assertEqual(calls, [])
+        self.assertIn('move it on to Ready', said)
+        self.write({'op': 'move', 'item': 'W-1', 'to': 'Ready', 'why': 'evidence is in'})
+
+    def test_a_proof_of_an_older_commit_stays_old_whatever_marks_or_blank_lines_are_added(self):
+        self.team(self.SHARES)
+        for item, final in (('W-1', True), ('W-2', False)):
+            hand(self.ws, item, 'aaa1111', proof=self.PROOF, final=final)
+            self.publish(item)
+            for text in (self.PROOF, self.PROOF + '\n', '\n' + self.PROOF + '\n\n', self.PROOF + 'Status: final\n\n'):
+                hand(self.ws, item, 'bbb2222', proof=text)
+                said, calls = self.publish(item)
+                self.assertEqual(calls, [], text)
+                self.assertNotIn('Ready', said)
+                self.assertIn('the worker adds one line above that, naming bbb2222 as checked again', said)
+            self.assertIn('naming bbb2222 as checked again', self.told(item))
+            again = self.PROOF + 'Checked again at bbb2222.\n'
+            hand(self.ws, item, 'bbb2222', proof=again)
+            self.assertIn('move it on to Ready', self.publish(item)[0])
+            self.assertEqual(self.posted(item), [self.PROOF, again] if final else [again])
+
+    def test_a_post_the_tracker_refuses_is_a_failure_and_is_tried_again(self):
+        hand(self.ws, 'W-1', proof=self.PROOF)
+        slot = self.ws / 'slots/tracker'
+        real = slot.read_text()
+        slot.write_text('#!/bin/sh\nexit 1\n')
+        self.assertIn('its proof was not posted', self.publish(status=1)[0])
+        slot.write_text(real)
+        self.publish()
+        self.assertEqual(self.posted(), [self.PROOF])
+
+    def test_a_commit_is_shared_while_the_interim_proof_beside_it_stays_in(self):
+        self.team(self.SHARES)
+        hand(self.ws, 'W-1', 'aaa1111', proof=self.PROOF, final=False)
+        said, calls = self.publish()
+        self.assertEqual((calls, lines(self.top / 'published')), ([], ['W-1 aaa1111']))
+        self.assertIn('its proof is not posted', said)
+
+    def test_a_final_proof_handed_over_with_a_commit_to_deploy_is_said_to_wait_for_the_checks_there(self):
+        self.team(TEAM)
+        hand(self.ws, 'W-1', 'aaa1111', proof=self.PROOF)
+        said, calls = self.publish()
+        self.assertEqual(calls, [])
+        self.assertIn('deployed aaa1111 to staging', said)
+        self.assertIn('its proof is not posted: aaa1111 was only just deployed', said)
+        self.assertIn('its proof is not posted: aaa1111 was only just deployed', self.told())
+        self.publish()
+        self.assertEqual(self.posted(), [self.PROOF])
+
+    def test_an_interim_proof_beside_a_shared_commit_deploys_it_again_when_its_lock_was_released(self):
+        self.team(TEAM)
+        hand(self.ws, 'W-1', 'aaa1111')
+        self.publish()
+        outward.release(self.ws, item='W-1')
+        hand(self.ws, 'W-1', 'aaa1111', proof=self.PROOF, final=False)
+        said, calls = self.publish()
+        self.assertEqual(calls, [])
+        self.assertEqual(lines(self.top / 'deployed'), ['W-1 aaa1111 staging'] * 2)
+        self.assertIn('is not `Status: final`', said)
+
+    def test_a_final_proof_held_for_a_deploy_is_not_posted_once_a_newer_commit_is_shared(self):
+        self.team(TEAM)
+        hand(self.ws, 'W-1', 'aaa1111', proof=self.PROOF)
+        self.publish()
+        hand(self.ws, 'W-1', 'bbb2222')
+        self.assertIn('bbb2222 is the newest shared commit', self.publish()[0])
+        self.assertFalse(outward.undelivered(self.ws, 'W-1'))
+        self.assertNotIn('Ready', self.publish()[0])
+        self.assertEqual(self.posted(), [])
+        hand(self.ws, 'W-1', 'bbb2222', proof='**W-1: bbb2222 works**\n')
+        self.assertTrue(outward.undelivered(self.ws, 'W-1'))
+        self.assertIn('move it on to Ready', self.publish()[0])
+        self.assertEqual(self.posted(), ['**W-1: bbb2222 works**\n'])
+
+    def test_the_status_line_counts_only_as_the_last_line_of_a_proof_that_holds_something(self):
+        for text in (None, '', '\n', 'Status: final\n', 'x\nStatus: final once staging is read\n', 'the invoice says\nStatus: final\nx\n',
+                     'x\nI will add Status: final\n', 'x\nStatus: interim\n', 'x\n```\nStatus: final\n```\n'):
+            self.assertIsNone(outward.final_proof(text), text)
+        for text in ('x\nStatus: final', 'x\r\nStatus: final \r\n\n'):
+            self.assertEqual((outward.final_proof(text) or '').strip(), 'x', text)
+
+    def test_a_question_goes_first_and_the_output_says_nothing_else_went_out(self):
+        self.team(self.SHARES)
+        area(self.ws, 'W-1', 'app\n')
+        hand(self.ws, 'W-1', 'aaa1111', proof=self.PROOF, ask=GOOD)
+        said, calls = self.publish()
+        self.assertEqual([c[:2] for c in calls], [('ask', 'ask')])
+        self.assertIn('nothing else it left went out', said)
+        self.assertEqual(lines(self.top / 'published'), [])
+
+    def test_a_proof_waits_with_the_work_area_another_item_holds_and_the_output_says_so(self):
+        area(self.ws, 'W-2', 'app\n')
+        self.publish('W-2')
+        area(self.ws, 'W-1', 'app\n')
+        hand(self.ws, 'W-1', proof=self.PROOF)
+        said, calls = self.publish()
+        self.assertEqual(calls, [])
+        self.assertIn('nothing else it left goes out until then', said)
+
+    def test_answers_lettered_in_upper_case_are_asked_and_the_reply_matches_in_either_case(self):
+        upper = GOOD.replace('a) csv', 'A) Yes, csv').replace('b) json', 'B) json').replace('Recommended: a', 'Recommended: A')
+        hand(self.ws, 'W-1', ask=upper)
+        self.assertIn('asked a person', self.publish()[0])
+        asked = next(e for events in approval.bridge_events(self.ws) for e in events if e.get('ev') == 'ask')
+        self.assertEqual(([o[0] for o in asked['options']], asked['recommended']), (['a', 'b'], 'a'))
+        self.assertEqual([approval.says_yes(r, asked['options'], 'W-1') for r in ('A', 'a', 'B', 'b')], [True, True, False, False])
+
+
+class Rounds(test_run.Case):
+    """A run's item through two rounds, every record included: it is Ready only on a proof of its newest shared commit."""
+    review_finished = test_run.Confirm.review_finished
+
+    def setUp(self):
+        super().setUp()
+        self.cmd('plan', 'W-1')
+
+    def test_two_rounds_from_publish_to_the_tracker(self):
+        self.team('owner_validation: off\ndecisions:\n  owner_validation: the owner reads each item in the tracker\n'
+                  'run:\n  publish: agents/publish.sh\n')
+        draft = Path(self.tmp.name) / 'r.md'
+        draft.write_text('Add the export\n\nCloses W-1.\n')
+        ref = self.slot('code-host', 'open-review', 'w-1-export', str(draft))[0]['review']
+        (self.ws / 'agents').mkdir(exist_ok=True)
+        (self.ws / 'agents/publish.sh').write_text(f'#!/bin/sh\necho {ref}\n')
+        (self.ws / 'agents/publish.sh').chmod(0o755)
+        self.slot('code-host', 'sim-check', ref, 'build', 'passed')
+        with contextlib.redirect_stdout(io.StringIO()):
+            event.main(['open', '--ws', str(self.ws), '--kind', 'card', '--subject', 'W-1', '--session', 'w1'])
+            (self.ws / 'sessions/W-1').mkdir(parents=True, exist_ok=True)
+            (self.ws / 'sessions/W-1/qa-report.md').write_text('## Pass 1\n\nVerdict: PASS\n')
+            event.main(['close', '--ws', str(self.ws), '--session', 'w1', '--outcome', 'done', '--goal-met', 'the CSV downloads'])
+        self.review_finished(ref)
+        state = lambda: self.slot('tracker', 'read', 'W-1')[0]['state']
+        move = lambda to, why='evidence is in', status=0: self.write({'op': 'move', 'item': 'W-1', 'to': to, 'why': why}, status=status)
+
+        def round_(commit, proof):
+            hand(self.ws, 'W-1', commit, proof=proof)
+            self.assertIn('move it on to Ready', self.cmd('publish', 'W-1'))
+            self.assertIn('every row', self.cmd('confirm', 'W-1'))
+            move('Ready')
+            move('Ready for release')
+            self.cmd('follow')
+            self.assertEqual(state(), 'ready for release')
+        move('Coding', 'dispatched')
+        area(self.ws, 'W-1', 'code\n')
+        self.cmd('publish', 'W-1')
+        round_('aaa1111', '**W-1: aaa1111 works**\n')
+
+        self.slot('tracker', 'move', 'W-1', 'in', 'progress')
+        self.cmd('publish', 'W-1')
+        hand(self.ws, 'W-1', 'bbb2222')
+        self.assertIn('bbb2222 is the newest shared commit', self.cmd('publish', 'W-1'))
+        self.assertIn('bbb2222 is the newest shared commit', self.cmd('confirm', 'W-1', status=1))
+        self.assertIn('bbb2222 is the newest shared commit', self.cmd('follow'))
+        self.assertEqual(state(), 'in progress')
+        for to in ('Ready', 'Peer review', 'Owner review', 'Ready for release'):
+            self.assertIn('bbb2222 is the newest shared commit', move(to, status=1))
+        self.assertEqual(run.Run(self.ws, 'export').phases()['W-1'], 'Ready for release')
+        move('Coding', 'po: the header is wrong')
+        self.cmd('follow')
+        self.assertEqual(state(), 'in progress')
+        round_('bbb2222', '**W-1: bbb2222 works**\n')
+        self.assertEqual(len(self.slot('tracker', 'read', 'W-1')[0]['comments']), 2)
+
+    def test_a_claim_after_the_proof_holds_no_move_and_neither_does_an_item_publish_never_shared(self):
+        self.write({'op': 'move', 'item': 'W-1', 'to': 'Ready', 'why': 'a person shared it'})
+        self.write({'op': 'move', 'item': 'W-1', 'to': 'Coding', 'why': 'po: the header is wrong'})
+        area(self.ws, 'W-1', 'code\n')
+        self.cmd('publish', 'W-1')
+        hand(self.ws, 'W-1', 'aaa1111', proof='**W-1: works**\n')
+        self.cmd('publish', 'W-1')
+        self.assertIn('claimed the work area code', self.cmd('publish', 'W-1'))
+        self.write({'op': 'move', 'item': 'W-1', 'to': 'Ready', 'why': 'evidence is in'})
+        self.assertFalse(claims.holding(self.ws, 'area', 'code', 'W-1', []))
+
+    def test_a_record_that_cannot_be_read_holds_the_move_and_says_so(self):
+        store = outward.progress(self.ws)[0]
+        store.parent.mkdir(parents=True, exist_ok=True)
+        store.write_text('not json')
+        self.assertIn('cannot be read', self.write({'op': 'move', 'item': 'W-1', 'to': 'Ready', 'why': 'evidence is in'}, status=1))
+
+
+UNREAD = 'cannot be read: a person repairs it. Removing it makes Trampo forget what every item asked, shared and posted'
+DAMAGED = {
+    'empty': '', 'not JSON': '{not json', 'nested too deep': '[' * 200000, 'a list': '[]',
+    'an entry of text': '{"W-1": "x"}', 'an entry of null': '{"W-1": null}',
+    'another item\'s entry': '{"W-2": "x"}', 'a nested proof': '{"W-1": {"commit": "aaa1111", "proof": {"p": 1}}}',
+    'proofs of text': '{"W-1": {"commit": "aaa1111", "proof": "p", "proofs": "p"}}',
+    'a commit in proofs': '{"W-1": {"commit": "aaa1111", "proof": "p", "proofs": {"p": 7}}}', 'no permission': None}
+
+
+def damage(ws, text):
+    """Put `text` in the place of the record; None leaves a record no one may read, which holds for root too as a folder."""
+    f = agent.kept(ws) / 'outward.json'
+    f.parent.mkdir(parents=True, exist_ok=True)
+    if text is not None:
+        f.write_text(text)
+        return f
+    f.unlink(missing_ok=True)
+    f.mkdir()
+    return f
+
+
+class AtReady(test_run.Case):
+    def setUp(self):
+        super().setUp()
+        self.top = Path(self.tmp.name)
+        self.team('owner_validation: off\ndecisions:\n  owner_validation: the owner reads each item in the tracker\n'
+                  'run:\n  publish: agents/publish.sh\n')
+        programs(self.ws, self.top)
+        self.cmd('plan', 'W-1')
+
+    def tracker(self):
+        return self.slot('tracker', 'read', 'W-1')[0]
+
+    def move(self, to, why='evidence is in', status=0):
+        return self.write({'op': 'move', 'item': 'W-1', 'to': to, 'why': why}, status=status)
+
+    def share(self, commit, proof=None):
+        hand(self.ws, 'W-1', commit, proof=proof)
+        return self.cmd('publish', 'W-1')
+
+    def at_ready(self):
+        self.move('Coding', 'dispatched')
+        self.share('aaa1111', '**W-1: aaa1111 works**\n')
+        self.move('Ready')
+        self.move('Ready for release')
+        self.cmd('follow')
+        self.assertEqual(self.tracker()['state'], 'ready for release')
+
+    def typed(self, said, words):
+        """Run the printed command that holds these words, as a shell would."""
+        command = next(c for c in re.findall(r'`([^`]+)`', said) if words in c)
+        r = subprocess.run(command, shell=True, capture_output=True, text=True, cwd=self.top)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+
+class ReadyThenCommit(AtReady):
+    """An item at Ready for release whose newest shared commit its posted proof does not cover is said, never moved alone."""
+    seed, orders = 199, 8
+
+    def test_every_command_says_a_commit_shared_after_the_proof_and_none_moves_the_item(self):
+        self.at_ready()
+        said = [self.share('bbb2222'), self.cmd('follow'), self.cmd('follow'), self.cmd('state'), self.cmd('state', 'W-1'),
+                self.cmd('confirm', 'W-1', status=1), self.cmd('publish', 'W-1')]
+        for text in said:
+            self.assertIn('bbb2222 is the newest shared commit', text)
+        self.assertIn('W-1: stays at ready for release: ', said[1])
+        self.assertEqual(self.tracker()['state'], 'ready for release')
+        self.assertEqual(run.Run(self.ws, 'export').phases()['W-1'], 'Ready for release')
+        self.assertEqual((lines(self.top / 'published'), len(self.tracker()['comments'])), (['W-1 aaa1111', 'W-1 bbb2222'], 1))
+
+    def test_the_printed_commands_send_the_item_back_or_post_its_new_proof(self):
+        self.at_ready()
+        self.share('bbb2222')
+        said = self.cmd('follow')
+        self.typed(said, 'Coding')
+        self.assertIn('ready for release -> in progress', self.typed(said, 'follow'))
+        self.assertNotIn('newest shared', self.cmd('follow') + self.cmd('state'))
+        hand(self.ws, 'W-1', 'bbb2222', proof='**W-1: bbb2222 works**\n')
+        self.assertIn('proof posted', self.typed(said, 'publish W-1'))
+        self.move('Ready for release')
+        self.assertIn('in progress -> ready for release', self.cmd('follow'))
+
+    def test_a_later_commit_with_its_own_posted_proof_goes_on(self):
+        self.at_ready()
+        self.assertNotIn('does not cover', self.share('bbb2222', '**W-1: bbb2222 works**\n'))
+        self.assertIn('already agrees', self.cmd('follow'))
+        self.assertNotIn('does not cover', self.cmd('state'))
+
+    def test_a_proof_posted_with_no_commit_on_record_names_the_commit_to_check(self):
+        self.at_ready()
+        store, done = outward.progress(self.ws)
+        del done['W-1']['proofs']
+        store.write_text(json.dumps(done))
+        said = self.cmd('follow')
+        self.assertIn('no record says which commit', said)
+        self.assertIn('checks aaa1111', said)
+
+    def test_an_item_with_no_posted_proof_is_left_as_before(self):
+        self.move('Ready for release', 'a person shared it')
+        self.cmd('follow')
+        self.share('bbb2222')
+        self.assertIn('already agrees', self.cmd('follow'))
+        self.assertNotIn('does not cover', self.cmd('state'))
+
+    def test_a_tracker_that_cannot_be_read_changes_nothing_and_is_said_with_the_old_proof(self):
+        self.at_ready()
+        self.share('bbb2222')
+        (self.ws / 'slots/tracker').rename(self.top / 'tracker')
+        said = self.cmd('follow')
+        (self.top / 'tracker').rename(self.ws / 'slots/tracker')
+        self.assertIn('the tracker slot did not answer', said)
+        self.assertIn('bbb2222 is the newest shared commit', said)
+        self.assertNotIn('ask a person to set it', said)
+        self.assertEqual(self.tracker()['state'], 'ready for release')
+
+    def test_a_parked_item_the_tracker_still_shows_at_ready_for_release_is_said(self):
+        self.at_ready()
+        self.move('parked', 'waits for a person')
+        self.assertIn('already agrees', self.cmd('follow'))
+        self.share('bbb2222')
+        self.assertIn('W-1: stays at ready for release: ', self.cmd('follow'))
+
+    def test_what_a_person_moved_or_released_stays(self):
+        self.at_ready()
+        self.share('bbb2222')
+        self.slot('tracker', 'move', 'W-1', 'in', 'review')
+        self.assertIn('W-1: stays at in review: ', self.cmd('follow'))
+        self.slot('tracker', 'move', 'W-1', 'done')
+        self.assertIn('already agrees', self.cmd('follow'))
+        self.assertEqual(self.tracker()['state'], 'done')
+        self.move('Released', 'a person released it')
+        self.assertNotIn('does not cover', self.cmd('follow') + self.cmd('state'))
+
+    def test_the_run_merges_no_item_on_an_old_proof(self):
+        self.at_ready()
+        self.share('bbb2222')
+        with mock.patch('slot.merge_refusal', return_value=None), mock.patch('slot.main', return_value=0) as merged:
+            self.assertIn('bbb2222 is the newest shared commit', self.cmd('merge', 'W-1', status=1))
+            self.assertFalse(merged.called)
+            self.share('bbb2222', '**W-1: bbb2222 works**\n')
+            self.cmd('merge', 'W-1')
+            self.assertTrue(merged.called)
+
+    def test_a_damaged_record_holds_the_item_in_every_command_and_names_the_file(self):
+        self.at_ready()
+        for what, text in DAMAGED.items():
+            f = damage(self.ws, text)
+            for args, status in ((('state',), 0), (('state', 'W-1'), 0), (('follow',), 0), (('merge', 'W-1'), 1), (('publish', 'W-1'), 1),
+                                 (('confirm', 'W-1'), 1)):
+                with self.subTest(what, args=args), mock.patch('slot.main', return_value=0) as merged:
+                    said = self.cmd(*args, status=status)
+                    self.assertIn(f'{f} {UNREAD}', said)
+                    self.assertNotIn('publish W-1', said)
+                    self.assertFalse(merged.called)
+            if text is not None:
+                self.assertEqual(f.read_text(), text)
+        self.assertEqual((lines(self.top / 'published'), len(self.tracker()['comments'])), (['W-1 aaa1111'], 1))
+
+    def test_an_old_proof_at_ready_is_always_said_and_no_outward_act_happens_twice(self):
+        standing = run.LADDER[run.LADDER.index('Ready'):run.LADDER.index('Merged')]
+        # the commits of the records are not under test and take most of the time
+        quick = mock.patch.object(common, 'storage_of', return_value='folder')
+        quick.start()
+        self.addCleanup(quick.stop)
+        random, old, orders = Random(self.seed), 0, self.orders
+        for n in range(orders):
+            item = self.slot('tracker', 'create', str(self.draft(n)))[0]['id']
+            self.cmd('plan', item)
+            self.write({'op': 'move', 'item': item, 'to': 'Coding', 'why': 'dispatched'})
+            shared, proofs, file, phase, trail = [], [], None, 'Coding', []
+            for step in range(12):
+                act = random.choice(('commit', 'commit', 'both', 'proof', 'publish', 'Ready for release', 'Ready for release', 'Coding', 'by hand'))
+                trail.append(act)
+                left = shared[-1] if shared else None
+                if act in ('commit', 'both'):
+                    left = f'{n:02x}{step:02x}abc'
+                    hand(self.ws, item, left)
+                if act in ('both', 'proof'):
+                    file = (f'proof {n} {step}\n', left)
+                    hand(self.ws, item, proof=file[0])
+                if act in ('commit', 'both', 'proof', 'publish'):
+                    said = self.cmd('publish', item)
+                    shared += [left] if left and left not in shared else []
+                    if file and file not in proofs and file[1] == (shared[-1] if shared else None):
+                        proofs.append(file)
+                elif act == 'by hand':
+                    self.slot('tracker', 'move', item, *random.choice(('in review', 'ready for release')).split())
+                    said = None
+                else:
+                    gap = bool(proofs and shared and proofs[-1][1] != shared[-1])
+                    refused = act != 'Coding' and gap
+                    self.write({'op': 'move', 'item': item, 'to': act, 'why': 'reopen: again'}, status=int(refused))
+                    phase, said = phase if refused else act, None
+                stale = bool(phase in standing and proofs and shared and proofs[-1][1] != shared[-1])
+                old += stale
+                before = self.slot('tracker', 'read', item)[0]['state']
+                for text in filter(None, (said, self.cmd('state', item), self.cmd('follow'))):
+                    own = '\n'.join(l for l in text.splitlines() if item in l)
+                    self.assertEqual('To send it back' in own, stale, (n, trail, own))
+                row = self.slot('tracker', 'read', item)[0]
+                self.assertTrue(not stale or row['state'] == before, (n, trail))
+                self.assertNotIn(f'{item}: {row["state"]} ->', self.cmd('follow'), (n, trail))
+                self.assertEqual(len(row.get('comments') or []), len(proofs), (n, trail))
+            sent = [l.split()[1] for l in lines(self.top / 'published') if l.split()[0] == item]
+            self.assertEqual(sent, shared, trail)
+            self.write({'op': 'move', 'item': item, 'to': 'Done', 'why': 'a person closed it'})
+        self.assertGreater(old, orders)
+
+    def draft(self, n):
+        f = self.top / 'draft.md'
+        f.write_text(f'title: Item {n}\nneeds: \n\nbody\n')
+        return f
+
+
+class ReadyWithoutProof(AtReady):
+    """An item whose proof.md holds a text that was never posted is refused at Ready, with the command that posts it."""
+    WHY = 'the present text of sessions/W-1/proof.md was never posted on the item from this copy of the workspace'
+    PROOF = '**W-1: aaa1111 works**\n'
+
+    def held(self, *ways):
+        """Every way to Ready says why and prints the command."""
+        for args, status in ways or ((('confirm', 'W-1'), 1), (('follow',), 0), (('state', 'W-1'), 0), (('merge', 'W-1'), 1)):
+            with self.subTest(args=args), mock.patch('slot.merge_refusal', return_value='not under test'):
+                said = self.cmd(*args, status=status)
+                self.assertIn(self.WHY, said)
+                self.assertRegex(said, r'`[^`]+ publish W-1` posts it, or says what it still needs')
+        for to in ('Ready', 'Ready for release'):
+            with self.subTest(to):
+                said = self.move(to, status=1)
+                self.assertIn(f'W-1 does not move to {to}: {self.WHY}', said)
+        return said
+
+    def free(self):
+        self.assertNotIn(self.WHY, self.cmd('confirm', 'W-1', status=1))
+        self.move('Ready')
+        self.move('Ready for release')
+        self.assertNotIn(self.WHY, self.cmd('state', 'W-1') + self.cmd('follow'))
+
+    def test_a_held_proof_keeps_the_item_from_ready_until_the_printed_command_posts_it(self):
+        self.move('Coding', 'dispatched')
+        hand(self.ws, 'W-1', 'aaa1111', proof=self.PROOF, final=False)
+        self.cmd('publish', 'W-1')
+        said = self.held((('confirm', 'W-1'), 1))
+        hand(self.ws, 'W-1', proof=self.PROOF)
+        self.assertIn('proof posted', self.typed(said, 'publish W-1'))
+        self.free()
+
+    def test_a_proof_nobody_published_keeps_the_item_from_ready(self):
+        for commit in (None, 'aaa1111'):
+            hand(self.ws, 'W-1', commit, proof=self.PROOF)
+            self.held((('confirm', 'W-1'), 1))
+
+    def test_a_proof_changed_at_ready_for_release_is_said_by_every_command_and_held(self):
+        self.at_ready()
+        hand(self.ws, 'W-1', proof=self.PROOF + 'And the header.\n')
+        self.assertNotIn('To send it back', self.held())
+        self.assertIn('proof posted', self.cmd('publish', 'W-1'))
+        self.free()
+
+    def test_line_ends_blank_lines_and_the_last_line_make_no_new_text(self):
+        self.at_ready()
+        f = self.ws / 'sessions/W-1/proof.md'
+        for text in (self.PROOF, f'{self.PROOF}\n\nStatus: final\n\n', f'{self.PROOF}And more.\nStatus: final\n'):
+            hand(self.ws, 'W-1', proof=text)
+            self.cmd('publish', 'W-1')
+            with self.subTest(text):
+                f.write_bytes(text.replace('\n', '\r\n').encode())
+                self.free()
+
+    def test_a_post_the_tracker_refused_is_no_post(self):
+        hand(self.ws, 'W-1', 'aaa1111', proof=self.PROOF)
+        with mock.patch.object(run, 'slot_rows', return_value=None):
+            self.assertIn('the tracker refused it', self.cmd('publish', 'W-1', status=1))
+        said = self.held((('confirm', 'W-1'), 1))
+        self.assertIn('proof posted', self.typed(said, 'publish W-1'))
+        self.free()
+
+    def test_an_item_with_no_proof_file_goes_on_whatever_else_its_record_holds(self):
+        hand(self.ws, 'W-1', '`aaa1111`')
+        self.free()
+
+    def test_a_proof_that_is_a_link_holds_the_item(self):
+        hand(self.ws, 'W-1', 'aaa1111')
+        os.symlink(self.ws / 'workspace.yaml', self.ws / 'sessions/W-1/proof.md')
+        self.assertIn('sessions/W-1/proof.md is a link', self.move('Ready', status=1))
+
+    def test_an_item_whose_own_files_cannot_be_read_is_held_and_the_others_go_on(self):
+        self.cmd('plan', 'W-1', 'W-2')
+        self.move('Ready')
+        self.write({'op': 'move', 'item': 'W-2', 'to': 'Coding', 'why': 'dispatched'})
+        d = self.ws / 'sessions/W-1'
+        d.mkdir(parents=True, exist_ok=True)
+
+        def as_folder():
+            (d / 'proof.md').mkdir()
+
+        def no_permission():
+            (d / 'proof.md').rmdir()
+            (d / 'proof.md').write_text(self.PROOF)
+            (d / 'proof.md').chmod(0)
+
+        def closed_folder():
+            d.chmod(0o600)
+        for made in (as_folder, *(() if os.geteuid() == 0 else (no_permission, closed_folder))):
+            made()
+            self.reads(d, made.__name__)
+
+    def reads(self, d, how):
+        try:
+            for args, status in ((('state',), 0), (('state', 'W-1'), 0), (('follow',), 0), (('confirm', 'W-1'), 1), (('merge', 'W-1'), 1)):
+                with self.subTest(how, args=args):
+                    if args[0] == 'merge':
+                        with mock.patch.object(run.Run, 'phases', return_value={'W-1': 'Ready for release'}), \
+                                mock.patch.object(run.Run, 'ledger', return_value={'W-1': {'review': 'R-1'}}):
+                            said = self.cmd(*args, status=status)
+                    else:
+                        said = self.cmd(*args, status=status)
+                    self.assertRegex(said, r'sessions/W-1/\S+ (is not a|cannot be|could not be)')
+                    if args == ('state',):
+                        self.assertIn('W-2: Coding', said)
+            with self.subTest(how, args='write'):
+                self.assertIn('sessions/W-1/proof.md ', self.move('Ready for release', status=1))
+        finally:
+            d.chmod(0o700)
+
+    @unittest.skipIf(os.geteuid() == 0, 'root reads every file')
+    def test_a_report_that_cannot_be_read_is_named_by_confirm(self):
+        hand(self.ws, 'W-1', 'aaa1111')
+        for name in ('report.md', 'qa-report.md'):
+            f = self.ws / 'sessions/W-1' / name
+            f.write_text('Commit: aaa1111')
+            f.chmod(0)
+            with self.subTest(name):
+                self.assertIn(f'sessions/W-1/{name} cannot be read', self.cmd('confirm', 'W-1', status=1))
+            f.chmod(0o600)
+
+    def test_a_proof_first_handed_over_with_an_older_commit_is_told_the_step_that_posts_it(self):
+        hand(self.ws, 'W-1', 'aaa1111', proof=self.PROOF)
+        with mock.patch.object(run, 'slot_rows', return_value=None):
+            self.cmd('publish', 'W-1', status=1)
+        hand(self.ws, 'W-1', 'bbb2222')
+        said = self.typed(self.held((('confirm', 'W-1'), 1)), 'publish W-1')
+        self.assertIn('writes the proof anew', said)
+        hand(self.ws, 'W-1', proof=self.PROOF + 'Checked again at bbb2222.\n')
+        self.assertIn('proof posted', self.cmd('publish', 'W-1'))
+        self.free()
+
+    def test_a_post_cut_off_after_the_tracker_took_it_is_held_and_sent_once_more(self):
+        hand(self.ws, 'W-1', 'aaa1111', proof=self.PROOF)
+        real = run.slot_rows
+
+        def cut(ws, slot, verb, *args):
+            rows = real(ws, slot, verb, *args)
+            if verb == 'comment':
+                raise KeyboardInterrupt
+            return rows
+        with mock.patch.object(run, 'slot_rows', cut), self.assertRaises(KeyboardInterrupt):
+            self.cmd('publish', 'W-1')
+        said = self.held((('confirm', 'W-1'), 1))
+        self.assertIn('proof posted', self.typed(said, 'publish W-1'))
+        self.assertEqual([c['text'] for c in self.tracker()['comments']], [self.PROOF] * 2)
+        self.free()
+
+    def test_an_upgrade_in_mid_run_leaves_a_printed_way_on(self):
+        self.move('Ready', 'an older version let it')
+        hand(self.ws, 'W-1', 'aaa1111', proof=self.PROOF, final=False)
+        store = outward.progress(self.ws)[0]
+        store.parent.mkdir(parents=True, exist_ok=True)
+        for record in ({'commit': 'aaa1111', 'review': 'R-W-1'}, {}):
+            store.write_text(json.dumps({'W-1': record}))
+            said = self.held((('confirm', 'W-1'), 1), (('follow',), 0), (('state',), 0))
+        hand(self.ws, 'W-1', proof=self.PROOF)
+        self.typed(said, 'publish W-1')
+        self.free()
+
+    def test_a_proof_an_earlier_version_posted_counts_by_the_digest_it_kept(self):
+        hand(self.ws, 'W-1', proof=self.PROOF, final=False)
+        store = outward.progress(self.ws)[0]
+        store.parent.mkdir(parents=True, exist_ok=True)
+        store.write_text(json.dumps({'W-1': {'proof': outward.digest(self.PROOF)}}))
+        self.free()
+
+
 class PublishNamesRepository(test_run.Case):
     """With more than one repository, the publish program is told the item's repository and prints <repository>#<number>."""
     SAID = 'name the repository: <repository>#<number>'
@@ -178,6 +915,7 @@ class PublishNamesRepository(test_run.Case):
         self.two()
         area(self.ws, 'W-1', 'docs\n- guides\n')
         self.prints('$4#7')
+        self.assertIn('claimed the work area docs (guides)', self.cmd('publish', 'W-1'))
         self.assertIn('docs#7', self.cmd('publish', 'W-1'))
         self.assertEqual(lines(self.top / 'published'), ['-- W-1 aaa1111 docs'])
         self.assertEqual(self.review(), 'docs#7')
@@ -186,6 +924,7 @@ class PublishNamesRepository(test_run.Case):
         self.two()
         area(self.ws, 'W-1', 'code\n')
         self.prints('7')
+        self.cmd('publish', 'W-1')
         told = f'the publish program printed 7: {self.SAID}'
         self.assertIn(told, self.cmd('publish', 'W-1', status=1))
         self.assertIn(told, (self.ws / 'sessions/W-1/outward.md').read_text())
@@ -200,6 +939,7 @@ class PublishNamesRepository(test_run.Case):
         self.prints('code#7')
         self.assertIn('names no repository', self.cmd('publish', 'W-1', status=1))
         area(self.ws, 'W-1', 'site\n')
+        self.cmd('publish', 'W-1')
         self.assertIn('site, which is not a repository the team declares', self.cmd('publish', 'W-1', status=1))
         self.assertEqual(lines(self.top / 'published'), [])
         self.assertEqual(self.review(), '')
@@ -221,8 +961,8 @@ class Card(test_agent.World):
         cfg.write_text(cfg.read_text() + TEAM)
         self.addCleanup(shutil.rmtree, common.config_dir() / 'locks', True)
 
-    def hand(self, item, commit=None, proof=None, ask=None):
-        hand(self.bot, item, commit, proof, ask)
+    def hand(self, item, commit=None, proof=None, ask=None, final=True):
+        hand(self.bot, item, commit, proof, ask, final)
         self.assertEqual(agent.main(['--ws', str(self.bot), 'handover', 'card-agent', item]), 0)
 
     def test_two_items_reaching_the_deploy_step_at_once_deploy_one_at_a_time(self):
@@ -245,6 +985,111 @@ class Card(test_agent.World):
         self.assertIn('the export works on staging', run.slot_rows(self.lead, 'tracker', 'read', first)[0]['comments'][-1]['text'])
         self.assertEqual(lines(self.top / 'deployed'), [f'{first} aaa1111 staging', f'{second} bbb2222 staging'])
         self.assertEqual([l['item'] for l in outward.locks(self.bot)], [second])
+
+    def test_an_interim_proof_is_not_posted_and_the_worker_starts_again_told_how_to_mark_it_final(self):
+        first = self.items[0]
+        proof = f'**{first}: the export works on staging**\n'
+        self.tick()
+        self.hand(first, 'aaa1111')
+        self.tick()
+        self.hand(first, 'aaa1111', proof=proof, final=False)
+        self.tick()
+        posted = lambda: [c['text'] for c in run.slot_rows(self.lead, 'tracker', 'read', first)[0]['comments'] if 'export works' in c['text']]
+        self.assertEqual((posted(), self.states()[first], self.sent().count(first)), ([], 'in progress', 3))
+        self.assertIn('Status: final', (self.bot / f'sessions/{first}/outward.md').read_text())
+        self.hand(first, 'aaa1111', proof=proof, final=False)
+        self.tick()
+        self.assertEqual((posted(), self.sent().count(first)), ([], 3))
+        self.assertTrue([n for n in run.slot_rows(self.lead, 'ask', 'sim-notes') if first in n['text'] and 'went nowhere' in n['text']])
+        self.hand(first, 'aaa1111', proof=proof)
+        self.tick()
+        self.assertEqual((posted(), self.states()[first]), ([proof], 'ready for release'))
+
+    def test_each_different_held_proof_is_told_to_a_person_once(self):
+        first = self.items[0]
+        told = lambda: [n for n in run.slot_rows(self.lead, 'ask', 'sim-notes') if first in n['text'] and 'went nowhere' in n['text']]
+        self.tick()
+        self.hand(first, 'aaa1111')
+        self.tick()
+        for n in (1, 2):
+            for _ in range(4):
+                self.hand(first, 'aaa1111', proof=f'**{first}: draft {n}**\n', final=False)
+                self.tick()
+            self.assertEqual(len(told()), n)
+
+    def refused_move(self, ticks):
+        """The proof is posted and the tracker refuses the move once: `ticks` more hand-overs finish the item, as before."""
+        first = self.items[0]
+        cfg, real = self.bot / 'agents/card-agent.yaml', agent.written
+        cfg.write_text(cfg.read_text().replace('cap: 2', 'cap: 3'))
+        posted = lambda: [c['text'] for c in run.slot_rows(self.lead, 'tracker', 'read', first)[0]['comments'] if 'works' in c['text']]
+        proof = f'**{first}: the export works**\n'
+        self.tick()
+        area(self.bot, first, 'app\n')
+        for files in ({}, {'commit': 'aaa1111'}):
+            self.hand(first, **files)
+            self.tick()
+        self.hand(first, 'aaa1111', proof=proof)
+        refuse = lambda ws, cfg, verb, *args: (None, 'the tracker refused it') if verb == 'move' else real(ws, cfg, verb, *args)
+        with mock.patch.object(agent, 'written', refuse):
+            self.tick()
+        self.assertEqual((self.states()[first], posted()), ('in progress', [proof]))
+        for _ in range(ticks):
+            self.assertEqual(self.states()[first], 'in progress')
+            self.hand(first)
+            self.tick()
+        self.assertEqual((self.states()[first], posted()), ('ready for release', [proof]))
+
+    def test_an_item_whose_move_the_tracker_refused_is_moved_at_the_next_hand_over(self):
+        cfg = self.bot / 'workspace.yaml'
+        cfg.write_text(cfg.read_text().replace('  deploy: agents/deploy.sh\n  test_env: staging\n', ''))
+        self.refused_move(1)
+
+    def test_an_item_whose_move_the_tracker_refused_is_deployed_again_and_then_moved(self):
+        self.refused_move(2)
+
+    def two_rounds(self):
+        """A person sends the item back. The tick moves it to ready again only on a proof of the newest commit."""
+        cfg = self.bot / 'agents/card-agent.yaml'
+        cfg.write_text(cfg.read_text().replace('cap: 2', 'cap: 3'))
+        first, second = self.items[:2]
+        proof = lambda commit: f'**{first}: {commit} works**\n'
+        posted = lambda: [c['text'] for c in run.slot_rows(self.lead, 'tracker', 'read', first)[0]['comments'] if 'works' in c['text']]
+        self.tick()
+        area(self.bot, first, 'app\n')
+        self.hand(first)
+        self.tick()
+        self.hand(first, 'aaa1111')
+        self.tick()
+        self.hand(first, 'aaa1111', proof=proof('aaa1111'))
+        self.tick()
+        self.assertEqual((self.states()[first], posted()), ('ready for release', [proof('aaa1111')]))
+        run.slot_rows(self.lead, 'tracker', 'move', first, 'in', 'progress')
+        self.tick()
+        self.hand(first)
+        self.tick()
+        self.assertTrue(claims.holding(self.bot, 'area', 'app', first, []))
+        for commit in ('aaa1111', 'bbb2222', 'bbb2222', 'bbb2222'):
+            self.hand(first, commit)
+            area(self.bot, second, 'app\n')
+            self.hand(second)
+            self.tick()
+            self.assertEqual((self.states()[first], posted()), ('in progress', [proof('aaa1111')]), commit)
+            self.assertTrue(claims.holding(self.bot, 'area', 'app', first, []), commit)
+        self.assertIn('bbb2222 is the newest shared commit', (self.bot / f'sessions/{first}/outward.md').read_text())
+        self.assertTrue([n for n in run.slot_rows(self.lead, 'ask', 'sim-notes') if first in n['text'] and 'went nowhere' in n['text']])
+        self.hand(first, 'bbb2222', proof=proof('bbb2222'))
+        self.tick()
+        self.assertEqual((self.states()[first], posted()), ('ready for release', [proof('aaa1111'), proof('bbb2222')]))
+        self.assertFalse(claims.holding(self.bot, 'area', 'app', first, []))
+
+    def test_two_rounds_of_an_agents_item_with_a_deploy_program(self):
+        self.two_rounds()
+
+    def test_two_rounds_of_an_agents_item_without_one(self):
+        cfg = self.bot / 'workspace.yaml'
+        cfg.write_text(cfg.read_text().replace('  deploy: agents/deploy.sh\n  test_env: staging\n', ''))
+        self.two_rounds()
 
     def raise_colour(self, item, colour):
         colours.write(self.bot, item, 'in', colour, 'person', 'r2')
@@ -364,6 +1209,9 @@ class Card(test_agent.World):
         area(self.bot, second, 'app\n- src/billing\n')
         notes = agent.tick(self.bot, 'card-agent')[1]
         self.assertIn(f'{second}: claimed the work area app (src/billing)', notes)
+        self.assertEqual(lines(self.top / 'published'), [])
+        self.hand(second, 'bbb2222')
+        self.tick()
         self.assertEqual(lines(self.top / 'published'), [f'{second} bbb2222'])
 
     def test_each_worker_starts_holding_its_own_block_of_ports_and_gives_it_up_when_its_item_leaves(self):
@@ -644,9 +1492,14 @@ class Seeds(unittest.TestCase):
                     'modules/mode-card/seeds/modes/card.md', 'docs/agents.md'):
             said = self.text(rel)
             self.assertIn('writes no outward state', said, rel)
-            for name in ('Commit:', f'sessions/<item>/{outward.PROOF}', f'sessions/<item>/{outward.ASK}',
+            for name in ('Commit:', outward.FINAL, f'sessions/<item>/{outward.PROOF}', f'sessions/<item>/{outward.ASK}',
                          f'sessions/<item>/{outward.AREA}'):
                 self.assertIn(name, said, (rel, name))
+
+    def test_the_run_mode_and_the_proof_template_name_the_line_that_makes_a_proof_final_and_no_template_starts_with_it(self):
+        for rel in ('modules/mode-run/seeds/modes/run.md', 'modules/mode-card/templates/proof.md', 'docs/wiki/Controllers-and-agents.md'):
+            self.assertIn(f'`{outward.FINAL}`', self.text(rel), rel)
+        self.assertIsNone(outward.final_proof((HERE.parent.parent / 'modules/mode-card/templates/proof.md').read_text()))
 
     def test_the_controller_and_the_tick_do_the_outward_acts_and_deploy_under_the_lock(self):
         run_mode = self.text('modules/mode-run/seeds/modes/run.md')

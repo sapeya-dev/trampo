@@ -3,7 +3,7 @@
 
   event.py open    --ws DIR --kind KIND --subject NAME [--session ID] [--source S] [--parent SID] [--note TEXT]
                    (start a ledger for this subject, or pick up the one left open, and name it for the prompt hook)
-  event.py close   --ws DIR [--session ID] (--outcome O [--goal-met HOW] [--fp F] [--prior P] | --park --cause C [--ask A]) [--note TEXT]
+  event.py close   --ws DIR [--session ID] (--outcome O [--goal-met HOW] [--fp F] [--prior P] [--refs a,b] | --park --cause C [--ask A]) [--note TEXT]
                    (end the ledger, or park it on a person with no end; safe to run twice)
   event.py emit    --ws DIR --sid SID --kind KIND --ev EV [--subject NAME] [--parent SID] [--cause TAG] [--subtag TEXT]
                    [--ask CLASS] [--ask-kind concept|access|merge|framework|process] [--by agent|review] [--source S] [--risk R] [--prior P] [--fp SYSTEM:CLASS]
@@ -25,6 +25,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import statistics
 import sys
@@ -36,9 +37,10 @@ from pathlib import Path
 import card_check
 import checks
 import common
+import hours
 import severity
 from common import append, config, identity, load_events, path_problem, session_events, state_dir, stats_lines, storage_of
-from untrusted import DATA, SID_RE, lines as file_lines, outlast_reader, shown
+from untrusted import DATA, FILE_LINE_CHARS, SID_RE, lines as file_lines, outlast_reader, shown
 
 KINDS = ('adhoc', 'card', 'triage', 'run', 'review', 'monitor')
 EVS = ('start', 'touch', 'block', 'clear', 'spawn', 'end', 'usage', 'wrong')
@@ -65,7 +67,7 @@ SOURCES = ('tracker', 'chat', 'email', 'monitoring', 'person', 'other')
 RISKS = ('low', 'medium', 'high')
 PRIORS = ('found', 'missed', 'none')
 OUTCOMES = ('done', 'parked', 'abandoned', 'no-action', 'card-raised', 'handed-off')
-EFFORTS = ('off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
+EFFORTS = ('off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'unknown')
 WHATS = ('direction', 'action')
 SEVERITIES = ('safety', 'quality', 'velocity')
 # what became of one review finding: posted by the agent, then decided by a person or left undecided when the change
@@ -170,7 +172,7 @@ def emit_problem(ws, a):
             return f'sid {a.sid} was already ended. More work on the subject opens a new ledger: event.py open'
         if a.outcome not in OUTCOMES:
             return f"an end needs --outcome, one of: {', '.join(OUTCOMES)}"
-        opened = next(e.get('kind') for e in events if e.get('ev') == 'start')
+        opened = common.ledger_kind(events)
         if opened and a.kind != opened:
             return f'sid {a.sid} was opened as a {opened} ledger and a ledger keeps its kind: end it with --kind {opened}, not {a.kind}'
         if opened == 'triage' and a.outcome in INCIDENT_CLOSES:
@@ -188,13 +190,49 @@ def emit_problem(ws, a):
     return None
 
 
+def bound_item():
+    """The item whose worker, or a helper of it, is writing, '' when none is, None when it cannot be told."""
+    import run
+    if os.environ.get(run.WORKER_ENV):
+        return os.environ[run.WORKER_ENV]
+    try:
+        here = Path(os.path.realpath(os.getcwd()))
+        trees = [(Path(os.path.realpath(folder)), str(b.get('item'))) for b in common.bindings()
+                 for folder in (str(b.get('worktree')), Path(str(b.get('workspace')), 'sessions', str(b.get('item'))))]
+        return next((item for tree, item in trees if tree in (here, *here.parents)), None if common.unread_bindings() else '')
+    except (OSError, ValueError):
+        return None
+
+
+def replies(session):
+    """(model, effort) of each reply in the session's own transcript, in order; 'unknown' where it does not say."""
+    seen = {}
+    for raw in (common.pinned_transcript(session) or '').split('\n'):
+        try:
+            e = json.loads(raw)
+        except (ValueError, RecursionError):
+            continue
+        msg = e.get('message') if isinstance(e, dict) and e.get('type') == 'assistant' and not e.get('isSidechain') else None
+        model = msg.get('model') if isinstance(msg, dict) else None
+        # the runtime's own notices stand in the transcript as replies of this model
+        if isinstance(model, str) and model != '<synthetic>':
+            seen[str(msg.get('id') or len(seen))] = (model if re.fullmatch(r'[\w.:/@\[\]-]{1,80}', model) else 'unknown',
+                                                     e.get('effort') if e.get('effort') in EFFORTS else 'unknown')
+    return list(seen.values())
+
+
 def emit(ws, a):
     why = emit_problem(ws, a)
     if why:
         sys.exit(why)
-    ev = {'kind': a.kind, 'ev': a.ev, **{k: getattr(a, k) for k in FIELDS}, 'who': identity(ws) or None}
+    ev = {'kind': a.kind, 'ev': a.ev, **{k: getattr(a, k) for k in FIELDS}, 'who': identity(ws) or None,
+          'dispatched': getattr(a, 'dispatched', None)}
     if a.goal_met:
         ev['goal_met'] = a.goal_met.strip()
+    if a.ev in ('start', 'end', 'spawn'):
+        ev.update(sitting=getattr(a, 'session', None) or common.runtime_session_id() or None, bound=bound_item())
+    if a.kind == 'run' and a.ev in ('start', 'end'):
+        ev['model'], ev['effort'] = (replies(ev['sitting']) or [('unknown', 'unknown')])[-1]
     if a.ev == 'start':
         ev.update(core_version=common.core_version(), modes_sha=modes_sha(ws))
     return append(ws, a.sid, ev)
@@ -318,7 +356,9 @@ def open_session(ws, a):
                  'working under it. Never overwrite it, or the prompt hook files this work under the other subject')
     starts = [e for e in events if e.get('ev') == 'start' and e.get('subject') == a.subject]
     last = starts[-1]['sid'] if starts else None
-    left_open = last and not any(e.get('ev') == 'end' for e in events if e.get('sid') == last)
+    # its own file holds its end, and takes its next line
+    lost = last and common.skipped_files(common.session_ledger(ws, last)[1])
+    left_open = last and not lost and not any(e.get('ev') == 'end' for e in events if e.get('sid') == last)
     if left_open:
         sid, said = last, f'resumed {last} {a.kind} (left open, nothing written)'
     else:
@@ -326,7 +366,7 @@ def open_session(ws, a):
         while (Path(ws) / 'telemetry' / 'events' / f'{sid}.jsonl').exists():
             sid += 'x'
         note = ' '.join(x for x in (f'resumes {last}' if last else '', a.note or '') if x) or None
-        emit(ws, emit_args(sid=sid, kind=a.kind, ev='start', subject=a.subject, source=a.source, parent=a.parent, note=note))
+        emit(ws, emit_args(sid=sid, kind=a.kind, ev='start', subject=a.subject, source=a.source, parent=a.parent, note=note, session=a.session))
         said = f'opened {sid} {a.kind}' + (f' (after {last})' if last else '')
     f = active_file(ws, a.session)
     f.parent.mkdir(parents=True, exist_ok=True)
@@ -622,8 +662,16 @@ def approver_of(ws, gate, key):
 def merge_yes(ws, review):
     """The newest approver's yes to merging this review request that no merge has used, or None. It carries the head commit
     the approver saw."""
-    spent = {e.get('approval') for e in load_events(ws)[0] if e.get('ev') == 'spend' and e.get('key') == review}
-    left = [e for e in approvals_of(ws, MERGE_GATE, review) if e.get('event_id') not in spent]
+    import approval
+    events, bad = load_events(ws)
+    if common.skipped_files(bad):
+        return None
+    events = [e for e in events if common.same(e.get('key'), review)]
+    ids = {e.get('approval') for e in events if e.get('ev') == 'spend'}
+    spent = {mark for e in events if e.get('ev') == 'approve' and e.get('gate') == MERGE_GATE and e.get('event_id') in ids
+             for mark in approval.marks_of(e)}
+    # a use is recorded by the line's id, so a line with none could be used again and again
+    left = [e for e in approvals_of(ws, MERGE_GATE, review) if e.get('event_id') and not approval.marks_of(e) & spent]
     return left[-1] if left else None
 
 
@@ -680,6 +728,11 @@ def qa_problem(ws, subject):
 
 
 RUNBOOK_LINE = re.compile(r'(?mi)^runbook:[ \t]*([^<\s].*)$')
+RUNBOOK_PATH = re.compile(r'(?<![\w./-])(?:sessions/[\w.-]+/)?runbooks/[\w./-]+\.md')
+RUNBOOK_LABEL = re.compile(r'(?i)[ \t>#*+`_\d.)\[\]x-]*runbooks?[*_`]*:[*_`]*')
+# a path or a link to one that ends its item, or that a remark follows
+RUNBOOK_ITEM = re.compile(r'(?:\d+[.)]\s+)?(?:\[[^\]]*\]\()?[`*<]*([\w./-]+\.\w+)[`*>)]*(?:(?P<whole>(?:\.[`*]*)?\s*$)|(?P<topic>[.:][`*]*(?:\s|$))|\s+[(\[\u2013\u2014-])')
+LIST_BULLET = re.compile(r'(?:[-*+]|\d+[.)])\s')
 
 
 def runbook_line(ws, sid):
@@ -692,23 +745,68 @@ def runbook_line(ws, sid):
         return None, None
     m = RUNBOOK_LINE.search(record.read_text(encoding='utf-8', errors='replace'))
     said = m.group(1).strip() if m else ''
-    paths = re.findall(r'(?<![\w./-])(?:sessions/[\w.-]+/)?runbooks/[\w./-]+\.md', said)
-    lost = [p for p in paths if '..' in p.split('/') or not (Path(ws) / p).is_file()]
+    paths = RUNBOOK_PATH.findall(said)
+    waiting = waiting_paths(ws, subject)
+    lost = [p for p in paths if '..' in p.split('/') or not (Path(ws) / p).is_file() and p not in waiting]
     if lost:
         return (f'the "runbook:" line of {record.relative_to(ws)} names what is not a file here: {", ".join(lost)}. Write the '
                 'fact into the runbook, or correct the line, then close'), None
-    if said.lower().rstrip('.') == 'none learned' or paths or (said and not (Path(ws) / 'runbooks').is_dir()):
+    if said.lower().rstrip('.') == 'none learned' or paths or named_runbooks(ws, subject) & {Path(p).name for p in waiting} or (said and not (Path(ws) / 'runbooks').is_dir()):
         return None, None
     return None, (f'warning: {record.relative_to(ws)} has no "runbook:" line that says where this card\'s system facts went. '
                   'Write "runbook: <paths of the runbooks changed>" or "runbook: none learned" in its close-out'
                   + ('' if (Path(ws) / 'runbooks').is_dir() else ', or "runbook: left in <where>" since there is no runbooks folder'))
 
 
+def waiting_paths(ws, item):
+    """The paths a record may name for each staged text that waits for its promotion or whose runbook is there."""
+    folder, done, out = f'sessions/{item}/runbooks/', {e.get('note') for e in load_events(ws)[0]}, set()
+    for name, text, _ in staged(ws, item):
+        dest, base = runbook_path(staged_home(name, text)), Path(name).name
+        if (text or '').strip() and (f'{PROMOTION}{folder}{name} {sha(text)}' not in done or (Path(ws) / dest).is_file()):
+            out |= {dest, f'runbooks/{base}', folder + base, f'{folder}systems/{base}'}
+    return out
+
+
+def named_runbooks(ws, item):
+    """The file names listed in the "runbook:" entries of the item's record; a remark ends its own bullet, other words the list."""
+    record = Path(ws) / 'sessions' / item / 'session.md'
+    try:
+        text = record.read_text(encoding='utf-8', errors='replace') if record.is_file() else ''
+    except OSError:
+        text = ''
+    names, listing, remark, key = set(), False, None, -1
+    for line in text.splitlines():
+        label = RUNBOOK_LABEL.match(line)
+        indent = len(line) - len(line.lstrip(' \t>'))
+        if not label and remark is not None and indent > remark and line[indent:]:
+            continue
+        # a wrapped remark may put a path first on its line, and a bullet beside a bulleted key may be another topic
+        key = key if not label else indent if LIST_BULLET.match(line, indent) else -1
+        listing = bool(label or line[indent:] and (listing or indent == remark and LIST_BULLET.match(line, indent)))
+        listed, remark = False, None
+        for part in re.split(r'[,;]|(?:^|\s)and\s', line[label.end() if label else 0:]) if listing else ():
+            part = part.lstrip(' \t>*+`<-')
+            found = RUNBOOK_ITEM.match(part)
+            if found and found['topic'] and not label and indent <= key:
+                found = None
+            listed = listed or bool(found)
+            path = found and Path(found[1])
+            if path and path.parent.name in ('', 'runbooks', 'systems') and ('sessions' not in path.parts or f'sessions/{item}/' in path.as_posix()):
+                names.add(path.name)
+            if part and not (found and found['whole'] is not None):
+                listing, remark = False, indent if listed and indent > key else None
+                break
+    return names
+
+
 SYSTEM_FILE = re.compile(r'(?!(?i:readme)\.md\Z)\w[\w.-]*\.md')
 FLOW_FILE = re.compile(r'\w[\w.-]{0,79}\.md')
+STAGED_FOLDERS = {'flows': (FLOW_FILE, 'is not a flow file name'), 'systems': (SYSTEM_FILE, 'is neither a system file nor the flows folder')}
 SAFE_ITEM = re.compile(r'[\w.-]+')
 # a staged runbook fact file: anything bigger is not a card's notes
 STAGED_MAX = 64 * 1024
+NOT_TEXT = 'is not plain text: save it as UTF-8 with no NUL byte'
 
 
 def card_sid(ws, item, events=None):
@@ -732,16 +830,15 @@ def staged_file(dfd, name):
         raw = os.read(fd, STAGED_MAX + 1)
         if len(raw) > STAGED_MAX:
             return None, f'is larger than {STAGED_MAX} bytes'
-        return raw.decode('utf-8', errors='replace'), None
+        return (None, NOT_TEXT) if b'\0' in raw else (raw.decode('utf-8'), None)
+    except UnicodeDecodeError:
+        return None, NOT_TEXT
     finally:
         os.close(fd)
 
 
 def staged(ws, item):
-    """(name, text, why) for each entry of sessions/<item>/runbooks/ and of its flows/ folder, the latter named
-    flows/<flow>.md. Every folder and file is opened without following a link and checked on the open descriptor, so a
-    still-running worker cannot swap in a file from outside between check and read: a link, a hard link, anything but a
-    regular file, or one over STAGED_MAX is refused and never read."""
+    """(name, text, why) of each staged entry, read on its open descriptor: a worker still running may swap in a link."""
     if not item or '/' in item or item in ('.', '..'):
         return []
     folder = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -757,31 +854,67 @@ def staged(ws, item):
     out = []
     try:
         for name in sorted(os.listdir(fds[-1])):
-            if name == 'flows':
-                out += staged_flows(fds[-1])
+            if name in STAGED_FOLDERS:
+                out += staged_folder(fds[-1], name)
             elif not SYSTEM_FILE.fullmatch(name):
-                out.append((name, None, 'is neither a system file nor the flows folder'))
+                out.append((name, None, STAGED_FOLDERS['systems'][1]))
             else:
                 out.append((name, *staged_file(fds[-1], name)))
     finally:
         for fd in fds:
             os.close(fd)
-    return out
+    places = f': a system is staged as sessions/{item}/runbooks/<system>.md and a flow as sessions/{item}/runbooks/flows/<flow>.md'
+    return [(name, text, why + places if why in [said for _, said in STAGED_FOLDERS.values()] else why) for name, text, why in out]
 
 
-def staged_flows(parent):
+def staged_folder(parent, folder):
+    pattern, said = STAGED_FOLDERS[folder]
     try:
-        dfd = os.open('flows', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        dfd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
     except OSError:
-        return [('flows', None, 'is a link or not a folder, and only a folder the card wrote is promoted')]
+        return [(folder, None, 'is a link or not a folder, and only a folder the card wrote is promoted')]
     try:
-        return [(f'flows/{n}', *((None, 'is not a flow file name') if not FLOW_FILE.fullmatch(n) else staged_file(dfd, n)))
-                for n in sorted(os.listdir(dfd))]
+        return [(f'{folder}/{n}', *(staged_file(dfd, n) if pattern.fullmatch(n) else (None, said))) for n in sorted(os.listdir(dfd))]
     finally:
         os.close(dfd)
 
 
 FRONT_MATTER = re.compile(r'\A\s*---\n.*?\n---[ \t]*(?:\n|\Z)', re.S)
+OPEN_FRONT = re.compile(r'\A\s*---\n(?:status|basis)[ \t]*:')
+SYSTEM_BASIS = re.compile(r'(?m)^basis[ \t]*:')
+FLOW_STATUS = re.compile(r'(?m)^status[ \t]*:[ \t]*(?:not-yet-replayed|verified)\b')
+
+
+def front_matter(text):
+    found = FRONT_MATTER.match(text or '')
+    return found[0] if found else ''
+
+
+def staged_home(name, text):
+    """The staged name this file belongs under: a flow lies in flows/, or has a flow's status and numbered steps."""
+    folder, base = os.path.split(name)
+    front = front_matter(text)
+    flow = FLOW_STATUS.search(front) and not SYSTEM_BASIS.search(front) and re.search(r'(?m)^### +\d+\.', text)
+    return f'flows/{base}' if folder == 'flows' or flow and FLOW_FILE.fullmatch(base) else base
+
+
+def placing_step(item, name, home, named, taken, settled):
+    """(what to do before this staged file is promoted, the same with no path for a notice), or None."""
+    folder = f'sessions/{item}/runbooks/'
+    if home != name and home in taken - settled:
+        return f'waits for {folder}{home}, staged for the same runbook: settle that one first', 'wait for the other file staged under this name'
+    line, short = ('', '') if named else (f'write "runbook: {folder}{home}" in sessions/{item}/session.md', 'name it on the "runbook:" line of the item\'s record')
+    if home == name:
+        return line and (f'is not named in the item\'s record, so it may be a note: for a new system\'s runbook, {line}; a flow goes in {folder}flows/',
+                         f'if it is a runbook and not a note, {short}') or None
+    clear = f'delete {folder}{home}, whose text is in the runbook, then ' if home in settled else ''
+    return (f'is staged in the wrong place: {clear}move it to {folder}{home}' + (f' and {line}' if line else ''),
+            ('delete the promoted file of this name, then ' if clear else '')
+            + f'move it to {"the flows folder of the" if "/" in home else "the top of the"} item\'s staged runbooks' + (f' and {short}' if line else ''))
+
+
+def runbook_path(home):
+    return f'runbooks/{"" if home.startswith("flows/") else "systems/"}{home}'
 
 
 def new_runbook(name, item, day, text):
@@ -791,26 +924,91 @@ def new_runbook(name, item, day, text):
             f'\n## From {item} ({day})\n\n{text.strip()}\n')
 
 
+PROMOTION = 'runbook promotion: '
+PROMOTED_FROM = re.compile(PROMOTION + r'(sessions/(?!\.+/)[\w.-]+/runbooks/(?:flows/)?\w[\w.-]*\.md) [0-9a-f]{64}')
+PROMOTED_FILE = re.compile(r'runbooks/(?:systems|flows)/\w[\w.-]*\.md')
 STEERS = re.compile(r'(?mi)^[\s>*`-]*(?:#+\s*production\s+watch\b|(?:run|timeout|action|security|query|threshold)\s*:)')
 
 
+def flow_problems(name, text):
+    """What the runbooks health check fails in this flow; a missing part or a broken check holds nothing back."""
+    try:
+        import doctor
+        part = doctor.part_health('runbooks')
+        return [said for level, said in part.file_problems(name, text) if level == 'FAIL'] if part else []
+    except (Exception, SystemExit) as e:
+        print(f'{name} was not checked: the runbooks health check did not run ({shown(e)})', file=sys.stderr)
+        return []
+
+
+# file names of 255 characters give an entry below MISSING_ENTRY; the entries, the words around them and the notice fit in one
+# line of `questions`, which is cut at 2,000 characters
+MISSING_NAMED, MISSING_ENTRY, MISSING_ROOM = 5, 900, 1500
+
+
+def tell_missing(ws):
+    """Tell a person of each promotion that what follows for its runbook, the next line or the disk, started without: one
+    notice a day at most, since a worker can write false lines, and what it does not name waits for a later day. Refusals held
+    outside people hours go out here too."""
+    from agent import Damaged, release_held
+    try:
+        # no agent ticks under this name, and a refusal of a closed card never comes again
+        release_held(ws, 'runbooks', time.time())
+    except (Exception, Damaged):  # a damaged record must not stop a promotion with nothing to tell
+        pass
+    day = f'runbook missing: {datetime.fromtimestamp(time.time(), timezone.utc):%Y-%m-%d}'
+    told = told_before(ws)[1]
+    if not isinstance(told, dict) or day in told or not hours.open_now(ws, 'people_hours'):
+        return []
+    events, bad = load_events(ws)
+    paths, missing = {}, {}
+    for e in events if not common.skipped_files(bad) else ():
+        if e.get('ev') in ('write', 'remove') and PROMOTED_FILE.fullmatch(str(e.get('path'))):
+            paths.setdefault(e['path'], []).append(e)
+    for rel, lines in paths.items():
+        now = common.read_record(Path(ws) / rel, 1 << 24)
+        disk = sha(now and newlines(now)) if now is not None or not os.path.lexists(Path(ws) / rel) else None
+        for e, after in zip(lines, [*lines[1:], None]):
+            at, source, key = epoch(e.get('ts')), PROMOTED_FROM.fullmatch(str(e.get('note'))), f'runbook missing: {rel} {e.get("note")}'
+            # with no next line, a promotion this young may still be moving its text into place
+            if source and key not in told and at is not None and (
+                    after.get('prev_sha') if after else disk if at < time.time() - 60 else None) == e.get('prev_sha', ''):
+                entry = f'{rel} lacks the text promoted from {source[1]} at {e["ts"]}'
+                missing.update({key: (rel, entry)} if len(entry) < MISSING_ENTRY else {})
+    if not missing:
+        return []
+    count, named = len(missing), list(missing)[:MISSING_NAMED]
+    while sum(len(missing[k][1]) for k in named) > MISSING_ROOM:
+        named.pop()
+    first = re.sub('[^a-zA-Z0-9_-]', '-', Path(missing[named[0]][0]).stem)[:40]
+    text = (f'{missing[named[0]][1]}: a person removed it, or it never arrived. If it never arrived, read that file and add by hand what is missing' if count == 1 else
+            f'{count} promoted texts are not in their runbooks: a person removed them, or they never arrived. If they never arrived, read the staged files and '
+            f'add by hand what is missing: {"; ".join(missing[k][1] for k in named)}' + (f' and {count - len(named)} more, named on a later day' if count > len(named) else ''))
+    short = (f'the runbook {first} lacks a promoted text: a person removed it, or it never arrived. "questions runbooks" names the staged file.' if count == 1 else
+             f'{count} promoted texts are not in their runbooks, the first in {first}: a person removed them, or they never arrived. "questions runbooks" names the staged files.')
+    return [text] if told_once(ws, day, short, text, named) else []
+
+
 def promote_runbooks(ws, item):
-    """Promote what a card staged in sessions/<item>/runbooks/ from outside the worker's sandbox and only once the card's
-    session has ended, once per content, as a journal write in the ledger: a system file is appended under a dated heading,
-    or created when the system has no runbook; a flow under flows/ is created when it has none and never touched when it
-    has. The promoter writes a new file's front matter. (promoted paths, refusals)"""
-    ws, promoted, refused = Path(ws), [], []
+    """(promoted paths, {path: note}, refusals) once the card's session ended; docs/agents.md says what is taken and refused."""
+    ws, promoted, notes, refused = Path(ws), [], {}, tell_missing(ws)
     events = load_events(ws)[0]
     sid = card_sid(ws, item, events)
     if not any(e.get('ev') == 'end' and e.get('sid') == sid for e in events):
-        return promoted, refused
+        return promoted, notes, refused
     done = {e.get('note') for e in events if e.get('ev') == 'write'}
     day = datetime.now(timezone.utc).strftime('%Y-%m-%d')
-    for name, text, why in staged(ws, item):
+    # a misplaced file comes last: the step it is given depends on what was just promoted
+    files = sorted(staged(ws, item), key=lambda f: staged_home(*f[:2]) != f[0])
+    named, taken, settled = named_runbooks(ws, item), {f[0] for f in files}, set()
+    for name, text, why in files:
         rel = f'sessions/{item}/runbooks/{name}'
-        dest = f'runbooks/{"" if name.startswith("flows/") else "systems/"}{name}'
+        home = staged_home(name, text)
+        flow = home.startswith('flows/')
+        dest = runbook_path(home)
         target = ws / dest
-        if text is not None and (not text.strip() or f'runbook promotion: {rel} {sha(text)}' in done):
+        if text is not None and f'{PROMOTION}{rel} {sha(text)}' in done:
+            settled.add(name)
             continue
         # a worker may have read untrusted item text: what it stages may add facts, never steer how a runbook is trusted,
         # so its own front matter is dropped and the promoter writes the one a new file gets
@@ -818,59 +1016,148 @@ def promote_runbooks(ws, item):
         dropped = body is not None and body != text
         why = why or (None if text is None or not STEERS.search(text) else
                       'holds a production watch heading or a run, timeout, action, security, query or threshold line, which only a person writes')
-        why = why or (f'names {dest}, which exists, and a promotion never changes a flow' if name.startswith('flows/') and os.path.lexists(target) else
+        why = why or (f'names {dest}, which exists, and a promotion never changes a flow' if flow and os.path.lexists(target) else
                       'comes from an item name that cannot head a runbook' if not os.path.lexists(target) and not SAFE_ITEM.fullmatch(item) else None)
+        why = why or ('holds no text to promote: write the runbook in it, or delete it' if not body.strip() else
+                      'has front matter with no closing --- line: add it' if OPEN_FRONT.match(body) else None)
         try:
-            if not why and not body.strip():
-                continue
-            old = target.read_text(encoding='utf-8') if os.path.lexists(target) else None
+            old = target.read_text(encoding='utf-8') if not why and os.path.lexists(target) else None
         except UnicodeDecodeError:
-            old, why = None, why or 'is not valid UTF-8, which a promotion never rewrites'
+            old, why = None, 'is not valid UTF-8, which a promotion never rewrites'
         except OSError:
             break
+        failed, step = [], None
         try:
             if why is None:
-                new = (old.rstrip('\n') + f'\n\n## From {item} ({day})\n\n{body.strip()}\n') if old is not None else new_runbook(name, item, day, body)
+                new = (old.rstrip('\n') + f'\n\n## From {item} ({day})\n\n{body.strip()}\n') if old is not None else new_runbook(home, item, day, body)
                 if checks.watch_parts(new) != checks.watch_parts(old or ''):
                     why = 'would change the runbook\'s production watch entries, which only a person writes'
+                elif flow:
+                    failed = flow_problems(home, new)
+                    why = shown(f'fails the runbooks health check: {"; ".join(failed)}', FILE_LINE_CHARS) if failed else None
         except OSError:
             break
+        if why is None:
+            known = flow or old is not None or SYSTEM_BASIS.search(front_matter(text)) or Path(name).name in named
+            step = placing_step(item, name, home, known, taken, settled)
+            why = step and step[0]
+            taken.add(home)
         if why:
             refused.append(f'{rel} {why}')
-            reason = ('its flow already has a runbook, which a promotion never changes' if 'which exists' in why else
+            # the check's message quotes what a worker wrote, and the notice reaches a channel
+            stem = re.sub(r'[^a-zA-Z0-9_-]', '-', Path(name).stem)[:40]
+            reason = (f'its flow {stem} fails the runbooks health check' if failed else
+                      f'{stem} needs a step: {step[1]}' if step else
+                      f'{stem} {why}' if why == NOT_TEXT or why.startswith(('holds no text', 'has front matter')) else
+                      f'{stem} is not in a folder or under a name a runbook is staged in' if ': a system is staged as' in why else
+                      'its flow already has a runbook, which a promotion never changes' if 'which exists' in why else
                       'it would change what a check runs or alerts on, which only a person writes' if 'only a person writes' in why else
                       'the runbook is not valid UTF-8, and a promotion never rewrites what it cannot read' if 'UTF-8' in why else
                       'the staged file could not be used safely')
             told_once(ws, f'runbook refusal: {rel} {why}', f'{item}: a runbook fact was not promoted, as {reason}. '
-                      'It stays staged for a person to judge.', f'{rel} {why}')
+                      'It stays staged for a person to judge: "questions runbooks" shows the full text.', f'{rel} {why}')
             continue
         try:
-            journal_write(ws, sid, dest, new, extra={'note': f'runbook promotion: {rel} {sha(text)}', 'subject': item})
+            journal_write(ws, sid, dest, new, extra={'note': f'{PROMOTION}{rel} {sha(text)}', 'subject': item})
         except OSError:
             # a worker's own close runs in its sandbox, where the runbooks are not writable: the tick or the controller promotes
             break
-        promoted.append(dest + (' (staged front matter dropped: the promoter writes its own)' if dropped else ''))
-    return promoted, refused
+        promoted.append(dest)
+        settled.add(name)
+        if dropped:
+            notes[dest] = 'staged front matter dropped: the promoter writes its own'
+    return promoted, notes, refused
 
 
-def told_once(ws, key, text, research=''):
-    """Tell a person through the ask slot, once per key, from where agents keep their state so no worker can silence it. A
-    store that cannot be read tells again rather than stay silent; a worker's own close cannot write there, and leaves the
-    telling to the tick or the controller."""
-    from agent import kept, notify
+def promotions_said(promoted, notes):
+    return [f'promoted {p}' + (f' ({notes[p]})' if p in notes else '') for p in promoted]
+
+
+def newlines(text):
+    return text.replace('\r\n', '\n').replace('\r', '\n')
+
+
+def unshared_promotions(ws):
+    """({path: ledger files} for runbooks only promotions changed since HEAD, {path: (why, text id)} for the rest)."""
+    ws, writes, ours, held = Path(ws), {}, {}, {}
+    if storage_of(ws) != 'git':
+        return ours, held
+    for e in load_events(ws)[0]:
+        if e.get('ev') == 'write' and str(e.get('note')).startswith(PROMOTION) and PROMOTED_FILE.fullmatch(str(e.get('path'))):
+            made = writes.setdefault(e['path'], [])
+            made += [e] if all(isinstance(e.get(k), str) for k in ('ts', 'text', 'prev_sha')) else []
+    tracked, changed = (common.git(ws, *args, '-z', 'HEAD', '--', 'runbooks')
+                        for args in (('ls-tree', '-r', '--name-only'), ('diff', '--relative', '--name-only')))
+    in_head = set(tracked[1].split('\0'))
+    clean = in_head - set(changed[1].split('\0')) if changed[0] else set()
+    for rel, made in writes.items():
+        if rel in clean or not os.path.lexists(ws / rel):
+            continue
+        why, ledgers = path_problem(ws, rel) and 'it is or passes through a link', set()
+        if not why:
+            why, ledgers = promoted_whole(ws, rel, made, rel in in_head)
+        if not why and rel not in in_head and common.git(ws, 'check-ignore', '-q', '--', rel)[0]:
+            why = 'git ignores it'
+        if why:
+            held[rel] = why, sha(made[-1]['text']) if made else ''
+        elif ledgers:
+            ours[rel] = ledgers
+    return ours, held
+
+
+def promoted_whole(ws, rel, made, in_head):
+    """(why disk is not HEAD plus promotions alone, their ledgers); (None, empty) when there is nothing to commit."""
+    import subprocess
+    import prepush
+    try:
+        now = sha(newlines((ws / rel).read_text(encoding='utf-8')))
+        before = sha(newlines(prepush.at(ws, 'HEAD', f'./{rel}')) if in_head else None)
+    except (OSError, UnicodeDecodeError, subprocess.SubprocessError):
+        return 'it could not be read', set()
+    steps, ledgers = {sha(newlines(e['text'])): e for e in made}, set()
+    if now == before:
+        return None, ledgers
+    while now != before and now in steps:
+        step = steps.pop(now)
+        now = step['prev_sha']
+        ledgers.add(ws / 'telemetry' / 'events' / f'{step["sid"]}.jsonl')
+    if now == before:
+        return None, ledgers
+    committed = common.git(ws, 'log', '-1', '--format=%ct', '--', rel)[1]
+    # a promotion already in git leaves only a person's own edit here
+    if in_head and made and (sha(newlines(made[-1]['text'])) == before or int(committed or 0) > (epoch(made[-1]['ts']) or 0)):
+        return None, set()
+    return 'it holds text no promotion wrote', set()
+
+
+def told_before(ws):
+    """(the file that keeps what a person was told, what it holds: a table of keys, unless it is damaged)."""
+    from agent import kept
     f = kept(ws) / 'runbook-refusals.json'
     try:
         told = json.loads(f.read_text(encoding='utf-8'))
     except (OSError, ValueError):
         told = {}
+    return f, told
+
+
+def told_once(ws, key, text, research='', also=()):
+    """Tell a person through the ask slot, once per key, from where agents keep their state so no worker can silence it. A
+    store that cannot be read tells again rather than stay silent; a worker's own close cannot write there, and leaves the
+    telling to the tick or the controller. `also` are the keys of what the text names: a slot that fails leaves them untold, and
+    counts the key alone, so a day's notice is not tried again that day."""
+    from agent import notify
+    f, told = told_before(ws)
     if not isinstance(told, dict) or key in told:
         return
     try:
         sent = notify(ws, 'runbooks', text, research)
     except OSError:
         return
-    if sent:
-        f.write_text(json.dumps({**told, key: stamp()}), encoding='utf-8')
+    sent = sent or not (Path(ws) / 'slots' / 'ask').is_file()
+    if sent or also:
+        f.write_text(json.dumps({**told, **dict.fromkeys([key, *(also if sent else ())], stamp())}), encoding='utf-8')
+    return True
 
 
 def close_session(ws, a):
@@ -879,6 +1166,10 @@ def close_session(ws, a):
         return ('nothing to close: this assistant session files under no open ledger. Either it was closed already, or it never '
                 'opened one: ask the person once whether to backfill it (event.py open --note backfilled)')
     sid, kind = now[0], now[1] or 'adhoc'
+    if a.refs and (a.park or kind != 'review'):
+        sys.exit(f'nothing was closed: --refs names what a review read, so it goes on the end of a review session, and {sid} is '
+                 f'{"parked, not ended" if kind == "review" else "a " + kind + " ledger"}. A review by a helper is one line in the '
+                 'ledger of the session that started it: event.py emit --ev spawn --kind review --worker <id> --outcome done --refs <review>,<head>')
     left = untagged(session_events(ws, sid))
     tags = f' {left} untagged touches: tag each prompt that changed the work (emit --ev touch --cause <cause> --by agent).' if left else ''
     if a.park:
@@ -891,11 +1182,12 @@ def close_session(ws, a):
         why, warn = runbook_line(ws, sid)
     if why:
         sys.exit(why)
-    emit(ws, emit_args(sid=sid, kind=kind, ev='end', outcome=a.outcome, goal_met=a.goal_met, fp=a.fp, prior=a.prior, note=a.note))
+    emit(ws, emit_args(sid=sid, kind=kind, ev='end', outcome=a.outcome, goal_met=a.goal_met, fp=a.fp, prior=a.prior, note=a.note,
+                       refs=a.refs, session=a.session))
     active_file(ws, a.session).unlink(missing_ok=True)
-    promoted, refused = promote_runbooks(ws, subject) if card_done else ([], [])
+    promoted, notes, refused = promote_runbooks(ws, subject) if card_done else ([], {}, [])
     flag = qa_flag(ws, subject) if card_done else None
-    said = [f'promoted {p}' for p in promoted] + [f'not promoted: {r}' for r in refused] + ([warn] if warn else []) + ([flag] if flag else [])
+    said = promotions_said(promoted, notes) + [f'not promoted: {r}' for r in refused] + ([warn] if warn else []) + ([flag] if flag else [])
     return f'closed {sid} ({a.outcome}).{tags}' + ''.join(f'\n{s}' for s in said)
 
 
@@ -987,7 +1279,8 @@ def green_line(events, since=None, until=None):
     passing = sum(all(u.get(c) is True for c in ('tests', 'review', 'proof')) for _, u in ready.values())
     failed = Counter(c for _, u in raised.values() for c in str(u.get('failed') or '').split(','))
     order = sorted(signed.values(), key=lambda eu: eu[0].get('ts', ''))
-    hours = [(epoch(e.get('ts')) - epoch(ready[e['refs'][0]][0].get('ts'))) / 3600 for e, _ in order if e['refs'][0] in ready]
+    spans = [(epoch(ready[e['refs'][0]][0].get('ts')), epoch(e.get('ts'))) for e, _ in order if e['refs'][0] in ready]
+    hours = [(end - start) / 3600 for start, end in spans if None not in (start, end)]
     items = set(taken)
     cost = Counter()
     for e in events:
@@ -1010,6 +1303,7 @@ def green_line(events, since=None, until=None):
 
 FINDINGS = Path('memory') / 'review' / 'findings.md'
 TICK_CATEGORY = 'verification'
+LABELS_SHOWN, LABEL_CHARS = 12, 60
 
 
 def measured(e):
@@ -1049,25 +1343,40 @@ def pushes(moves):
 
 
 def escapes(ws, items):
-    """(Counter of class, how many had no known severity) of the rows of memory/review/findings.md on these items that the
+    """([(label, family, item)], how many had no known severity) of the rows of memory/review/findings.md on these items that the
     self review did not catch and whose severity ranks critical or high. A severity the scale does not know ranks critical."""
     import review_check
     f = Path(ws) / FINDINGS
-    lines = f.read_text(encoding='utf-8').splitlines() if f.is_file() else []
+    lines = f.read_text(encoding='utf-8', errors='replace').splitlines() if f.is_file() else []
     cells = [[c.strip() for c in l.strip().strip('|').split('|')] for l in lines if l.startswith('|')]
     head = next((c for c in cells if 'Class' in c), None)
     if not head:
-        return Counter(), 0
-    table, got, unknown = severity.table(ws, review_check.CODE), Counter(), 0
+        return [], 0
+    table, got, unknown = severity.table(ws, review_check.CODE), [], 0
     for row in cells[cells.index(head) + 1:]:
         r = dict(zip(head, row))
         if r.get('Item') not in items or not r.get('Caught by the self review', '').casefold().startswith('no'):
             continue
         unranked = set()
         if severity.rank(r.get('Severity', ''), table, unranked) < 2:
-            got[r.get('Class') or 'no class'] += 1
+            got.append((shown(r.get('Class', ''), LABEL_CHARS) or 'no class', review_check.family_of(r.get('Family')), r['Item']))
             unknown += bool(unranked)
     return got, unknown
+
+
+def labels_text(labels):
+    """The labels behind a family's number, the most common first."""
+    more = f' and {len(labels) - LABELS_SHOWN} more' if len(labels) > LABELS_SHOWN else ''
+    return ', '.join(f'{c} {k}' for c, k in sorted(labels.items(), key=lambda l: (-l[1], l[0]))[:LABELS_SHOWN]) + more
+
+
+def by_family(got):
+    """The findings of escapes, each counted once: under its family when that is on two or more items, else by its label."""
+    count = Counter(family for _, family, _ in got)
+    items = {f: len({i for _, family, i in got if family == f}) for f in count if f not in (None, 'other')}
+    back = sorted((f for f in items if items[f] > 1), key=lambda f: (-count[f], f))
+    return ', '.join([f'{f} {count[f]} on {items[f]} items [{labels_text(Counter(c for c, g, _ in got if g == f))}]' for f in back]
+                     + [f'{c} {n}' for c, n in sorted(Counter(c for c, f, _ in got if f not in back).items())])
 
 
 def review_rounds(ws, since=None, until=None):
@@ -1092,11 +1401,10 @@ def review_line(ws, since=None, until=None):
     if not rounds:
         return 'review: none in this window' + left
     got, unknown = escapes(ws, rounds)
-    by_class = ', '.join(f'{c} {n}' for c, n in sorted(got.items()))
     note = f'; {unknown} with no known severity, counted as important' if unknown else ''
     return (f'review: items {len(rounds)}, rounds after the first push median {statistics.median(rounds.values()):g}, '
-            f'most {max(rounds.values())}, important findings past the self review {sum(got.values())}'
-            + (f' ({by_class}{note})' if got else '') + left)
+            f'most {max(rounds.values())}, important findings past the self review {len(got)}'
+            + (f' ({by_family(got)}{note})' if got else '') + left)
 
 
 PRECISE = ('fixed', 'accepted', 'accepted-risk')
@@ -1125,7 +1433,7 @@ def settled(events):
             out.append(e)
         elif e is first[k]:
             tag = tags.get(k) or last[k].get('gap')
-            out.append({**last[k], 'ts': first[k].get('ts'), 'gap': tag if last[k]['verdict'] in PRECISE and tag in GAPS else None})
+            out.append({**last[k], 'ts': first[k].get('ts', ''), 'gap': tag if last[k]['verdict'] in PRECISE and tag in GAPS else None})
     return out
 
 
@@ -1263,7 +1571,8 @@ def report(ws, since=None, until=None):
     for e in events:
         if e.get('sid') not in label_checks:
             by_sid.setdefault(e.get('sid'), []).append(e)
-    kind_of = {sid: next((e['kind'] for e in es if e.get('kind')), None) for sid, es in by_sid.items()}
+    kinds = common.ledger_kinds(everything)
+    kind_of = {sid: kinds[sid] for sid in by_sid}
     fmt = lambda c: ', '.join(f'{k} {v}' for k, v in sorted(c.items())) or 'none'
     out = []
     for kind in [*KINDS, *sorted({k for k in kind_of.values() if k and k not in KINDS})]:
@@ -1325,15 +1634,30 @@ def replay(events):
 
 
 def journal_write(ws, sid, rel, new_text, extra=None, prior_from_journal=False):
-    target = Path(ws) / rel
+    target, extra = Path(ws) / rel, extra or {}
+    if str(extra.get('note')).startswith(PROMOTION):
+        events, bad = load_events(ws)
+        if common.skipped_files(bad) or any(e.get('ev') == 'write' and e.get('note') == extra['note'] for e in events):
+            raise OSError('this text was promoted before, or a skipped ledger file may say so')
     prior = replay(load_events(ws)[0])[0].get(rel) if prior_from_journal else (target.read_text(encoding='utf-8') if target.exists() else None)
-    base = {'path': rel, 'prev_sha': sha(prior), 'who': identity(ws) or None, **(extra or {})}
-    if new_text is None:
-        target.unlink(missing_ok=True)
-        return append(ws, sid, {**base, 'ev': 'remove'})
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(new_text, encoding='utf-8')
-    return append(ws, sid, {**base, 'ev': 'write', 'text': new_text})
+    if new_text is None and os.path.lexists(target) and not os.access(target.parent, os.W_OK | os.X_OK):
+        raise PermissionError(errno.EACCES, 'the folder does not permit a removal', str(target))
+    base = {'path': rel, 'prev_sha': sha(prior), 'who': identity(ws) or None, **extra}
+    place = Path(os.path.realpath(target))
+    tmp = place.with_name(f'.{place.name}.{os.getpid()}.tmp')
+    try:
+        if new_text is not None:
+            place.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(new_text, encoding='utf-8')
+        if tmp.exists() and place.exists():
+            place.open('r+').close()
+            shutil.copymode(place, tmp)
+        # the line first: a text on disk with no line would be promoted again
+        line = append(ws, sid, {**base, 'ev': 'remove'} if new_text is None else {**base, 'ev': 'write', 'text': new_text})
+        target.unlink(missing_ok=True) if new_text is None else tmp.replace(place)
+        return line
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def control_approval(ws, sid, rel, approval):
@@ -1355,7 +1679,7 @@ def journal(ws, a):
     if why:
         sys.exit(why)
     rel = Path(a.path).as_posix()
-    held = replay(load_events(ws)[0])[0]
+    held = replay(common.whole_ledger(ws) if a.diff or a.adopt or a.restore else load_events(ws)[0])[0]
     kept, disk = held.get(rel), Path(ws) / rel
     now = disk.read_text(encoding='utf-8') if disk.exists() else None
     if a.diff:
@@ -1415,12 +1739,12 @@ def main(argv=None):
         s.add_argument('--goal-met')
         s.add_argument('--fp', type=fp_type)
         s.add_argument('--prior', choices=PRIORS)
+        s.add_argument('--refs', type=lambda s: [x.strip() for x in s.split(',') if x.strip()])
     e.add_argument('--ev', required=True, choices=(*EVS, *OWN_WRITER))
     e.add_argument('--ask-kind', choices=ASK_KINDS)
     e.add_argument('--subtag')
     e.add_argument('--by', choices=BYS)
     e.add_argument('--risk', choices=RISKS)
-    e.add_argument('--refs', type=lambda s: [x.strip() for x in s.split(',') if x.strip()])
     e.add_argument('--min', type=int)
     e.add_argument('--usage', type=usage_type)
     e.add_argument('--worker')

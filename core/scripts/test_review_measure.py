@@ -123,6 +123,67 @@ class Line(unittest.TestCase):
             {'Item': 'outside', 'Class': 'std-02', 'Severity': 'BLOCKER', 'Caught by the self review': 'no', 'Source': 'reviewer'})
         self.assertTrue(self.line().endswith('important findings past the self review 3 (error-handling 2, std-02 1)'), self.line())
 
+    def test_a_log_with_the_family_column_without_it_or_mixed_counts_the_same_classes(self):
+        self.moves('alpha', TO_RELEASE)
+        self.findings()
+        log = self.ws / 'memory' / 'review' / 'findings.md'
+        seed, header = log.read_text(), '| Source | Family |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n'
+        self.assertTrue(seed.endswith(header))
+        old = seed.replace(header, '| Source |\n| --- | --- | --- | --- | --- | --- | --- |\n')
+        row = '| 2026-12-01 | alpha | f | std-02 | MAJOR | no | reviewer |'
+        for text in (old + f'{row}\n{row}\n', seed + f'{row} bound |\n{row}\n', seed + f'{row} banana |\n{row} other |\n',
+                     old + f'{row} bound |\n{row}\n'):
+            log.write_text(text)
+            self.assertTrue(self.line().endswith('important findings past the self review 2 (std-02 2)'), self.line())
+
+    def missed(self, *rows):
+        """Important findings the self review missed, each (item, label, family), on alpha and beta, both released."""
+        self.moves('alpha', TO_RELEASE)
+        self.moves('beta', TO_RELEASE, start=100)
+        self.findings(*({'Item': i, 'Class': c, 'Severity': 'MAJOR', 'Caught by the self review': 'no', 'Family': f}
+                        for i, c, f in rows))
+        return self.line().partition('past the self review ')[2]
+
+    def test_a_family_that_comes_back_on_two_items_is_shown_with_its_labels_and_each_finding_counts_once(self):
+        self.assertEqual(self.missed(('alpha', 'retry-cap', 'bound'), ('beta', 'page-size', ' Bound '), ('beta', 'page-size', 'bound'),
+                                     ('alpha', 'std-02', 'absence'), ('beta', 'naming', '')),
+                         '5 (bound 3 on 2 items [page-size 2, retry-cap 1], naming 1, std-02 1)')
+
+    def test_the_family_with_the_most_findings_comes_first(self):
+        self.assertEqual(self.missed(('alpha', 'a', 'absence'), ('beta', 'b', 'absence'), ('alpha', 'c', 'bound'), ('beta', 'd', 'bound'),
+                                     ('beta', 'e', 'bound')),
+                         '5 (bound 3 on 2 items [c 1, d 1, e 1], absence 2 on 2 items [a 1, b 1])')
+
+    def test_a_family_on_one_item_other_an_unknown_word_and_no_family_are_no_repeat(self):
+        for family in ('other', 'banana', '', '-', '\x1b[31m'):
+            self.assertEqual(self.missed(('alpha', 'x', family), ('beta', 'y', family)), '2 (x 1, y 1)', family)
+        self.assertEqual(self.missed(('alpha', 'x', 'bound'), ('alpha', 'y', 'bound')), '2 (x 1, y 1)')
+
+    def test_a_family_names_twelve_labels_at_most_and_says_how_many_more(self):
+        said = self.missed(*((('alpha', 'beta')[n % 2], f'label-{n:02d}', 'bound') for n in range(15)))
+        self.assertTrue(said.startswith('15 (bound 15 on 2 items [label-00 1, '), said)
+        self.assertTrue(said.endswith('label-11 1 and 3 more])'), said)
+
+    def test_a_hostile_or_very_long_label_is_cleaned_with_and_without_a_family(self):
+        for family in ('bound', ''):
+            said = self.missed(('alpha', 'red\x1b[31m\u202etext', family), ('beta', 'word ' * 2000, family))
+            self.assertTrue(said.isprintable(), said)
+            self.assertIn('red [31m text 1', said)
+            self.assertIn('[cut] 1', said)
+            self.assertLess(len(said), 200)
+
+    def test_an_odd_log_never_stops_the_report(self):
+        self.missed()
+        log = self.ws / 'memory' / 'review' / 'findings.md'
+        columns = ['Item', 'Class', 'Severity', 'Caught by the self review', 'Family']
+        cells = ['alpha', 'x', 'MAJOR', 'no', 'bound']
+        for gone in range(len(columns)):
+            head, row = ('| ' + ' | '.join(c[:gone] + c[gone + 1:]) + ' |\n' for c in (columns, cells))
+            log.write_text(head + row)
+            self.assertIn('important findings past the self review', self.line(), columns[gone])
+        log.write_bytes(('| ' + ' | '.join(columns) + ' |\n').encode() + b'| alpha | caf\xe9 | MAJOR | no | bound |\n| alpha |\n')
+        self.assertTrue(self.line().endswith('past the self review 1 (caf\ufffd 1)'), self.line())
+
     def test_an_escape_with_no_known_severity_counts_as_important_and_is_said(self):
         self.moves('alpha', TO_RELEASE)
         self.findings({'Item': 'alpha', 'Class': 'tests', 'Caught by the self review': 'no', 'Source': 'reviewer'})
@@ -240,13 +301,13 @@ class Line(unittest.TestCase):
 
     def test_the_seed_names_the_columns_the_measure_reads(self):
         header = next(l for l in SEED.read_text().splitlines() if l.startswith('| ') and 'Class' in l)
-        for column in ('Item', 'Class', 'Severity', 'Caught by the self review', 'Source'):
+        for column in ('Item', 'Class', 'Severity', 'Caught by the self review', 'Source', 'Family'):
             self.assertIn(f'| {column} |', header)
 
-    def test_the_card_mode_and_the_run_brief_ask_for_each_findings_severity(self):
+    def test_the_card_mode_and_the_run_brief_ask_for_each_findings_severity_and_family(self):
         modules = HERE.parent.parent / 'modules'
         for rel in ('mode-card/seeds/modes/card.md', 'mode-run/templates/brief.md'):
-            self.assertIn('its class, its severity', ' '.join((modules / rel).read_text().split()), rel)
+            self.assertIn('its class, its severity, its family', ' '.join((modules / rel).read_text().split()), rel)
 
 
 class Escapes(unittest.TestCase):
@@ -319,6 +380,16 @@ class Escapes(unittest.TestCase):
         self.released(verdict='FAIL')
         self.record(days=1)
         self.assertEqual(self.escapes(), [('alpha', 'watch-failed', ['review', 'qa'])])
+
+    def test_no_escape_is_written_again_while_the_file_that_holds_it_is_skipped(self):
+        self.released(verdict='FAIL')
+        self.record(days=1)
+        (f,) = [f for f in (self.ws / 'telemetry/events').iterdir() if '"escape"' in f.read_text()]
+        mend = testenv.spoil(f, 'folder')
+        self.record(days=2)
+        mend()
+        self.record(days=2)
+        self.assertEqual(len(self.escapes()), 1)
 
     def test_a_passing_watch_with_no_fix_is_no_escape(self):
         self.released(verdict='PASS')

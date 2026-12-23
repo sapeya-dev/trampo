@@ -49,6 +49,14 @@ class Shape(unittest.TestCase):
         self.assertIn('one line', agent.unfit('W-1 waits\nAnd a second line.', asking=False))
         self.assertIsNone(agent.unfit('W-1 ' + 'x' * 290))
 
+    def test_upper_case_answer_letters_are_put_in_lower_case_and_no_other_word_changes(self):
+        upper = GOOD.replace('a) csv', 'A) csv').replace('b) json', 'B. JSON').replace('Recommended: a, it', 'Recommended: A, It')
+        self.assertEqual(agent.lettered(upper), GOOD.replace('b) json', 'b. JSON').replace('Recommended: a, it', 'Recommended: a, It'))
+        self.assertIsNone(agent.unfit(agent.lettered(upper), asking=True))
+        named = GOOD.replace('Which export format?', 'B. Smith asks: which export format?')
+        self.assertEqual(agent.lettered(named), named)
+        self.assertEqual(agent.lettered(GOOD.replace('Recommended: a,', 'Recommended: Csv,')), GOOD.replace('Recommended: a,', 'Recommended: Csv,'))
+
     def test_the_shape_is_built_in_one_place(self):
         text = agent.shaped('Which?', 'a risk', 'a flag', ['csv: now.', 'json: later.'], 'a', 'it is cheaper')
         self.assertIsNone(agent.unfit(text, asking=True), text)

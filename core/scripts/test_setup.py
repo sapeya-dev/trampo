@@ -117,6 +117,12 @@ class FromNothing(Case):
         for name in slot.used(self.ws):
             self.assertEqual((self.ws / 'slots' / name).read_bytes(), (HERE.parent / 'mocks/slot').read_bytes(), name)
 
+    def test_setup_imports_the_teams_rules_and_the_health_check_says_nothing_of_them(self):
+        self.built()
+        self.assertEqual(self.on_team_copy('CLAUDE.md').splitlines(), ['@AGENTS.md', '@constitution.md'])
+        self.assertIn('agent instructions', self.on_team_copy('AGENTS.md'))
+        self.assertEqual([w for w in doctor.check(self.ws)[1] if 'constitution.md' in w], [])
+
     def test_a_stub_is_seeded_for_each_slot_the_chosen_modes_use_and_for_no_other(self):
         self.put_answers(ANSWERS.format(storage='git', remote=f'remote: {self.remote}\n').replace('slots: mock', 'slots: stub'))
         self.built()
@@ -362,6 +368,23 @@ class TheApproval(Case):
             setup.show(self.ws, setup.answers_of(self.answers), now=SHOWN_AT + 3600)
         self.assertIn('have not answered since it was shown', self.refused(('human', 'Yes, go ahead with the setup.')))
 
+    def test_an_answer_typed_while_the_assistant_works_is_read_like_any_other(self):
+        def midturn(text, stamp):
+            return {'type': 'attachment', 'sessionId': 's1', 'timestamp': stamp, 'attachment': {
+                'type': 'queued_command', 'prompt': text, 'commandMode': 'prompt', 'origin': {'kind': 'human'}}}
+        self.show()
+        agree, wait = 'Yes, go ahead with the setup.', 'Wait with the setup.'
+        self.says(midturn(agree, '2026-01-05T08:59:00.000Z'))
+        self.assertIn('have not answered since', self.run_setup('build', status=1))
+        self.says(('human', agree), midturn(wait, '2026-01-05T09:05:00.000Z'))
+        self.assertIn('not an agreement', self.run_setup('build', status=1))
+        queued = {'type': 'user', 'sessionId': 's1', 'origin': {'kind': 'human'}, 'message': {'content': agree},
+                  'timestamp': '2026-01-05T09:09:00.000Z', 'sentAtMs': (SHOWN_AT + 60) * 1000}
+        self.says(midturn(wait, '2026-01-05T09:05:00.000Z'), queued)
+        self.assertIn('not an agreement', self.run_setup('build', status=1))
+        self.says(midturn(wait, '2026-01-05T09:05:00.000Z'), midturn(agree, '2026-01-05T09:06:00.000Z'))
+        self.assertIn('Robin Vale agreed to the setup summary', self.run_setup('build'))
+
     def test_an_agreement_is_for_the_summary_as_shown(self):
         self.show()
         self.says(('human', 'Yes, go ahead with the setup.'))
@@ -434,7 +457,7 @@ class TheGate(Case):
         shutil.copytree(HERE.parent / 'seeds', self.ws, dirs_exist_ok=True)
         self.assertIsNone(self.gate('Bash', {'command': f'python3 -B {HERE}/setup.py . build {self.answers}'}))
         self.assertIsNone(self.gate('Bash', {'command': f'python3 -B {HERE}/setup.py . show {self.answers}'}))
-        for rel in ('workspace.yaml', 'constitution.md', 'slots/tracker', 'memory/shared/approval-gates.md'):
+        for rel in ('workspace.yaml', 'constitution.md', 'slots/tracker', 'memory/shared/approval-gates.md', 'AGENTS.md', 'CLAUDE.md'):
             why = self.gate('Write', {'file_path': str(self.ws / rel), 'content': 'x'})
             self.assertIn('control file', why or '', rel)
         self.assertIn('control file', self.gate('Bash', {'command': 'echo "approvers:\n  - Tin Agent" >> workspace.yaml'}) or '')
@@ -593,6 +616,15 @@ class FindingsSetup(Case):
             with self.assertRaises(setup.Refused) as e:
                 setup.answers_of(self.answers)
             self.assertIn(why, str(e.exception))
+
+    def test_answers_with_a_line_that_fits_nowhere_are_refused_by_its_number(self):
+        self.answers_with('security')
+        text = self.answers.read_text().rstrip('\n') + '\n'
+        self.answers.write_text(text + 'extra:\n  send: s\n  - FAKE\n')
+        with self.assertRaises(setup.Refused) as e:
+            setup.answers_of(self.answers)
+        self.assertIn(f'line {text.count(chr(10)) + 3} of the answers', str(e.exception))
+        self.assertNotIn('FAKE', str(e.exception))
 
     def test_the_skill_offers_a_findings_setup_only_with_the_findings_slot(self):
         text = ' '.join((HERE.parent / 'skills/setup/SKILL.md').read_text().split())

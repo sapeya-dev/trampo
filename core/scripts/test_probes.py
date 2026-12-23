@@ -113,6 +113,18 @@ class Probes(DispatchWorld):
             said = self.probe()
         self.assertIn('pass:', said)
 
+    def test_the_probe_is_denied_what_the_team_and_dispatch_hide_from_the_worker(self):
+        conf = self.ws / '.claude' / 'settings.json'
+        conf.parent.mkdir(exist_ok=True)
+        conf.write_text(json.dumps({'env': {'GITHUB_TOKEN': 'x', 'TIDE_KEY': 'x', 'TIDE': 'high', 'DEPTH': 3}, 'sandbox': {
+            'network': {'deniedDomains': ['example.invalid']},
+            'credentials': {'envVars': [{'name': 'TIDE_KEY', 'mode': 'deny'}], 'files': [{'path': '/keys/tide', 'mode': 'deny'}]}}}))
+        self.declare('W-1: test -z "$GITHUB_TOKEN$TIDE_KEY" && test "$TIDE$DEPTH" = high3')
+        self.assertIn('pass:', self.probe())
+        seen = json.loads(self.seen.read_text())
+        self.assertEqual(seen['network']['deniedDomains'], ['example.invalid'])
+        self.assertIn('/keys/tide', seen['filesystem']['denyRead'])
+
     def test_a_runner_that_is_not_there_proves_nothing(self):
         self.runner('no-such-probe-runner', '{settings}', '{command}')
         self.declare('W-1: true')

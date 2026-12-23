@@ -313,6 +313,11 @@ class Seeds(Case):
             self.assertIn(words, text)
         self.assertEqual([c for c in text if c in '\u2013\u2014'], [])
 
+    def test_a_seeded_session_loads_the_core_text_then_the_team_rules_each_saying_what_a_team_rule_may_not_do(self):
+        self.assertEqual((SEEDS / 'CLAUDE.md').read_text(), '@AGENTS.md\n@constitution.md\n')
+        for rel in ('seeds/AGENTS.md', 'seeds/constitution.md'):
+            self.assertIn('can add to a core rule and never remove one', self.flat(rel), rel)
+
     def flat(self, rel):
         return ' '.join((HERE.parent / rel).read_text().split())
 
@@ -443,7 +448,7 @@ class Schema(unittest.TestCase):
         for field, want in (('ev', (*event.EVS, *event.OWN_WRITER)), ('cause', event.CAUSES), ('ask', event.ASKS),
                             ('source', event.SOURCES), ('prior', event.PRIORS), ('outcome', event.OUTCOMES),
                             ('prompt_origin', hooks.PROMPT_CLASSES), ('verdict', event.FINDING_VERDICTS),
-                            ('rank', severity.RANKS), ('ask_kind', event.ASK_KINDS)):
+                            ('rank', severity.RANKS), ('ask_kind', event.ASK_KINDS), ('effort', event.EFFORTS)):
             self.assertEqual(props[field]['enum'], list(want), field)
 
 
@@ -484,7 +489,7 @@ class Release(unittest.TestCase):
     ROOT = HERE.parent.parent
 
     def test_the_version_is_one_number_in_every_manifest_and_the_seed(self):
-        self.assertEqual(testenv.VERSION, '0.11.1')
+        self.assertEqual(testenv.VERSION, '0.13.0')
         self.assertEqual(json.loads((self.ROOT / '.claude-plugin' / 'plugin.json').read_text())['version'], testenv.VERSION)
         self.assertIn(f'core_version: {testenv.VERSION}\n', (SEEDS / 'workspace.yaml').read_text())
         self.assertIn(f'Status: {testenv.VERSION}', (self.ROOT / 'README.md').read_text())

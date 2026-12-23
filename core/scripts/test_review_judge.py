@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import unittest
@@ -13,6 +14,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import testenv  # noqa: E402
 import agent  # noqa: E402
 import approval  # noqa: E402
 import common  # noqa: E402
@@ -100,6 +102,16 @@ class Replays(ReplayWorld):
         self.reviewer_changes()
         self.replay()
         self.assertEqual(len(self.logged()), 8)
+
+    def test_no_replay_is_paid_for_and_no_set_is_frozen_while_a_ledger_file_is_skipped(self):
+        self.replay()
+        f = next((self.bot / 'telemetry/events').glob('review-agent-*.jsonl'))
+        testenv.spoil(f, 'folder')
+        self.assertIn(f.name, self.refused())
+        self.assertEqual(len(self.logged()), 4)
+        with self.assertRaises(SystemExit) as caught:
+            review_judge.labelled_changes(self.bot)
+        self.assertIn(f.name, str(caught.exception.code))
 
     def test_a_replay_posts_nothing_to_the_code_host(self):
         before = [self.comments(r) for r in self.changes]
@@ -260,6 +272,13 @@ class Frozen(Judged):
     def thirty(self, extra=0):
         for n in range(1, 31 + extra):
             self.change(n)
+
+    def test_a_line_with_no_ns_does_not_stop_the_readers_that_order_by_it(self):
+        self.change(1)
+        for f in (self.bot / 'telemetry/events').glob('*-run.jsonl'):
+            f.write_text(re.sub(r'"ns": \d+, ', '', f.read_text(), count=1))
+        self.assertEqual([ref for ref, _ in review_judge.labelled_changes(self.bot)], ['repo#1'])
+        self.assertEqual(len(review_judge.records(self.bot, 'finding')), 4)
 
     def test_a_posted_finding_carries_its_review_and_head(self):
         self.go()

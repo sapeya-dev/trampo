@@ -20,9 +20,9 @@ import shellread  # noqa: E402
 from test_approval import GATES, SEND, Case  # noqa: E402
 
 # every check gate_why runs before the gated-action check, in its order
-BEFORE_GATED = ('secret_why', 'read_only_why', 'declared_why', 'filed', 'gated', 'worker_reach_why', 'agent_launch_why',
-                'records_why', 'ledger_why', 'transcripts_why', 'stub_why', 'spawn_why', 'control_why', 'team_copy_why',
-                'journal_why', 'adopt_why', 'skip_close_why', 'review_yes_why')
+BEFORE_GATED = ('secret_why', 'read_only_why', 'declared_why', 'filed', 'gated', 'mark_worker', 'worker_reach_why',
+                'agent_launch_why', 'records_why', 'ledger_why', 'transcripts_why', 'stub_why', 'spawn_why', 'control_why', 'team_copy_why',
+                'journal_why', 'adopt_why', 'skip_close_why', 'review_yes_why', 'push_skips')
 SHELLREAD = ('push_bypass', 'piped_push')
 
 
@@ -86,12 +86,12 @@ class ThroughTheEntry(Case):
 
 class TheTestListsEveryCheck(unittest.TestCase):
     def test_every_named_check_before_the_gated_action_is_in_the_list(self):
-        names = re.findall(r"\(\s*'(\w+)',\s*lambda", inspect.getsource(hooks.gate_why))
-        names += re.findall(r"guarded\([^,]+,\s*'(\w+)'", inspect.getsource(hooks.gate_why))
-        order = inspect.getsource(hooks.gate_why)
+        order = inspect.getsource(hooks.read_call) + inspect.getsource(hooks.answer_of)
+        names = re.findall(r"\(\s*'(\w+)',\s*lambda", order)
+        names += re.findall(r"guarded\([^,]+,\s*'(\w+)'", order)
         before = {n for n in names if order.index(f"'{n}'") < order.index("'gated_why'")}
         # these give no verdict that a raise could hide, or are the gate's own inputs
-        before -= {'unreadable'}
+        before -= {'unreadable', 'above', 'lookup'}
         self.assertEqual(before - set(BEFORE_GATED) - set(SHELLREAD), set())
 
 

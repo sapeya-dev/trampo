@@ -3,6 +3,7 @@ machine's git config. The machine's own config and state go to a temp folder for
 every process it starts."""
 import ast
 import atexit
+import collections
 import contextlib
 import io
 import json
@@ -14,15 +15,25 @@ import sys
 import tempfile
 from pathlib import Path
 
+DISK = collections.namedtuple('usage', 'total used free')
 ROOT = tempfile.mkdtemp(prefix='trampo-test-')
 atexit.register(shutil.rmtree, ROOT, True)
 os.environ['XDG_CONFIG_HOME'] = os.path.join(ROOT, 'config')
 os.environ['XDG_STATE_HOME'] = os.path.join(ROOT, 'state')
 os.environ['CLAUDE_CONFIG_DIR'] = os.path.join(ROOT, 'runtime')
 os.environ['GIT_CONFIG_GLOBAL'] = '/dev/null'
-os.environ['GIT_CONFIG_NOSYSTEM'] = '1'
-for name in ('TRAMPO_USER', 'TRAMPO_SID', 'TRAMPO_SESSION_ID', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_PROJECT_DIR', 'CLAUDECODE'):
+# the system's place: a test's own settings leave it standing, and it reaches the repository a push lands in
+os.environ['GIT_CONFIG_SYSTEM'] = os.path.join(ROOT, 'gitconfig')
+Path(ROOT, 'gitconfig').write_text('[maintenance]\n\tauto = false\n')
+for name in ('GIT_CONFIG_NOSYSTEM', 'TRAMPO_USER', 'TRAMPO_SID', 'TRAMPO_SESSION_ID', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_PROJECT_DIR', 'CLAUDECODE'):
     os.environ.pop(name, None)
+import common  # noqa: E402
+
+# dispatch warns of these by name, so what a developer's own shell holds would change what a test reads
+for name in filter(common.credential_like, list(os.environ)):
+    os.environ.pop(name)
+# dispatch warns when space is low, so a developer's full disk would change what a test reads
+shutil.disk_usage = lambda folder: DISK(10**12, 0, 10**12)
 STAND_IN = os.path.join(ROOT, 'bin')
 os.makedirs(STAND_IN)
 with open(os.path.join(STAND_IN, 'claude'), 'w') as f:
@@ -39,7 +50,9 @@ def _direct_git():
     usr = Path(exec_path).parent.parent
     if (usr / 'bin' / 'git').is_file() and exec_path != '/usr/libexec/git-core':
         os.symlink(usr / 'bin' / 'git', os.path.join(STAND_IN, 'git'))
-        for name in ('libexec', 'share'):
+        # not all of share: the settings file git ships with is in there
+        os.makedirs(os.path.join(ROOT, 'share', 'git-core'))
+        for name in ('libexec', 'share/git-core/templates'):
             os.symlink(usr / name, os.path.join(ROOT, name))
 
 
@@ -49,7 +62,10 @@ VERSION = json.loads((Path(__file__).resolve().parent.parent.parent / '.claude-p
 
 
 def sh(cwd, *args):
-    return subprocess.run(args, cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
+    r = subprocess.run(args, cwd=cwd, capture_output=True, text=True)
+    if r.returncode:
+        raise AssertionError(f'{args} exited {r.returncode}: {r.stderr.strip()[-600:]}')
+    return r.stdout.strip()
 
 
 _REPOSITORIES = {}
@@ -103,6 +119,34 @@ def transcript(path, *lines):
             out.append({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': line[1]}]}})
     Path(path).write_text(''.join(json.dumps(l) + '\n' for l in out))
     return str(path)
+
+
+BAD_LEDGERS = ('folder', 'link inside', 'link outside', 'link to nothing', *(['no read permission'] if os.geteuid() else []))
+
+
+def spoil(f, how):
+    """Turn a ledger file into one the loader cannot read; returns what puts it back as it was, or takes it away."""
+    f, aside = Path(f), Path(f).with_suffix('.aside')
+    f.parent.mkdir(parents=True, exist_ok=True)
+    held = f.read_bytes() if f.is_file() else None
+    f.unlink(missing_ok=True)
+    if how == 'folder':
+        f.mkdir()
+    elif how.startswith('link'):
+        aside = f.parent.parent.parent.parent / f'{f.name}.outside' if how == 'link outside' else aside
+        if how != 'link to nothing':
+            aside.write_bytes(held or b'')
+        f.symlink_to(aside)
+    else:
+        f.write_bytes(held or b'')
+        f.chmod(0)
+
+    def mend():
+        f.rmdir() if how == 'folder' else f.unlink()
+        aside.unlink(missing_ok=True)
+        if held is not None:
+            f.write_bytes(held)
+    return mend
 
 
 def project(ws):

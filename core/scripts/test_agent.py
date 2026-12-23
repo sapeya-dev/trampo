@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The unattended loop, ticked against the mock slots: pickup, the cap, a wait on a chat answer, a stop at ready for release,
 and the monitor that keeps the loop alive."""
+import ast
 import hashlib
 import inspect
 import json
@@ -172,6 +173,38 @@ class CardAgent(CardAgentWorld):
         self.assertEqual(self.tick(), 'capped')
         self.assertEqual(self.sent(), self.items[:2])
 
+    def test_wrong_typed_ledger_lines_and_ones_with_no_valid_session_name_neither_stop_a_tick_nor_reach_a_person(self):
+        day = agent.day_file(self.bot, 'card-agent', time.time())
+        day.parent.mkdir(parents=True, exist_ok=True)
+        day.write_text('{"sid": "a", "ts": 7, "ev": "note"}\n{"sid": "a", "ns": "x", "ev": "note"}\n{"sid": "a", "event_id": [], "ev": "note"}\n'
+                       '{"ev": "note"}\n{"sid": 7, "ev": "note"}\n{"sid": "a b", "ev": "note"}\n')
+        self.assertEqual([self.tick(), self.tick()], ['launched', 'capped'])
+        self.assertEqual(self.sent(), self.items[:2])
+        self.assertEqual(agent.load(self.bot, 'card-agent', 'notices'), {})
+
+    def test_a_ledger_of_the_day_that_cannot_be_read_never_stops_a_tick_and_a_person_is_told_once(self):
+        for n, how in enumerate(testenv.BAD_LEDGERS):
+            with self.subTest(how):
+                if n:
+                    self.tearDown()
+                    self.setUp()
+                day = agent.day_file(self.bot, 'card-agent', time.time())
+                testenv.spoil(day, how)
+                self.assertEqual([self.tick() for _ in range(3)], ['launched', 'capped', 'capped'])
+                self.assertEqual(self.sent(), self.items[:2])
+                told = [e['text'] for ws in ('runbooks', 'card-agent') for e in agent.load(self.bot, ws, 'notices').values()]
+                self.assertEqual(len([t for t in told if 'ledger file' in t]), 1, told)
+
+    def test_a_ledger_file_that_breaks_again_after_it_was_mended_is_told_again_once(self):
+        told = lambda: len([n for w in ('runbooks', 'card-agent') for n in agent.load(self.bot, w, 'notices').values() if 'ledger file' in n['text']])
+        for n in (1, 2):
+            mend = testenv.spoil(self.bot / 'telemetry/events/odd.jsonl', 'folder')
+            self.tick()
+            self.tick()
+            self.assertEqual(told(), n)
+            mend()
+            self.tick()
+
     def test_no_worker_starts_while_a_credential_probe_does_not_hold_and_one_that_starts_gets_the_scoped_environment(self):
         top = Path(self.tmp.name)
         (top / 'probe.sh').write_text('#!/bin/sh\n[ "$CLOUD_PROFILE" = "$1" ]\n')
@@ -238,6 +271,8 @@ class CardAgent2(CardAgentWorld):
         (self.bot / 'runbooks/systems').mkdir(parents=True)
         target = self.bot / 'runbooks/systems/billing.md'
         target.write_text('# billing\n')
+        testenv.sh(self.bot, 'git', 'add', 'runbooks')
+        testenv.sh(self.bot, 'git', 'commit', '-q', '-m', 'the runbooks')
         staged = self.bot / 'sessions' / item / 'runbooks'
         (staged / 'flows').mkdir(parents=True)
         (staged / 'billing.md').write_text('- Sign-in now asks for a code (observed)\n')
@@ -252,7 +287,7 @@ class CardAgent2(CardAgentWorld):
         self.tick()
         self.tick()
         self.assertEqual(target.read_text().count('Sign-in now asks for a code (observed)'), 1)
-        self.assertTrue(common.git(self.bot, 'log', '--oneline', '--', 'runbooks/systems/billing.md')[1])
+        self.assertEqual(testenv.sh(self.bot, 'git', 'show', 'HEAD:runbooks/systems/billing.md'), target.read_text().strip())
         notes = [n['text'] for n in run.slot_rows(self.lead, 'ask', 'sim-notes')]
         self.assertEqual(len([n for n in notes if 'was not promoted' in n]), 1)
         self.assertIn('runbooks/flows', ' '.join(n['research'] for n in agent.load(self.bot, 'runbooks', 'notices').values()))
@@ -758,8 +793,264 @@ class SharedState(World):
         self.assertIn(f'{self.items[0]} has been in progress over 8 hours', later)
 
 
-class NeverList(World):
-    """The monitor reads the watched agents' commits on the shared branch for a change no agent may make."""
+class PromotedRunbooks(CardAgentWorld):
+    FLOW = '## Steps\n\n### 1. Open the page (observed)\n\nThe page opens.\n'
+    REL = 'runbooks/flows/refund.md'
+
+    def setUp(self):
+        super().setUp()
+        self.put('runbooks/systems/billing.md', '# billing\n')
+        self.git('add', '-A')
+        self.git('commit', '-q', '-m', 'the workspace')
+        self.item = self.items[0]
+        run.slot_rows(self.lead, 'tracker', 'move', self.item, 'ready for release')
+        common.append(self.bot, 'w1', {'kind': 'card', 'ev': 'start', 'subject': self.item})
+        common.append(self.bot, 'w1', {'kind': 'card', 'ev': 'end', 'outcome': 'done'})
+
+    def git(self, *args):
+        return testenv.sh(self.bot, 'git', *args)
+
+    def put(self, rel, text):
+        f = self.bot / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(text)
+        return f
+
+    def stage(self, name, text):
+        return self.put(f'sessions/{self.item}/runbooks/{name}', text)
+
+    def in_git(self, rel):
+        return common.git(self.bot, 'cat-file', '-e', f'HEAD:{rel}')[0]
+
+    def notes(self):
+        return agent.tick(self.bot, 'card-agent')[1]
+
+    def told(self):
+        return [n for n in agent.load(self.bot, 'card-agent', 'notices').values() if 'promoted runbook' in n['text']]
+
+    def test_a_runbook_promoted_in_the_tick_is_in_its_commit_with_and_without_staged_front_matter(self):
+        self.stage('flows/refund.md', '---\nstatus: verified\n---\n' + self.FLOW)
+        self.stage('flows/checkout.md', self.FLOW)
+        self.stage('ledger.md', '---\nbasis: observed\n---\n- closes at midnight\n')
+        self.put(f'sessions/{self.item}/session.md', f'runbook: sessions/{self.item}/runbooks/ledger.md\n')
+        self.stage('billing.md', '- the export moved\n')
+        notes = self.notes()
+        for rel in (self.REL, 'runbooks/flows/checkout.md', 'runbooks/systems/ledger.md', 'runbooks/systems/billing.md'):
+            self.assertTrue(self.in_git(rel), (rel, notes))
+            self.assertTrue(any(f'promoted {rel}' in n for n in notes), notes)
+        self.assertEqual(self.git('status', '--porcelain', '--', 'runbooks', 'telemetry'), '')
+        self.assertFalse(any('not shared' in n for n in notes), notes)
+
+    def test_a_promoted_runbook_an_earlier_tick_left_untracked_is_picked_up_with_its_ledger(self):
+        self.stage('flows/refund.md', self.FLOW)
+        self.stage('billing.md', '- the export moved\n')
+        event.promote_runbooks(self.bot, self.item)
+        self.git('add', 'telemetry')
+        self.git('commit', '-q', '-m', 'the ledger alone')
+        run.slot_rows(self.lead, 'tracker', 'move', self.item, 'done')
+        self.tick()
+        self.assertTrue(self.in_git(self.REL))
+        self.assertIn('the export moved', self.git('show', 'HEAD:runbooks/systems/billing.md'))
+
+    def test_a_promotion_stopped_halfway_is_told_once_by_a_tick_after_its_item_is_done(self):
+        self.stage('billing.md', '- the export moved\n')
+        with mock.patch.object(Path, 'replace', side_effect=OSError(5, 'Input/output error')):
+            event.promote_runbooks(self.bot, self.item)
+        run.slot_rows(self.lead, 'tracker', 'move', self.item, 'done')
+        with mock.patch.object(event.time, 'time', lambda real=time.time: real() + 120):
+            said = [len([n for n in self.notes() if 'lacks the text promoted from' in n]) for _ in range(2)]
+        self.assertEqual(said, [1, 0])
+        self.assertEqual((self.bot / 'runbooks/systems/billing.md').read_text(), '# billing\n')
+
+    def test_the_card_agents_tick_sends_the_runbook_refusals_held_when_no_item_waits_for_release(self):
+        run.slot_rows(self.lead, 'tracker', 'move', self.item, 'done')
+        agent.hold(self.bot, 'runbooks', 'a fact was not promoted')
+        self.notes()
+        self.assertEqual(agent.load(self.bot, 'runbooks', 'held'), {})
+        sent = [n['text'] for n in run.slot_rows(self.lead, 'ask', 'sim-notes')]
+        self.assertEqual(len([t for t in sent if 'a fact was not promoted' in t]), 1, sent)
+
+    def test_a_persons_unfinished_runbook_is_never_committed_or_named(self):
+        self.stage('flows/refund.md', self.FLOW)
+        self.put('runbooks/flows/draft.md', self.FLOW)
+        self.put('runbooks/systems/billing.md', '# billing\n\nhalf a sent\n')
+        notes = self.notes()
+        self.assertTrue(self.in_git(self.REL))
+        self.assertFalse(self.in_git('runbooks/flows/draft.md'))
+        self.assertEqual(self.git('show', 'HEAD:runbooks/systems/billing.md'), '# billing')
+        self.assertFalse(any('draft' in n or 'billing' in n for n in notes), notes)
+
+    def test_a_promotion_onto_a_persons_uncommitted_text_is_left_for_them_and_told_once(self):
+        for rel, base in (('runbooks/systems/billing.md', '# billing\n\nhalf a sent\n'), ('runbooks/systems/orders.md', '# orders, a draft\n')):
+            self.put(rel, base)
+            self.stage(Path(rel).name, '- a fact\n')
+        for _ in range(2):
+            notes = self.notes()
+            for rel in ('runbooks/systems/billing.md', 'runbooks/systems/orders.md'):
+                self.assertTrue(any(n.startswith(f'{rel}: promoted and not shared') for n in notes), notes)
+        self.assertNotIn('half a sent', self.git('show', 'HEAD:runbooks/systems/billing.md'))
+        self.assertFalse(self.in_git('runbooks/systems/orders.md'))
+        self.assertEqual(len(self.told()), 2)
+
+    def test_a_promoted_runbook_edited_before_it_was_shared_is_left_and_the_tick_says_so(self):
+        self.stage('flows/refund.md', self.FLOW)
+        event.promote_runbooks(self.bot, self.item)
+        f = self.bot / self.REL
+        f.write_text(f.read_text() + 'a note to self\n')
+        self.assertTrue(any('not shared' in n for n in self.notes()))
+        self.assertFalse(self.in_git(self.REL))
+
+    def test_an_edit_to_a_runbook_already_shared_is_the_persons_and_nothing_is_said(self):
+        self.stage('flows/refund.md', self.FLOW)
+        self.tick()
+        f = self.bot / self.REL
+        f.write_text(f.read_text() + 'a note to self\n')
+        self.assertFalse(any('not shared' in n for n in self.notes()))
+        self.assertNotIn('a note to self', self.git('show', f'HEAD:{self.REL}'))
+
+    def test_two_promotions_onto_one_runbook_are_shared_together(self):
+        self.stage('billing.md', '- first\n')
+        event.promote_runbooks(self.bot, self.item)
+        self.stage('billing.md', '- second\n')
+        self.tick()
+        shared = self.git('show', 'HEAD:runbooks/systems/billing.md')
+        self.assertIn('- first', shared)
+        self.assertIn('- second', shared)
+
+    def test_a_runbook_git_ignores_or_a_link_never_stops_the_agents_own_commit_and_is_said(self):
+        self.stage('flows/refund.md', self.FLOW)
+        self.stage('flows/checkout.md', self.FLOW)
+        event.promote_runbooks(self.bot, self.item)
+        self.put('.gitignore', '.trampo/state/\nrunbooks/flows/refund.md\n')
+        link = self.bot / 'runbooks/flows/checkout.md'
+        link.rename(self.bot / 'elsewhere.md')
+        link.symlink_to(self.bot / 'elsewhere.md')
+        notes = self.notes()
+        self.assertEqual(len([n for n in notes if 'promoted and not shared' in n]), 2, notes)
+        self.assertTrue(self.in_git('sessions/agents/card-agent.json'))
+        self.assertFalse(self.in_git(self.REL))
+
+    def test_a_ledger_line_that_names_another_file_never_makes_the_agent_commit_it(self):
+        for n, rel in enumerate(('notes.md', 'runbooks/../notes.md', 'runbooks/README.md')):
+            f = self.put(rel, 'x\n')
+            common.append(self.bot, 'w1', {'ev': 'write', 'path': rel, 'prev_sha': '', 'text': f.read_text(), 'note': f'runbook promotion: {n}'})
+        self.put('runbooks/flows/draft.md', 'x\n')
+        common.append(self.bot, 'w1', {'ev': 'write', 'path': 'runbooks/flows/draft.md', 'prev_sha': '', 'text': 'x\n', 'note': 'a journal write'})
+        self.tick()
+        self.assertEqual([r for r in ('notes.md', 'runbooks/README.md', 'runbooks/flows/draft.md') if self.in_git(r)], [])
+
+    def test_a_malformed_ledger_line_never_stops_the_tick_and_its_runbook_is_held_and_named(self):
+        whole = {'sid': 'w1', 'ts': '2026-01-05T09:00:00Z', 'ev': 'write', 'prev_sha': '', 'text': 'x\n', 'note': 'runbook promotion: x'}
+        late = {'ev': 'start', 'subject': self.item, 'ts': '2099-01-05T09:00:00Z'}
+        lines, rels, named = [late, {**late, 'sid': ''}], [], []
+        wrong = ('gone', 7, ['x'])
+        for field, values in {'sid': (*wrong, '', 'a b'), 'ts': ('gone',), 'prev_sha': wrong, 'text': wrong}.items():
+            for bad in values:
+                rel = f'runbooks/flows/f{len(rels)}.md'
+                self.put(rel, 'x\n')
+                rels.append(rel)
+                named += [] if field == 'sid' else [rel]
+                line = {**whole, 'path': rel, field: bad}
+                lines.append({k: v for k, v in line.items() if v != 'gone'})
+        self.put('telemetry/events/odd.jsonl', ''.join(json.dumps(l) + '\n' for l in lines))
+        self.stage('flows/refund.md', self.FLOW)
+        notes = self.notes()
+        self.assertTrue(self.in_git('sessions/agents/card-agent.json'))
+        self.assertTrue(self.in_git(self.REL), notes)
+        for rel in rels:
+            self.assertFalse(self.in_git(rel), rel)
+            self.assertEqual(any(n.startswith(f'{rel}: promoted and not shared') for n in notes), rel in named, (rel, notes))
+        self.assertEqual(common.load_events(self.bot)[1], [f'odd.jsonl:{n}' for n in range(1, 8)])
+
+    def test_a_session_name_that_is_not_one_neither_stops_the_ticks_nor_adds_a_staged_text_again(self):
+        for n, sid in enumerate(('a b', '')):
+            with self.subTest(sid=sid):
+                lines = [{'ts': '2099-01-05T09:00:00Z', 'sid': sid, 'kind': 'card', 'subject': self.item, 'ev': ev} for ev in ('start', 'end')]
+                self.put('telemetry/events/odd.jsonl', ''.join(json.dumps(l) + '\n' for l in lines))
+                self.stage('billing.md', f'- fact {n}\n')
+                words = [self.tick() for _ in range(4)]
+                self.assertEqual(words, ['ready-for-release' if n else 'launched', *['ready-for-release'] * 3])
+                self.assertEqual(self.git('show', 'HEAD:runbooks/systems/billing.md').count(f'- fact {n}'), 1)
+                self.assertEqual((self.bot / 'runbooks/systems/billing.md').read_text().count(f'- fact {n}'), 1)
+                self.assertEqual(self.told(), [])
+
+    def test_a_ledger_file_that_cannot_be_read_adds_no_text_twice_and_holds_no_other_card(self):
+        first = self.items[1:]
+        for shared, hows in ((True, testenv.BAD_LEDGERS), (False, ('folder', 'link inside'))):
+            for n, how in enumerate(hows):
+                with self.subTest(how, shared=shared):
+                    if n or not shared:
+                        self.tearDown()
+                        self.setUp()
+                        first = self.items[1:]
+                    billing = self.bot / 'runbooks/systems/billing.md'
+                    events = self.bot / 'telemetry/events'
+                    self.stage('billing.md', '- the export moved\n')
+                    if shared:
+                        self.tick()
+                        self.assertEqual(billing.read_text().count('- the export moved'), 1)
+                    (events / 'copy.jsonl').write_text(''.join(l for l in (events / 'w1.jsonl').open() if '"write"' not in l))
+                    mend = testenv.spoil(events / 'w1.jsonl', how)
+                    words = [self.tick() for _ in range(4)]
+                    self.assertEqual(billing.read_text().count('- the export moved'), int(shared), words)
+                    self.assertEqual(self.sent(), first)
+                    told = [e['text'] for who in ('runbooks', 'card-agent') for e in agent.load(self.bot, who, 'notices').values()]
+                    self.assertEqual(len([t for t in told if 'ledger file' in t]), 1, told)
+                    mend()
+                    self.tick()
+                    self.tick()
+                    self.assertEqual(billing.read_text().count('- the export moved'), 1)
+
+    def test_a_new_hold_on_a_runbook_is_told_after_the_first_was_resolved_and_an_edit_to_a_held_one_is_not(self):
+        rel = 'runbooks/systems/billing.md'
+        for n, ticked_between in enumerate((True, False, False), 1):
+            self.put(rel, f'# billing\n\ndraft {n}\n')
+            self.stage('billing.md', f'- fact {n}\n')
+            self.tick()
+            f = self.bot / rel
+            f.write_text(f.read_text() + 'more\n')
+            self.tick()
+            self.assertEqual(len(self.told()), n)
+            self.git('add', rel)
+            self.git('commit', '-q', '-m', 'a person settles it')
+            if ticked_between:
+                self.tick()
+
+    def test_the_same_hold_met_again_after_it_was_resolved_is_told_again(self):
+        self.stage('flows/refund.md', self.FLOW)
+        event.promote_runbooks(self.bot, self.item)
+        f, away = self.bot / self.REL, self.bot / 'elsewhere.md'
+        for n in (1, 2):
+            f.rename(away)
+            f.symlink_to(away)
+            self.tick()
+            self.tick()
+            self.assertEqual(len(self.told()), n)
+            f.unlink()
+            away.rename(f)
+            self.tick()
+
+    def test_a_promotion_onto_a_shared_runbook_with_other_line_endings_is_shared(self):
+        (self.bot / 'runbooks/systems/billing.md').write_bytes(b'# billing\r\n\r\n- old\r\n')
+        self.git('commit', '-q', '-am', 'other line endings')
+        self.stage('billing.md', '- the export moved\n')
+        notes = self.notes()
+        self.assertIn('the export moved', self.git('show', 'HEAD:runbooks/systems/billing.md'), notes)
+        self.assertNotIn(b'\r', (self.bot / 'runbooks/systems/billing.md').read_bytes())
+
+    def test_a_commit_a_hook_refuses_is_said_and_the_next_tick_shares_the_runbook(self):
+        self.stage('flows/refund.md', self.FLOW)
+        hook = self.bot / '.git/hooks/pre-commit'
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text('#!/bin/sh\nexit 1\n')
+        hook.chmod(0o755)
+        self.assertTrue(any(n.startswith(f'{self.REL}: promoted and not shared') for n in self.notes()))
+        hook.unlink()
+        self.tick()
+        self.assertTrue(self.in_git(self.REL))
+
+
+class NeverListWorld(World):
 
     def setUp(self):
         super().setUp()
@@ -786,6 +1077,10 @@ class NeverList(World):
     def research(self):
         return ' '.join(n['research'] for n in agent.load(self.watch, 'agents-monitor', 'notices').values())
 
+
+class NeverList(NeverListWorld):
+    """The monitor reads the watched agents' commits on the shared branch for a change no agent may make."""
+
     def test_an_agents_commit_that_changes_a_control_file_is_told_once_and_again_only_for_a_new_commit(self):
         sha = self.commit('agents/card-agent.yaml', 'kind: card\ninterval: 1\n')
         self.assertEqual(self.mon()[0], 'told')
@@ -809,6 +1104,14 @@ class NeverList(World):
         self.assertEqual(len([n for n in self.notes() if 'no agent may change' in n]), 2)
         self.assertIn(one, self.research())
         self.assertIn(two, self.research())
+
+    def test_an_instruction_file_at_the_top_counts_and_one_of_the_same_name_below_does_not(self):
+        told = [self.commit(name, 'rules\n') for name in ('AGENTS.md', 'CLAUDE.md')]
+        self.commit('code/AGENTS.md', 'rules\n')
+        self.mon()
+        self.mon()
+        self.assertEqual(len([n for n in self.notes() if 'no agent may change' in n]), 2)
+        self.assertTrue(all(sha in self.research() for sha in told))
 
     def test_a_trial_tick_says_it_and_remembers_nothing(self):
         sha = self.commit('constitution.md', 'rules\n')
@@ -853,10 +1156,10 @@ class NeverList(World):
 
         reads = agent.prepush.control_changes
 
-        def fails(ws, commit):
+        def fails(ws, commit, *how):
             if commit == sha:
                 raise agent.prepush.CannotTell('git diff-tree failed')
-            return reads(ws, commit)
+            return reads(ws, commit, *how)
         with mock.patch.object(agent.prepush, 'control_changes', fails):
             self.assertEqual(self.mon()[0], 'told')
             self.mon()
@@ -882,6 +1185,70 @@ class NeverList(World):
         self.mon()
         self.assertEqual(len([n for n in self.notes() if 'no agent may change' in n]), 1)
         self.assertIn(recent, self.research())
+
+
+class NeverListMerges(NeverListWorld):
+    """The same reading of roots, merges and names as the push check, over commits that already landed."""
+
+    def git(self, *args):
+        return testenv.sh(self.watch, 'git', *args)
+
+    def approved(self, rel, text):
+        e = common.append(self.watch, 's1', {'ev': 'approve', 'gate': 'control file', 'by': 'Robin Vale', 'via': 'typed',
+                                             'key': 'agents/', 'msg_sha': '0' * 64, 'sitting': 'x1'})
+        self.commit('telemetry/events/s1.jsonl', None, who='Robin Vale', message='ledger')
+        return self.commit(rel, text, message=f"agent card-agent: interval\n\nApproved-by: Robin Vale {e['event_id']}")
+
+    def merged(self, *options):
+        self.git('merge', '-q', '--no-ff', '-m', 'merge', *options)
+        return self.git('rev-parse', 'HEAD')
+
+    def test_a_control_file_with_a_name_git_quotes_is_told(self):
+        for name in ('slots/\u00e9', 'slots/a "b"'):
+            sha = self.commit(name, '#!/bin/sh\n')
+            self.mon()
+            self.assertIn(sha, self.research(), name)
+
+    def test_a_merged_root_commit_is_told_and_the_workspaces_own_first_commit_is_not(self):
+        self.assertEqual(self.mon()[0], 'quiet')
+        self.git('checkout', '-q', '--orphan', 'side')
+        root = self.commit('slots/tracker', '#!/bin/sh\n')
+        self.git('checkout', '-q', 'main')
+        self.merged('--allow-unrelated-histories', 'side')
+        self.mon()
+        self.assertIn(root, self.research())
+
+    def test_a_merge_that_undoes_an_approved_change_is_told(self):
+        self.commit('agents/x.yaml', 'one\n', days=8)
+        self.git('branch', 'side')
+        self.approved('agents/x.yaml', 'two\n')
+        self.git('checkout', '-q', 'side')
+        self.commit('notes.md', 'x\n')
+        merge = self.merged('-s', 'ours', 'main')
+        self.git('checkout', '-q', '-B', 'main', 'side')
+        self.mon()
+        self.assertIn(merge, self.research())
+
+    def test_a_merge_that_brings_approved_changes_or_settled_a_conflict_stays_quiet(self):
+        self.commit('agents/x.yaml', 'one\n', days=8)
+        self.git('branch', 'plain')
+        self.git('branch', 'other')
+        self.approved('agents/x.yaml', 'two\n')
+        self.git('checkout', '-q', 'plain')
+        self.commit('notes.md', 'x\n')
+        self.merged('main')
+        self.git('checkout', '-q', 'other')
+        self.approved('agents/x.yaml', 'three\n')
+        self.merged('-X', 'theirs', 'plain')
+        self.git('checkout', '-q', '-B', 'main', 'other')
+        self.assertEqual(self.mon()[0], 'quiet', self.notes())
+
+    def test_an_author_name_with_a_line_separator_does_not_stop_the_reading(self):
+        self.commit('notes.md', 'x\n', who='x\u2028y')
+        sha = self.commit('slots/tracker', '#!/bin/sh\n')
+        self.mon()
+        self.assertIn(sha, self.research())
+
 
 class ReleaseMonitorWorld(World):
     def setUp(self):
@@ -1585,6 +1952,16 @@ class ReviewAgent5(ReviewAgentWorld):
         self.reviewed(second, self.finding())
         self.assertIn('Not reviewed', self.comments(first)[0]['text'])
         self.assertIn('Posted 1 of 1', self.comments(second)[0]['text'])
+
+    def test_an_end_line_with_no_valid_session_name_costs_no_finished_review_and_counts_as_none(self):
+        self.go()
+        ref = self.changes[0]
+        lines = [{'ts': '2099-01-05T09:00:00Z', 'kind': 'review', 'subject': 'x', 'ev': 'start'},
+                 *({'ts': '2099-01-05T09:00:00Z', 'kind': 'review', 'ev': 'end', 'outcome': 'done', **odd} for odd in ({}, {'sid': 'a b'}))]
+        (self.bot / 'telemetry/events/odd.jsonl').write_text(''.join(json.dumps(l) + '\n' for l in lines))
+        self.reviewed(ref, self.finding())
+        self.assertIn('Posted 1 of 1', self.comments(ref)[0]['text'])
+        self.assertEqual(review_agent.reviews_reported(self.bot, {}, ref), self.reviews_before)
 
     def test_a_tick_that_crashes_while_it_posts_keeps_the_report_for_the_next_tick(self):
         self.go()
@@ -2620,9 +2997,15 @@ class Foundation(World):
         self.assertTrue(told.startswith('card-agent: W-1 FAIL the whole item body'), told)
         self.assertNotIn('\n', told)
         self.assertLessEqual(len(told), agent.NOTICE_CHARS)
-        senders = {f.name: len(re.findall(r"'ask',\s*'notify'", f.read_text())) for f in HERE.glob('*.py') if not f.name.startswith('test_')}
+        scripts = [f for f in [*HERE.glob('*.py'), *HERE.parents[1].glob('modules/*/scripts/*.py')] if not f.name.startswith('test_')]
+        senders = {f.name: len(re.findall(r"'ask',\s*'notify'", f.read_text())) for f in scripts}
         self.assertEqual({k: v for k, v in senders.items() if v}, {'agent.py': 1})
-        self.assertIn("'ask', 'notify'", __import__('inspect').getsource(agent.notify))
+        self.assertIn("'ask', 'notify'", inspect.getsource(agent.post))
+        # review_agent.py has a post of its own, so a bare name counts in agent.py alone
+        users = {(f.name, getattr(top, 'name', 'top level')) for f in scripts for top in ast.parse(f.read_text()).body for n in ast.walk(top)
+                 if (isinstance(n, ast.Name) and n.id == 'post' and f.name == 'agent.py') or (isinstance(n, ast.Attribute) and n.attr == 'post')
+                 or (isinstance(n, ast.alias) and n.name == 'post')}
+        self.assertEqual(users, {('agent.py', 'notify'), ('agent.py', 'release_held')})
 
     def test_under_an_agents_name_a_notice_or_a_question_holds_one_line_and_a_persons_does_not_have_to(self):
         import contextlib, io, slot
@@ -3573,7 +3956,7 @@ class ProofWorker2(ProofWorkerWorld):
         self.assertEqual(words[words.index('--permission-mode') + 1], 'dontAsk')
         self.assertNotIn('bypassPermissions', self.line(f))
         settings = json.loads(Path(words[words.index('--settings') + 1]).read_text())
-        self.assertEqual(set(settings), {'sandbox', 'permissions', 'env', 'autoMemoryEnabled'})
+        self.assertEqual(set(settings), {'sandbox', 'permissions', 'env', 'autoMemoryEnabled', 'claudeMdExcludes'})
         self.assertEqual(set(settings['permissions']), {'allow', 'deny'})
         self.assertEqual(sorted(settings['permissions']['allow']), ['Bash', 'Glob', 'Grep', 'Read'])
         self.assertIs(settings['sandbox']['autoAllowBashIfSandboxed'], True)
@@ -5631,7 +6014,7 @@ class ReviewLens(ReviewAgentWorld):
         self.extra = {'review_daily_cost_cap': cap, **({'prices': {'m': '1 1 1 1'}} if prices else {})}
 
     def spend(self, dollars, at=None, session='sess-spent'):
-        agent.diary(self.bot, 'review-agent', 'review', at or self.now, 'spawn', refs=['x'], worker=session)
+        agent.diary(self.bot, 'review-agent', 'review', at or self.now + 60, 'spawn', refs=['x'], worker=session)
         self.cost[session] = dollars
 
     def brief_file(self):
@@ -6114,6 +6497,33 @@ class LensSettings(ReviewAgentWorld):
                 self.assertTrue(notice)
                 self.ledger().unlink()
                 self.cost.clear()
+
+    def test_a_wrong_typed_line_or_a_spawn_with_no_valid_session_name_holds_the_cap_for_its_own_day_only(self):
+        for line in ('{"sid": "a", "ts": 7, "ev": "note"}', '{"ev": "spawn", "worker": "b"}', '{"sid": "a b", "ev": "spawn", "worker": "b"}'):
+            with self.subTest(line=line):
+                self.priced_day()
+                with self.ledger().open('a') as f:
+                    f.write(line + '\n')
+                self.assertEqual(self.reviewer()[0], 'single')
+                self.now += 86400
+                self.assertEqual(self.reviewer(), ('lens', None))
+
+    def test_a_day_that_went_on_in_a_second_file_stays_at_the_cap_once_the_first_is_mended(self):
+        self.priced_day()
+        mend = testenv.spoil(self.ledger(), 'folder')
+        self.assertEqual(agent.day_ledger(self.bot, 'review-agent', 'review', self.now), f'{self.ledger().stem}x')
+        mend()
+        self.assertEqual(self.reviewer()[0], 'single')
+
+    def test_a_day_that_went_on_in_a_third_file_stays_at_the_cap_whichever_of_the_others_is_there(self):
+        self.priced_day()
+        first, second = self.ledger(), self.ledger().with_name(f'{self.ledger().stem}x.jsonl')
+        mends = [testenv.spoil(f, 'folder') for f in (first, second)]
+        self.assertEqual(agent.day_ledger(self.bot, 'review-agent', 'review', self.now), f'{first.stem}xx')
+        for mend in mends:
+            mend()
+        self.assertFalse(second.exists())
+        self.assertEqual(self.reviewer()[0], 'single')
 
     def test_a_ledger_that_is_a_folder_a_link_or_unreadable_counts_as_the_cap_spent(self):
         import shutil

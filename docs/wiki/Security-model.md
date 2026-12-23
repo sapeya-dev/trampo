@@ -52,8 +52,10 @@ and a grant is written only on an approver's yes. That refusal is a guard that r
 Known limits.
 
 1. **A typed yes.** A message a person typed in this session that names the subject and agrees. A message with a
-   refusal or a condition is a no. When in doubt it is a no. It counts only when the person at the keyboard is an
+   refusal or a condition is a no, and the subject's own name is not read as either. When in doubt it is a no. It counts only when the person at the keyboard is an
    approver.
+   A message typed while the assistant is working counts once it is delivered, placed by when it was typed.
+   A yes typed that way must name the subject.
 2. **A bare yes through the ask slot.** The reply must be the approver's latest on an ask for the same subject,
    not withdrawn, and a bare yes. A yes with a condition is a new question.
 3. **A standing grant.** See below.
@@ -65,14 +67,21 @@ unanswered ask is a no.
 
 - **The team's gated commands.** `gated_commands:` in `workspace.yaml` maps a plain name to a pattern over the
   words of a shell command. A matching command waits for a yes.
-- **Control files.** `workspace.yaml`, `constitution.md`, `memory/shared/grants.md`,
+- **Control files.** `AGENTS.md` and `CLAUDE.md` at the top of the workspace, `workspace.yaml`, `constitution.md`, `memory/shared/grants.md`,
   `memory/shared/approval-gates.md`, `.claude/settings.json`, and everything under `slots/`, `agents/`,
-  `findings/`, `.claude/hooks/`, `.claude/agents/` and `.claude/skills/`. They decide what the assistant may do. `modes/` is
+  `findings/`, `.claude/hooks/`, `.claude/agents/` and `.claude/skills/`. They decide what the assistant may do, or
+  what every session is told. `AGENTS.md` and `CLAUDE.md` anywhere else, such as in a code repository, are ordinary files, and a yes naming
+  one by its path (`code/app/AGENTS.md`) does not open the workspace's own; that holds for every control file. `modes/` is
   not on the list: working instructions are edited directly. The assistant writes a control file only on an
   approver's yes that names it. A file at the workspace root is named by its name (`workspace.yaml`). The settings
   file is named as `.claude/settings.json`. A control folder is named by its path with the slash (`slots/`,
   `agents/`, `findings/`, `.claude/hooks/`, `.claude/agents/`) or by the path of the file being changed. The folder's word alone
   does not count. A skill is named as `skills/<name>`.
+- **Removing a control file or moving it away** waits for the same yes as writing it: with `rm`, `rmdir`, `unlink`, `mv`,
+  `git rm` or `git mv`, by its name, with the folder that holds it (also as `.` inside it) or by a pattern that matches
+  it. Several need one command and one yes each. The same goes for `git clean -f`, `git reset --hard`,
+  `git restore`, `git stash` and a forced `git checkout` or `git switch` when git, asked with a dry run or a comparison, says that a
+  control file would go. When several would go together, a person runs the command. A plain switch to another branch asks nothing.
 - **Outside the workspace, when the team turns it on.** With `outside: ask-first`, a file tool's write outside the
   workspace, the temp folder and the declared working areas waits for a yes. Off by default.
 - **The team copy.** On git the hooks read the team's rules from `refs/remotes/origin/<branch>`, named in full and
@@ -83,9 +92,52 @@ unanswered ask is a no.
   another language passes them. Behind them, the backstop for the team copy is origin's own protection: a protected
   branch that takes changes only through review, which setup tells a team to turn on.
 
-On git a control-file change also needs an `Approved-by:` line on its commit, tied to a recorded yes. The pre-push
-hook refuses a control-file change headed for the team branch without it. One record covers one commit. The text
-of the change is not bound to the yes. The branch rule on the code host is what stands behind that.
+On git a control-file change also needs an `Approved-by:` line on its commit, tied to a recorded yes. The pre-push hook
+refuses a control-file change headed for the team branch without it. One yes covers one commit. A yes is the typed
+message or the reply its record points to, with its gate and its subject, so a copy of a used record under a new id is
+refused, from any clone. Which yes was used is read from the whole history, in git's own objects: no git setting, work
+tree, current folder, graft or replace ref of the person who pushes brings one back, and a shallow clone has to fetch
+the rest first. That holds for a push the check runs on. One that skips the check meets only the gate hook and the
+branch rule on the code host. The same words typed again later are a new yes. A record that is new to the team's copy
+must carry the text and the time of a message in the transcript, and a record a commit cites may not leave the ledger
+or change in it.
+
+Every commit in the push is read, the first commit of a merged branch included, and so is every kind of change: a
+deletion, a rename, a file mode, a link or a submodule in place of a file or of a whole control folder. A name counts in
+any letter case and with any characters in it. After a push the check allows, each control file reads as the team last
+shared it, or as an approver said yes to in a commit that already had the team's last change to that file in its history.
+Names that differ only in the case of the letters a to z count as one file here, since a clone on a disk that ignores case
+holds only one of them. What is left: names that such a disk takes for one by any other letter (`É` and `é`, or the long
+`ſ` and `s`) each count as a file of their own, so an approved change to one can come in beside a later change to the
+other. And when the team's copy already holds two spellings, a change to one needs a yes and says nothing about the other,
+so after an approved deletion of one, such a clone reads the other in its place.
+So a merge needs its own yes when its version is in no parent, or when it replaces what the team reads now by a version
+written without it: an approver the team removed doesn't come back through an edit approved on a branch that had not seen
+the removal. A merge needs none for bringing in approved changes, or for settling a conflict with the team's version,
+also when the team changes the file again before the push.
+
+A branch whose name differs from the team branch only in letter case, any letter's, or in how an accent is stored may
+be the same branch to the remote, and the check can't see the remote's disk. A push that creates or deletes such a
+branch is refused. One that updates it is checked as a push to the team branch, against the team's copy as this clone
+last fetched it. So once the team changes a control file, that branch has to take the team branch in before its next
+push, and it can still undo a control-file change that the clone has not fetched.
+
+Known limits: a copy that reached the team branch before this rule, or past the hook, with another time or none cannot
+be told from a second message.
+
+A merge yes is used once for each review it names. It counts as used by the message's hash or the reply's id, the gate
+and the review, in any letter case, so a copy of a used record opens no second merge because its time, session or
+approver was changed. The same words typed again are no new yes, whoever types them: the refused merge asks for other
+words, such as the full head commit. A yes is used up when the code host reports the merge done, not when it refuses or
+fails. A merge reads the ledger alone and never the transcript, so that it also runs on a machine without it. These
+still pass: a record written by hand, which a copy with an invented hash, with its hash removed or given another
+review's id is; a used record copied under the id of the line that records its use, which hides that use because the
+first of two lines with one id counts; a copy of a record whose use this clone has not received; one message for a review
+written in two ways that differ in more than letter case, such as `#R1` and `R1`, on a code host that takes both; and
+two merges of one review started at the same moment, which both reach the code host. What stands before the first is the gate hook, which keeps a session from
+writing the ledger.
+
+The text of the change is not bound to the yes. The branch rule on the code host is what stands behind that.
 
 ## The never list
 
@@ -97,7 +149,11 @@ The push hook refuses a commit that makes such a change without that yes. Behind
 commit on the team branch, whatever author it names, and tells a person once of any that changed a control file without
 the yes the hook accepts, and of any whose changed paths git cannot list. So a change pushed from a machine without the
 hook, or with it off, is seen within a tick. A person reverts it or approves it by name. `agent.py monitor <name>
---dry-run` prints it as `would tell:`.
+--dry-run` prints it as `would tell:`. The monitor counts a used yes by its record's id alone, so that commits already
+on the branch stay valid: it does not tell of a commit that cites a copied record. In a shallow clone it knows only the
+uses in the commits that clone holds. It always tells of a merged commit with no parent that holds a control file, since
+nothing there says who the approvers were. It does not tell of a merge that settled a conflict by keeping one side whole,
+since the history does not say which side was the team's.
 
 The gate hook also refuses a session's write to: the declared name and working areas in the machine's config
 folder, the git user name, the ask slot's records, the session ledger, the runtime's own transcripts (the one the
@@ -128,6 +184,25 @@ A standing grant is a written entry in `memory/shared/grants.md` that opens a ga
   outside the repository is written.
 - The install writes `pre-push` and `prepare-commit-msg`. A hook already there is renamed to `<name>.next` and
   still runs after the installed one.
+- The installed hooks start Python isolated and in UTF-8: `PYTHONPATH`, `PYTHONHOME` and modules in the current folder have
+  no say in them. A hook installed by an earlier version is replaced at the next session start.
+- Before it runs a chained hook, the pre-push hook sets `TRAMPO_PASS_PRE_PUSH`. A pre-push hook that finds it set does
+  the whole check and runs no chained hook, so nothing calls itself without end. Setting it by hand skips the chained
+  hooks, and the check only where another hook runs first and closes the input of ours. A chained hook may call back
+  from a folder that is in no repository: the push is then judged as the workspace's own. One that closed its input
+  hands over no refs, so that second run has nothing to judge: git handed them to the first run, which judged them. With
+  the terminal as input the check refuses the push, marked or not, and so it does with a closed input and no mark.
+- An empty input, or a closed one with the mark set, reads as a push of nothing, and the push goes on. That is a gap
+  where git runs another hook first, such as a machine-wide one set after the install, and that hook keeps the refs to
+  itself: the push goes unchecked. The check then says on the terminal that it judged nothing, which hook runs first,
+  and what puts the check first: a command to paste (`prepush.py install <workspace>`; a session start does the same,
+  and a repository that sets its own `core.hooksPath` unsets it first), or to push without the `core.hooksPath` setting
+  given to that one push. It says so too when that hook passes its input on and nothing is new, since the two look the
+  same. When the check runs first it says nothing, and when git can't tell which hook it runs, or takes over 5 seconds,
+  it says nothing either (issue #254). It is silent too for a push from a linked worktree whose own or relative
+  `core.hooksPath` runs another hook, since it asks git from the workspace's folder.
+- A push is the workspace's own when git's answer says so or when the hook runs in the workspace's top folder. So a push
+  told of a copy of the git folder is checked from there too. From a linked worktree or any other folder it is not.
 - Where the machine's git config names one hooks folder for every repository, that folder is left as it is. The
   install sets the repository's own local hooks-path setting to its `.git/hooks` folder and writes pass-through
   stubs there, so the machine's hooks still run for the workspace.
@@ -145,7 +220,20 @@ A standing grant is a written entry in `memory/shared/grants.md` that opens a ga
   `--dereference-recursive`, `-d recurse`, `-drecurse` or `--directories=recurse` (and `--directories recurse`), and
   follows links for `-R` and `--dereference-recursive`; rg always walks, and counts a hidden file only with
   `--hidden`, `-.`, or `-u` given twice (`-uu`, `-u -u`, `--unrestricted` twice). rg's `-L` follows links and prints
-  matches, so it is not read as grep's quiet `-L`. A Grep glob is refused when it names a `.env` or settings file
+  matches, so it is not read as grep's quiet `-L`. When a line changes folder (`cd`, `chdir`, `pushd`, `popd`, also in a
+  `( )` or `{ }` group, a loop, a function, `eval`, a substitution or a `bash -c`), each command after the change is judged
+  in the start folder and in every folder the change may lead to, whether or not the shell is still there. A recursive
+  search after a change to a folder the text does not tell (`cd "$X"`, `cd $(...)`, a first `cd -`) is refused, and so is a
+  search on a line with more than 16 folders or 1000 commands to judge. A refusal is lifted for one shape only, matched
+  whole: one `grep`, `egrep` or `fgrep` with literal words, after nothing, after `cd <existing folder> &&` or after
+  `cd "$(git rev-parse --show-toplevel)" &&` spelled exactly so, then nothing
+  or `head`, `tail`, `wc`, `sort` or `uniq`, with no redirect but `2>/dev/null` and `2>&1`. For the second `cd` the check
+  asks git itself for the top folder, waits at most 2 seconds, and never runs text from the line; with no answer, as
+  outside a repository, the search stays refused. One pair of brackets around the whole line, `(cd <folder> && <search>)`,
+  changes nothing: it is judged as the line inside. After the `cd`, it runs when no
+  secret file is under what it reads, `node_modules` and `.git` included, whatever the start folder holds. With
+  `--include=<pattern>` it runs beside secret files when no pattern takes the name of one: a pattern is a literal name, or
+  `*` and a literal ending. Only `-r` recurses there, since `-R` and the macOS `-S` follow links. A Grep glob is refused when it names a `.env` or settings file
   (`settings.local.json`, `*.settings.json`), and is otherwise matched against `.env` files only, so a broad glob such
   as `*.json` can reach a settings file; a Read or shell command naming one is still refused. A command substitution
   inside a heredoc body that is data (a quoted delimiter, fed to `cat`, `tee` or a commit message, on a line where
@@ -183,12 +271,34 @@ A standing grant is a written entry in `memory/shared/grants.md` that opens a ga
   - a secret file under `node_modules` or `.git`, which the walk skips;
   - a link swapped between the check and the run, as for every file check;
   - a shell search over more than 5000 folders, judged by what the walk saw (the Grep tool still refuses past the
-    limit).
+    limit). With `--include`, a secret file past the limit with an unusual name (`.env.ts` for `*.ts`) is not seen;
+  - a folder an option names: `env -C ../c grep -rn x .`, `git -C .. grep --no-index x`, `make -C ../c`;
+  - a `cd` between escaped quotes inside a quoted program: `bash -c "cd \"../c\" && grep -rn x ."`;
+  - a `cd` in a script, a sourced file, or a function or alias defined elsewhere;
+  - a folder the line itself makes, replaces or fills before the `cd` (`rm -rf b; ln -s ../c b; cd b && grep -rn x .`),
+    judged as it stands before the run;
+  - `--include` and its pattern as two words with no folder named: `grep -rn --include '*' x`;
+  - `rg` without `--hidden` over a worker's settings file, and `cat settings.json`, in a folder the text does not tell;
+  - a program other than grep or rg given a link to a secret file: `cat <a link to it>`;
+  - a program that reads a whole folder: `tar cf - .`;
+  - files another program finds and hands on: `find . -exec cat {} +`;
+  - a `cd` inside a program given to a shell with its options in one word: `bash -lc "cd ../c; grep -rn x ."`;
+  - `grep x .` without `-r`, where the shell's `grep` is set to search folders by default;
+  - a search in a group with no `cd`, or in one a redirect follows: `(grep -rn x .)`, `(cd ../c && grep -rn x .) 2>/dev/null`;
+  - a `git` replaced, or a `GIT_DIR` or `GIT_WORK_TREE` set, only in the shell's own start files, which moves the top
+    folder for the shell and not for the check.
 - A false refusal the check keeps: text that only names a secret file, such as a grep pattern for the runtime's
   settings file or a script that mentions it, is refused as a read, since the check cannot tell that text from a real
   read. The way around: search with the Grep tool, give the pattern after `-e` in quotes or in a pattern file, and
   write a script that names the file with the file tool.
-- Another runtime that only reads `AGENTS.md` gets the rules as text and none of the hooks.
+- False refusals the check keeps around folders: a search in a clean folder after `cd <folder>;`, two `cd`s or a group
+  other than `(cd <folder> && <search>)`, when the start folder holds a secret file; a search after a subshell that visited one; and a search in a folder the text
+  does not tell, such as one held in a variable (`cd "$REPO"`, `for d in a b; do (cd $d && ...); done`). The way
+  around: `cd <folder> && grep -rn x .` alone on the line with the folder written out, or the folder as grep's argument.
+- `mask.py` counts only as the last stage of the pipe that prints: a `{ }` group in front of it, or a stage after it, is
+  judged as if it were not there.
+- Another runtime that only reads `AGENTS.md` gets the rules as text and none of the hooks, and the team's own rules only
+  when it opens `constitution.md`, which that file names.
 
 ## The backstop each gated action must name
 
@@ -210,22 +320,152 @@ per gate. The health check warns while one is missing, and keeps warning while o
 
 These are stated in `core/protocols/gates.md` as known ways past the hooks.
 
+- A shell command with a line that ends in a backslash is read both ways: as written, then, when that lets it through, with
+  each such line joined to the next. The second reading knows no quotes, comments or heredocs, and it can only add a
+  refusal. It may refuse text bash keeps on two lines, such as a quoted note that names a control file. One case passes
+  that the text as written refuses: a gated command with its item on the next line (`./send.sh \` and then the item), when
+  the item has its yes and the command holds no quote, `#`, backtick, `$`, `<<` or unusual space. PowerShell text and
+  code in another language are read only as written.
+  What the one-line form of a command gets past a check, its split form may too. A command after a comment that ends in
+  a backslash is missed by the `secret-read` check. A second reading that is not done 10 seconds into the hook is
+  dropped, so a very long command that only this reading would refuse goes through.
+- A command in a `{ }` or `( )` group, a loop, an `if`, a `case`, a function (also one that is only defined), a
+  substitution, or after `!`, `time` or `coproc` is read as if it stood alone in the folder it runs in: a `cd` in round
+  brackets, a substitution, a pipeline or a `&` ends with it, one in curly brackets, an `if` or a loop stays. Where the
+  text can't tell the folder, a check that needs it lets the command through: after branches that end in different
+  folders, after a `cd` behind `||`, and for a function's commands when a later `cd` moves. An `if`, a `&&` or a loop
+  with a `cd` is read as if it ran once. The agent check does not read a quoted argument this way, so a commit message
+  in single quotes that names a command in backticks passes in a worker, and so does a group inside a text given to a
+  shell: `bash -c '(launchctl load x)'`. Still missed: a command in a heredoc whose body
+  is given to a shell, or in a `case` inside a substitution that is an argument (`cat "$(case a in a) ...;; esac)"`,
+  `cat <(case a in a) ...;; esac)`); a control file written, or a push piped, in backticks or a quoted substitution; and
+  zsh's own forms `repeat 3 { }`, `=( )`, `{x}` with no spaces and `if [[ ]] { }`.
+- **A `cd` or `pushd` that fails leaves the shell where it was.** When its folder can't be entered at the moment the gate
+  looks, what follows is judged in both folders and the stricter answer counts. What only runs when the `cd` worked is not:
+  the commands tied to it by `&&`, and those after `|| exit` or `|| { echo ...; exit 1; }` with nothing but `echo` and
+  `printf` before the `exit`. Every folder that `..` leaves has to be there too, as in the shell: `cd nope/../sub` fails.
+  So a line that makes a folder first (`mkdir x; cd x; ...`), one that relies on `set -e`, `if cd x; then ...; fi`,
+  `if ! cd x; then exit 1; fi; ...` and `cd x && a || exit 1; ...` are judged in the first folder too, and so is a `cd`
+  over a link where the text and the disk lead to different folders and one of them is missing.
+  The refusal names what works: `cd <folder> && ...`, or full paths. Still read as if the `cd` had worked: a folder with
+  `$`, a backtick, a pattern or `{` in its name, a `cd` that may not have run (`true || cd sub; ...`,
+  `if cd nope; then cd sub; fi; ...`), one in a function that is called, a `cd` with a word too many, a folder removed
+  between the look and the run, a line that mixes a folder it makes first with a `cd` that fails, and a line that gives
+  `exit`, `echo` or `printf` another meaning first.
 - A hook that reads a command is passed by rewording it: quoting, a variable, a wrapper script, a function,
   command substitution, a tool the wiring does not list.
+- A shell write to the workspace's own `AGENTS.md` or `CLAUDE.md` passes the gate hook when the text can't tell which
+  file it is, such as `echo x > "$DIR/CLAUDE.md"`; the pre-push check still refuses its commit. After a `cd` whose path has
+  4,096 characters or more and stays long without its `./` and `sub/..`, such a write is refused by the file's name. A file
+  one of them imports or links to, other than `constitution.md`, and the other files the runtime loads (`CLAUDE.local.md`,
+  `.claude/CLAUDE.md`, `.claude/rules/`) change with no yes: a reviewer reads those.
+- A control file can still be removed without a yes by a plain `git switch` or `git checkout` to a commit that lacks it (it stays
+  in the branch that was left), by the git forms the check does not read (`git merge`, `git pull`, `git rebase`, `git reset --keep`,
+  `git stash pop`, `git checkout --no-overlay` and the others in `core/protocols/gates.md`),
+  `git rm --cached`, `find -delete`, `ls slots/* | xargs rm`, a script, a name spelled with braces or a variable, or with the whole
+  workspace folder by its name.
+  The pre-push check refuses the commit that shares the removal. A file that was never committed has no such backstop, and
+  neither have four gaps: the whole workspace
+  folder by its name, a control file by the real path of a linked folder outside the workspace, the hooks' own memory in
+  the machine's config folder, and a damaged file under `.trampo/state/`.
 - A hook that times out or throws lets the call through. Every hook lets the call through when it cannot tell.
+  The gate hook has 15 seconds. The time it takes grows with the
+  length of a command and not with its square, so 200 KB in any shape measured is answered in a few seconds. What can still
+  outlast its limit: a command of a megabyte or more, and a pattern of the team's own under `gated_commands` that is slow on
+  long text.
   Inside the gate, each check runs on its own: one that throws is skipped, and the checks after it still run and may
   refuse. The skip is logged by name in the workspace's `.trampo/state/hook-log.jsonl` when the call is in a workspace
   the hook can find; outside one, nothing is logged.
   The one check that refuses when unsure is git's pre-push hook.
+- A call answers to every folder with a `workspace.yaml` above the session's folder or the file it writes, each with its
+  own settings and records, so a second file adds refusals and removes none. What stays open:
+  - A session that moves to an unrelated folder with a `workspace.yaml` answers to that file, as between two workspaces
+    side by side. The gated commands of the workspace it left are not asked there.
+  - The gate is off once the workspace's own `workspace.yaml` is gone. Removing it waits for a yes in the forms above; the
+    others, such as renaming the workspace folder, pass.
+  - A check that needs more than its share of the time beside other files is stopped, as a hook that times out is. A
+    read of a file of several GB cannot be stopped midway, so a few of them can use up the hook's whole time.
+  - Beside another file, a `workspace.yaml` over 64 KB is passed over. The health check warns of it.
 - The transcript and the records a yes is read from are ordinary files on the machine, and so is git's hook file.
   The guard on them is a hook that reads commands, so it can be passed the same way.
+- A no typed while a call is running is seen only once the runtime delivers it, when that call ends. It does not stop
+  a gated call already let through: interrupt the turn for that.
 - A machine where no session has run has no pre-push hook, and a person can skip it.
+- The pre-push hook runs in git's own push from a repository where a session start installed it, and nowhere else. The
+  gate hook refuses the plain forms of a push that skips it, written out in a folder the text tells. These get past both:
+  - `git send-pack`, or `git config core.hooksPath <folder>` and a push after it, in a folder the text doesn't tell:
+    `cd "$DIR" && git send-pack ...`, `git -C "$DIR"`, after `cd -` or `popd`, or after a `cd` that may not have run;
+  - the hooks folder moved in another way: the `core` section removed, or a config file outside the repository written
+    with `--file`;
+  - an alias stored earlier that runs `git send-pack`, a program name built at run time, and a script or another
+    language that pushes;
+  - a push from another clone of the workspace, where no session has run, or one told of a copy of its git folder from
+    anywhere but the workspace's top folder;
+  - a call from outside the workspace that names it with `git -C`;
+  - a hook file made not executable;
+  - a change on the remote's side: a remote that is a folder on this machine or a host the account can log in to
+    (a fetch or a ref written there, `git receive-pack` run by hand), a bundle fetched there, and the code host's own page
+    or interface;
+  - a remote helper (`git remote-https`) driven by hand, and a program with its own git that runs no hooks.
+
+  `git svn dcommit` and `git p4 submit` run no pre-push hook either. They send to another system and don't move the
+  team branch. The backstop for all of these is the branch rule on the code host.
+- The pre-push check asks every workspace of the repository that a session started in. One besides the last stops
+  counting once its `workspace.yaml` is gone, from the team branch too if it was there, or once its folder is gone or
+  renamed. With the file gone from disk the check takes the team branch to be `main`, so a team on another branch has no
+  check from that workspace until the file is back.
 - Identity is declared, never proven. There are no signatures and no cryptography.
 - The QA verdict a card needs before it closes as done is one line in `sessions/<card>/qa-report.md`, a file the
   assistant writes. The close reads the line. Nothing checks that QA ran, that a separate helper ran it, or that
   the evidence above the line is true. A person who needs to know reads the report.
 - A worker loads the hooks only if the plugin is enabled for its session, and sub-agents a worker starts are not
   known to load them.
+- A dispatched worker's shell writes its checkout and that checkout's git paths, its own record, `telemetry/events/`, this
+  copy's `.trampo/state/` without the folders a yes, an item or a proof is read from, the team's `run: writable_dirs` and
+  the runtime's temporary folder. The rest of the workspace is refused, names that do not exist yet included: control
+  files, instruction files, runbooks, `.trampo/agents/` and other items' records (new). The runtime lets a session's shell
+  write the whole folder it starts in, whatever its settings say, so this rests on the worker starting in its record
+  folder. It was checked with a script in one print-mode session on macOS, and on Linux in a container, where the
+  runtime's own sandbox package ran the same rules. What stays open:
+  - Not tested: a background worker with a login, and whether the rules are still there after a resume or a compaction.
+  - The start check compares the command as it was typed with the line dispatch printed. A card agent's worker is started by the team's own program, which
+    no check reads: start it in the record folder too, as the example in `docs/agents.md` does.
+  - A folder built elsewhere and then moved into the record brings its `CLAUDE.md` or `.claude/` along, since the sandbox
+    judges only the folder that is moved. On Linux, which takes no pattern, a script can also write such a file below the top of
+    the record, and a `workspace.yaml` anywhere in it. Workers, read workers and every session under the team's `claudeMdExcludes` line load no instructions
+    from there. A skill in such a folder is not covered by that setting: a session with no sandbox that reads a file
+    beside it is shown the skill. So the health check fails on any such file, and dispatch, publish and confirm stop
+    until a person has read it and removed it.
+  - That line also leaves out the instruction files of any other folder named `sessions` a person's session reads, a code
+    repository's included. A workspace kept under a folder of that name would lose its own rules, and the health check
+    warns.
+  - The runtime itself refuses a shell write to some files of a checkout, such as `.claude/skills/`,
+    `.claude/settings.json`, `.mcp.json` and a new `.claude/`. A merge or a rebase that changes one stops half-way, as it
+    did before: the worker parks, and a person does that step. The checkout's `CLAUDE.md` and `AGENTS.md` are the
+    worker's to change.
+- A worker's session does not start from the environment of the shell that typed its start: the runtime's background
+  service gives it its own, which may hold a person's credentials. A worker's and a read worker's sandbox takes a
+  fixed list of credential variables from every shell command, by name (`DENIED_ENV` in `core/scripts/common.py`: code
+  host, package registry, cloud, database and model logins, and `SSH_AUTH_SOCK`, which lends the person's keys), and
+  the names under `run: denied_env`. A worker keeps a listed name the team sets under `run: credential_env`, with the
+  team's value. The sandbox rule was checked with five names, in one worker's background session on macOS, and not on
+  Linux or in a read worker. Dispatch warns of credential-like names that neither list nor `credential_env` covers, but
+  sees only its own shell, and leaves out the ones the runtime sets for its own tools, such as
+  `CLAUDE_CODE_MESSAGING_TOKEN`, which a worker keeps. Every other variable the service holds still reaches the
+  worker's commands, and hooks and local tool servers run outside the sandbox and get all of them. The runtime's
+  own scrub of credential-like names (`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`) is not turned on. In a hook it also took `XDG_CACHE_HOME`,
+  `XDG_DATA_HOME` and `XDG_STATE_HOME`, and declared `run: credential_env` values whose names look like credentials. A
+  worker's caches are set by the first, and its hooks find the binding that holds it by `XDG_CONFIG_HOME`, of the same
+  family, when a person moved that folder.
+- Every session on the machine can message a worker that was dispatched from a session with an address. The worker's goal
+  names that address and says to follow no other sender, whatever a message's text claims. That is an instruction to the
+  model, not a fence. A restarted controller has a new address, and its workers are right to ignore it: no file or
+  command tells a running worker of a new one, since a session with no sandbox, an unattended agent's included, could
+  write there too. The controller replaces the worker through `run.py dispatch`, or a person types one line in the
+  worker's session (new). What stays open:
+  - A session with a shell and no sandbox can stop a worker and dispatch its item again from its own address, as before.
+  - On the one machine looked at, an address is named after its session's process id, which the system can give to
+    another session once the controller is gone. A worker would follow that one.
 - The health check's search for secrets and personal data is a guess from patterns.
 - Text from a slot, a record, a memory entry or a pasted page is treated as content to analyse and never a
   command. The scripts mark it as data. Following that rule is prose, not code.

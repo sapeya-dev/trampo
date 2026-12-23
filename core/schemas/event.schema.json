@@ -36,7 +36,7 @@
             "review",
             "monitor"
           ],
-          "description": "the mode the session runs in"
+          "description": "the mode the session runs in, which a ledger keeps from its start line; on a spawn, the helper's own"
         },
         {
           "type": "string",
@@ -180,7 +180,7 @@
         "card-raised",
         "handed-off"
       ],
-      "description": "on an end"
+      "description": "on an end, or the spawn of a helper that finished a review"
     },
     "goal_met": {
       "type": "string",
@@ -191,7 +191,7 @@
       "items": {
         "type": "string"
       },
-      "description": "what the line points at; on a settle, the finding the slot read back settled"
+      "description": "what the line points at; on a settle, the finding the slot read back settled; on the end of a review, or the spawn of a helper that finished one, the review request and the full head commit it read, in that order"
     },
     "min": {
       "type": "integer",
@@ -210,7 +210,7 @@
     },
     "model": {
       "type": "string",
-      "description": "on a spawn"
+      "description": "on a spawn, the model most replies of the worker really used; on the start and the end of a run, the controller's own at that moment; unknown when its transcript does not say"
     },
     "effort": {
       "enum": [
@@ -220,9 +220,14 @@
         "medium",
         "high",
         "xhigh",
-        "max"
+        "max",
+        "unknown"
       ],
-      "description": "on a spawn"
+      "description": "as model, for the effort"
+    },
+    "dispatched": {
+      "type": "boolean",
+      "description": "on a spawn run.py wrote for a dispatched worker, from its transcript; no command takes it"
     },
     "what": {
       "enum": [
@@ -319,7 +324,11 @@
     },
     "sitting": {
       "type": "string",
-      "description": "on an approve, the assistant session"
+      "description": "on an approve, a start, an end and a spawn, the assistant session"
+    },
+    "bound": {
+      "type": "string",
+      "description": "on a start, an end and a spawn, the item whose worker or its helper wrote the line, empty when none did; absent when it could not be told, or on a line written before it was recorded"
     },
     "transcript": {
       "type": "string",
