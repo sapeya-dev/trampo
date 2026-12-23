@@ -1609,6 +1609,19 @@ class Boundary(Case):
             self.assertEqual(prepush.main(['run', str(self.ws), 'origin']), 1)
         self.assertIn('could not', err.getvalue())
 
+    def test_every_refusal_names_the_version_and_the_folder_of_the_check(self):
+        check = f'the pre-push check of version {testenv.VERSION} in {HERE.parent.parent}'
+        with mock.patch('sys.stdin', io.StringIO('nonsense\n')), mock.patch('sys.stderr', io.StringIO()) as err, contextlib.chdir(self.ws):
+            self.assertEqual(prepush.main(['run', str(self.ws), 'origin']), 1)
+        self.assertIn(f'push refused: {check} could not tell', err.getvalue())
+        self.commit('add an approver', 'workspace.yaml', self.more_approvers())
+        self.assertIn(f'push refused, nothing was sent, says {check}:\n- ', self.push().stderr)
+        hook = self.ws / '.git/hooks/pre-push'
+        hook.write_text(hook.read_text().replace(f'insert(0, {str(HERE)!r})', "insert(0, '/gone/core/scripts')"))
+        r = subprocess.run([str(hook), 'origin'], cwd=self.ws, input='', capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f'push refused: {check} could not load', r.stderr)
+
     def test_other_branches_are_not_its_business(self):
         testenv.sh(self.ws, 'git', 'checkout', '-q', '-b', 'draft')
         self.commit('draft', 'workspace.yaml', self.more_approvers())
@@ -2183,7 +2196,7 @@ class NothingReachedTheCheck(MachineWideHooksWorld):
         r = self.push()
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(testenv.sh(self.origin, 'git', 'rev-parse', 'main'), team)
-        self.assertIn('push refused: the pre-push check could not tell whether this push is in order (no pushed refs reach it: the hook '
+        self.assertIn(f'push refused: the pre-push check {prepush.named_install(prepush.HERE)} could not tell whether this push is in order (no pushed refs reach it: the hook '
                       'that calls this check has to pass its own input on). Fix what it names and push again', r.stderr)
         self.assertNotIn(self.SAID, r.stderr)
 

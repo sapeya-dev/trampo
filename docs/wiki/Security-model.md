@@ -185,7 +185,13 @@ A standing grant is a written entry in `memory/shared/grants.md` that opens a ga
 - The install writes `pre-push` and `prepare-commit-msg`. A hook already there is renamed to `<name>.next` and
   still runs after the installed one.
 - The installed hooks start Python isolated and in UTF-8: `PYTHONPATH`, `PYTHONHOME` and modules in the current folder have
-  no say in them. A hook installed by an earlier version is replaced at the next session start.
+  no say in them.
+- Each session start installs its own version's hooks, also over those of a newer one. When the pre-push check in place was
+  another install's, the step says so in one line for the person: the version and folder that were there, those that are
+  there now, and how to put the other one back. It says when that folder is gone or its version can't be read. The same
+  folder and a first install say nothing. Versions up to 0.13.0 replace it in silence, so while two installs stand side by
+  side, start every session with the one you mean to keep.
+- A refusal of the pre-push check names the version and the folder of the check that refused.
 - Before it runs a chained hook, the pre-push hook sets `TRAMPO_PASS_PRE_PUSH`. A pre-push hook that finds it set does
   the whole check and runs no chained hook, so nothing calls itself without end. Setting it by hand skips the chained
   hooks, and the check only where another hook runs first and closes the input of ours. A chained hook may call back

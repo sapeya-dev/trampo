@@ -2380,9 +2380,14 @@ def install_hooks(ws, beside, data):
     # the runtime's own word for where its transcripts are, not a variable a later command could set
     given = data.get('transcript_path')
     named = isinstance(given, str) and os.path.isabs(given) and given.endswith('.jsonl')
-    kept = []
+    kept, other = [], prepush.other_install(ws)
     prepush.install(ws, Path(given).parent.parent if named else None, kept=kept, beside=beside)
-    return [f'Trampo: {prepush.kept_note(prepush.hooks_dir(ws), kept)}. Tell the person.'] if kept else []
+    said = [f'Trampo: {prepush.kept_note(prepush.hooks_dir(ws), kept)}. Tell the person.'] if kept else []
+    if other:
+        back = ' To put the other one back, start a session that loads the plugin from that folder.' if os.path.isdir(other) else ''
+        said.append(f"Trampo: this session start replaced git's pre-push check {prepush.named_install(other)} with the one "
+                    f'{prepush.named_install(prepush.HERE)}.{back} Tell the person.')
+    return said
 
 
 def start(data):
