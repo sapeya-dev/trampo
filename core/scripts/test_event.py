@@ -1440,6 +1440,8 @@ class PromotionHalfway(Case):
         return [e['ev'] for e in common.load_events(self.ws)[0] if e.get('path', '').startswith('runbooks/')]
 
     def run_said(self, said):
+        for ledger in (Path(self.ws) / 'telemetry/events').iterdir():
+            ledger.write_text(re.sub(r'"ts": "\d{4}', '"ts": "2020', ledger.read_text()))
         r = subprocess.run(re.search(r'run `(.+)`$', said)[1], shell=True, cwd='/', capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
         self.assertEqual(r.returncode, 0, r.stderr)
 
