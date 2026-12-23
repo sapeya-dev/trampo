@@ -1161,6 +1161,11 @@ class CardClose(Case):
         'the next entry': 'runbook: billing.md\nlesson: {A}, {B}', 'under a heading': 'runbook: billing.md\n### Notes {A}\n{B}',
         'another item': 'runbook: sessions/item-9/runbooks/ledger.md, sessions/item-9/runbooks/audit.md', 'a flow of the name': 'runbook: flows/ledger.md, flows/audit.md'}
 
+    def forget_promotions(self):
+        """A round that takes the runbooks back takes their ledger lines too, or each reads as a text a person cut."""
+        for ledger in (Path(self.ws) / 'telemetry/events').glob('*.jsonl'):
+            ledger.write_text(''.join(l for l in ledger.read_text().splitlines(True) if json.loads(l)['ev'] != 'write'))
+
     def test_any_ordinary_form_of_the_entry_names_the_drafts_and_a_mention_elsewhere_does_not(self):
         self.card('runbook: none learned')
         self.run_cmd(*self.DONE)
@@ -1168,6 +1173,7 @@ class CardClose(Case):
         for forms, taken in ((self.ENTRIES, True), (self.NAMES_NOTHING, False)):
             for n, (form, entry) in enumerate(forms.items()):
                 with self.subTest(form=form):
+                    self.forget_promotions()
                     for name in ('ledger', 'audit'):
                         (ws / f'runbooks/systems/{name}.md').unlink(missing_ok=True)
                         self.stage(f'{name}.md', f'- fact {taken} {n}\n')
@@ -1211,6 +1217,7 @@ class CardClose(Case):
         self.run_cmd(*self.DONE)
         for n, (form, (entry, taken)) in enumerate(self.MENTIONS.items()):
             with self.subTest(form=form):
+                self.forget_promotions()
                 for name in ('ledger.md', 'CHANGES.md'):
                     (Path(self.ws) / 'runbooks/systems' / name).unlink(missing_ok=True)
                     self.stage(name, f'- fact {n}\n')
@@ -1361,6 +1368,7 @@ class CardClose(Case):
         ws, staged, sid = Path(self.ws), Path(self.ws) / self.ITEM, event.card_sid(self.ws, 'item-12')
         taken, left, steps = 0, 0, 0
         for n in range(400):
+            self.forget_promotions()
             shutil.rmtree(staged, ignore_errors=True)
             shutil.rmtree(ws / 'runbooks')
             (ws / 'runbooks').mkdir()
