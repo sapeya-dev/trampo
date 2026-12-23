@@ -948,10 +948,16 @@ MISSING_NAMED, MISSING_ENTRY, MISSING_ROOM = 5, 900, 1500
 
 def tell_missing(ws):
     """Tell a person of each promotion that what follows for its runbook, the next line or the disk, started without: one
-    notice a day at most, since a worker can write false lines, and what it does not name waits for a later day."""
+    notice a day at most, since a worker can write false lines, and what it does not name waits for a later day. Refusals held
+    outside people hours go out here too."""
+    from agent import Damaged, release_held
+    try:
+        # no agent ticks under this name, and a refusal of a closed card never comes again
+        release_held(ws, 'runbooks', time.time())
+    except (OSError, Damaged):
+        pass
     day = f'runbook missing: {datetime.fromtimestamp(time.time(), timezone.utc):%Y-%m-%d}'
     told = told_before(ws)[1]
-    # a notice held for later is not shown under this name
     if not isinstance(told, dict) or day in told or not hours.open_now(ws, 'people_hours'):
         return []
     events, bad = load_events(ws)
