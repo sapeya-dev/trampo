@@ -547,6 +547,64 @@ def instruction_writes(ws, cmd, cwd, read=shellread.placed_within):
     return [labels - {None} for labels in out if labels != {None}]
 
 
+REMOVERS = ('rm', 'rmdir', 'unlink', 'mv', 'git rm', 'git mv')
+INTO = {'-t', '--target-directory'}
+
+
+def removals(folder, toks):
+    """(the folder it runs in, a path) for each path this command removes or moves away."""
+    rest = toks[shellread.program_at(toks):] or ['']
+    program, (opts, paths) = os.path.basename(rest[0]), shellread.options(rest[1:], (*shellread.GIT_VALUE_OPTIONS, *INTO))
+    if program == 'git':
+        program, paths, folder = ' '.join(['git', *paths[:1]]), paths[1:], os.path.join(folder or '', os.path.expanduser(opts.get('-C', '')))
+    if program not in REMOVERS or program.startswith('git') and {'--cached', '-n', '--dry-run'} & set(opts):
+        return []
+    return [(folder, path) for path in (paths[:-1] if program.endswith('mv') and not INTO & set(opts) else paths)]
+
+
+def controls_in(ws):
+    """A function from a folder and one part of a path to [(path, the labels of the control files there now that go with it)]."""
+    readable_names = lambda folder: [name for found in next(os.walk(folder), ())[1:] for name in found]
+    tops = dict.fromkeys([os.path.abspath(ws), *approval.checkouts(str(ws))])
+    held = [(top, os.path.join(top, rel), approval.control_label(rel + '/x' * (rel in approval.CONTROL_DIRS))) for top in tops for rel in
+            (*approval.CONTROL_FILES, *approval.CONTROL_DIRS, *(f'{d}/{name}' for d in approval.SKILL_DIRS for name in readable_names(os.path.join(top, d)))) if os.path.lexists(os.path.join(top, rel))]
+    labels_of = lambda path: {approval.control_label(path[len(top) + 1:]) for top in tops if path.casefold().startswith(top.casefold() + '/')} - {None}
+    @functools.lru_cache(maxsize=None)
+    def inside_of(start, wild):
+        out = {name.casefold(): (start + name, labels_of(start + name)) for name in (readable_names(start) if wild and labels_of(start + 'x') else ())}
+        for top, path, label in held:
+            if path.casefold().startswith(start.casefold()):
+                name = path.split('/')[start.count('/')]
+                # the workspace's own folder and those above it carry no label
+                out.setdefault(name.casefold(), (start + name, set()))[1].update({label} if start.count('/') > top.count('/') else ())
+        return out
+    def reached(folder, part):
+        start, wild = folder.rstrip('/') + '/', part == '.' or bool(re.search(r'[*?\[]', part))
+        names = inside_of(start, wild)
+        if not wild:
+            return [names.get(part.casefold()) or (start + part, labels_of(start + part))] if os.path.lexists(start + part) else []
+        # reading a pattern takes the square of its length, so one longer than any name counts as matching them all
+        pattern = '*' if part == '.' or len(part) > 255 else part.casefold().replace('[^', '[!')
+        return [names[name] for name in fnmatch.filter(names, pattern) if part[0] == '.' or name[0] != '.']
+    return reached
+
+
+def removed_controls(ws, cmd, cwd):
+    """The labels of the control files the command removes or moves away: by name, with their folder or by a pattern."""
+    paths = dict.fromkeys(found for read in (shellread.placed_within, shellread.placed_if_cd_fails) for folder, toks in read(cmd, cwd) for found in removals(folder, toks) if found[1])
+    reached, real, labels = controls_in(ws) if paths else None, functools.lru_cache(maxsize=None)(os.path.realpath), set()
+    for folder, path in paths:
+        head, rest = re.match(r'(?s)((?:[^*?\[]*/)?(?:\.\.\Z)?)(.*)', os.path.expanduser(path).rstrip('/')).groups()
+        head = os.path.join(os.path.normpath(folder) if folder else '', head)
+        if os.path.isabs(head) and len(head) < shellread.LONGEST_PATH and os.path.isdir(head):
+            # as typed too: a control folder may be a link that leads out of the workspace
+            found = [(at, ()) for at in {os.path.normpath(head), real(head)}]
+            for part in os.path.normpath(rest).split('/'):
+                found = [f for at, _ in found for f in reached(at, part)]
+            labels.update(*(gone for _, gone in found))
+    return labels
+
+
 def written_controls(ws, cmd, cwd=None):
     """(labels, why): the label of every control path the command writes, or why it is refused outright. A note fed
     to cat or handed to the event script may name a control path."""
@@ -554,8 +612,9 @@ def written_controls(ws, cmd, cwd=None):
     stayed = instruction_writes(ws, cmd, cwd or ws, shellread.placed_if_cd_fails)
     if any(UNPLACED in labels for labels in instructions + stayed):
         return set(), UNPLACED
+    removed = guarded(ws, 'removed_controls', lambda: removed_controls(ws, cmd, str(cwd or ws))) or ()
     cmd = shellread.write_texts(cmd)
-    labels = {l for l, pat in control_patterns(ws) if shellread.shell_write(cmd, [pat], raw=True)}.union(*instructions, *stayed)
+    labels = {l for l, pat in control_patterns(ws) if shellread.shell_write(cmd, [pat], raw=True)}.union(*instructions, *stayed, removed)
     for path in shellread.written_among(cmd, {m.group(0) for m in SKILL_PATH.finditer(cmd)}, SKILLS):
         if '..' in path.split('/'):
             return labels, f'{shown(path, 80)} reaches a skill through "..": name the skill\'s own path'
