@@ -89,5 +89,6 @@ and on a refused file type git would take. The session that sees a warning fixes
   background, installs the pre-push hook, and says what the last sync set aside.
 - **storage: files** (a team with no git, on a shared folder). Memory and control files are written through
   `event.py journal`, which keeps every write with its whole text; the health check compares each file with its
-  journal, `--rebuild` puts back a missing one, and a hand edit is shown to a person, then adopted or restored. The
+  journal, `--rebuild` puts back a missing one, and a hand edit is shown to a person, then adopted or restored. A removal the
+  folder does not permit is refused and not recorded. The
   person at the keyboard is the name they declared by hand in the machine's config folder.

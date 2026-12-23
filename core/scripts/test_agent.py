@@ -851,6 +851,16 @@ class PromotedRunbooks(CardAgentWorld):
         self.assertTrue(self.in_git(self.REL))
         self.assertIn('the export moved', self.git('show', 'HEAD:runbooks/systems/billing.md'))
 
+    def test_a_promotion_stopped_halfway_is_told_once_by_a_tick_after_its_item_is_done(self):
+        self.stage('billing.md', '- the export moved\n')
+        with mock.patch.object(Path, 'replace', side_effect=OSError(5, 'Input/output error')):
+            event.promote_runbooks(self.bot, self.item)
+        run.slot_rows(self.lead, 'tracker', 'move', self.item, 'done')
+        with mock.patch.object(event.time, 'time', lambda real=time.time: real() + 120):
+            said = [len([n for n in self.notes() if 'lacks the text promoted from' in n]) for _ in range(2)]
+        self.assertEqual(said, [1, 0])
+        self.assertEqual((self.bot / 'runbooks/systems/billing.md').read_text(), '# billing\n')
+
     def test_a_persons_unfinished_runbook_is_never_committed_or_named(self):
         self.stage('flows/refund.md', self.FLOW)
         self.put('runbooks/flows/draft.md', self.FLOW)
