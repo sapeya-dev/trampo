@@ -120,6 +120,9 @@ When "git commit" exits 0 and prints "Unable to create ... packed-refs.lock: Ope
 and no refusal: go on, and never filter it out by its name. Rebase only with
 "git rebase --apply", after a fetch and never through a pull. Never use "git rebase -i", "--autosquash", "--rebase-merges"
 or "git cherry-pick": they leave a cherry-pick open, which refuses amend and merge and gives later commits the wrong author.
+If git still reports a cherry-pick after a rebase or pick that finished, run
+unlink "$(git rev-parse --git-path CHERRY_PICK_HEAD)"
+in your worktree, never while a conflict is open.
 You never read production: a step that needs a production read is an ask in your report, never attempted.
 Done when the item's "Done when" is stated with its evidence, or a clean park is stated:
 what is missing, who owns it, and what resumes it.
