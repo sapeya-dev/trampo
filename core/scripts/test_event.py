@@ -7,7 +7,9 @@ import json
 import os
 import random
 import re
+import shlex
 import shutil
+import subprocess
 import sys
 import time
 import tempfile
@@ -1409,6 +1411,130 @@ class CardClose(Case):
         self.assertGreater(min(taken, left, steps), 100)
 
 
+class PromotionHalfway(Case):
+    """A promotion stopped between its ledger line and the rename that puts the text in place."""
+    card, stage, record, open, DONE = CardClose.card, CardClose.stage, CardClose.record, OpenClose.open, CardClose.DONE
+    notices, fill_ask = CardClose.notices, CardClose.fill_ask
+    BILLING, FACT = 'runbooks/systems/billing.md', '- the export moved\n'
+
+    def setUp(self):
+        super().setUp()
+        self.fill_ask()
+        self.card('runbook: none learned')
+        self.run_cmd(*self.DONE)
+        self.book = Path(self.ws) / self.BILLING
+
+    def promote(self):
+        return event.promote_runbooks(self.ws, 'item-12')
+
+    def killed(self):
+        child = os.fork()
+        if not child:
+            with mock.patch.object(Path, 'replace', lambda *_: os._exit(9)):
+                try:
+                    self.promote()
+                finally:
+                    os._exit(1)
+        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]), 9)
+
+    def failed(self):
+        with mock.patch.object(Path, 'replace', side_effect=OSError(5, 'Input/output error')):
+            self.assertEqual(self.promote()[0], [])
+
+    def leftovers(self):
+        return [p for p in Path(self.ws).rglob('.*.tmp')]
+
+    def lines(self):
+        return [e for e in common.load_events(self.ws)[0] if e.get('ev') == 'write' and e.get('path', '').startswith('runbooks/')]
+
+    def test_a_promotion_killed_or_whose_rename_failed_is_finished_once_by_the_next(self):
+        for n, stop in enumerate((self.killed, self.failed)):
+            for name, dest in (('billing.md', self.BILLING), (f'flows/pay{n}.md', f'runbooks/flows/pay{n}.md')):
+                with self.subTest(stop=stop.__name__, dest=dest):
+                    fact = f'the export moved {n}'
+                    self.stage(name, f'- {fact}\n' if name == 'billing.md' else f'## Steps\n\n### 1. Open (observed)\n\n{fact}\n')
+                    before = len(self.lines())
+                    stop()
+                    self.assertEqual(len(self.lines()), before + 1)
+                    promoted, notes, refused = self.promote()
+                    self.assertEqual((promoted, refused), ([dest], []))
+                    self.assertIn('stopped halfway', notes[dest])
+                    self.assertEqual(self.promote(), ([], {}, []))
+                    self.assertEqual((Path(self.ws) / dest).read_text().count(fact), 1)
+                    self.assertEqual((len(self.lines()), self.leftovers()), (before + 1, []))
+
+    def test_the_promotion_of_another_item_finishes_it_too(self):
+        self.stage('billing.md', self.FACT)
+        self.killed()
+        self.open('item-13', 'card')
+        common.append(self.ws, event.card_sid(self.ws, 'item-13'), {'kind': 'card', 'ev': 'end', 'outcome': 'done'})
+        self.assertEqual(event.promote_runbooks(self.ws, 'item-13')[0], [self.BILLING])
+        self.assertIn(self.FACT, self.book.read_text())
+
+    def test_a_runbook_changed_since_the_stop_is_left_as_it_is_and_a_person_is_told_once(self):
+        self.stage('billing.md', self.FACT)
+        self.killed()
+        for text in ('# billing\n\nby hand\n', None):
+            self.book.write_text(text) if text else self.book.unlink()
+            for _ in range(2):
+                promoted, _, refused = self.promote()
+                self.assertEqual((promoted, len(refused)), ([], 1), refused)
+            self.assertIn(self.leftovers()[0].name, refused[0])
+            self.assertEqual(self.book.read_text() if self.book.exists() else None, text)
+        self.assertEqual(len(self.notices()), 1)
+
+    def test_a_promoted_text_missing_with_no_proof_why_is_told_once_and_never_added_again(self):
+        self.stage('billing.md', self.FACT)
+        self.stage('flows/pay.md', CardClose.FLOW)
+        self.assertEqual(len(self.promote()[0]), 2)
+        self.book.write_text('# billing\n')
+        (Path(self.ws) / 'runbooks/flows/pay.md').unlink()
+        for _ in range(2):
+            promoted, _, refused = self.promote()
+            self.assertEqual((promoted, len(refused)), ([], 2), refused)
+        self.assertEqual((self.book.read_text(), (Path(self.ws) / 'runbooks/flows/pay.md').exists()), ('# billing\n', False))
+        self.assertEqual(len(self.notices()), 2)
+        self.follow(refused)
+        self.assertEqual(self.promote()[2], [])
+        self.assertEqual(self.book.read_text().count(self.FACT), 1)
+        self.assertTrue((Path(self.ws) / 'runbooks/flows/pay.md').exists())
+
+    def follow(self, refused):
+        for said in refused:
+            subprocess.run(re.search(r'run `(.+?)`', said)[1], shell=True, check=True, cwd=self.ws)
+
+    def test_a_promoted_text_a_person_edited_or_cut_with_other_changes_is_theirs_and_nothing_is_said(self):
+        self.stage('billing.md', self.FACT)
+        self.promote()
+        for text in (self.book.read_text().replace('moved', 'moved back'), '# billing, rewritten\n'):
+            self.book.write_text(text)
+            self.assertEqual(self.promote(), ([], {}, []))
+            self.assertEqual(self.book.read_text(), text)
+
+    def test_the_health_check_names_a_leftover_temporary_file(self):
+        import doctor
+        self.stage('billing.md', self.FACT)
+        self.killed()
+        self.assertTrue([w for w in doctor.check(self.ws)[1] if self.leftovers()[0].name in w])
+        self.promote()
+        self.assertFalse([w for w in doctor.check(self.ws)[1] if '.tmp' in w])
+
+
+class PromotionHalfwayOnFiles(PromotionHalfway):
+    storage = 'files'
+
+    def follow(self, refused):
+        for said in refused:
+            args = shlex.split(re.search(r'run `event\.py (.+?)`', said)[1])
+            self.run_cmd(args[0], *args[3:])
+
+    def test_a_flow_removed_through_the_journal_is_on_record_and_nothing_is_said(self):
+        self.stage('flows/pay.md', CardClose.FLOW)
+        self.promote()
+        self.run_cmd('journal', '--sid', 's1', '--path', 'runbooks/flows/pay.md', '--remove')
+        self.assertEqual(self.promote(), ([], {}, []))
+
+
 class QaBeforeDone(Case):
     open, card, DONE = OpenClose.open, CardClose.card, CardClose.DONE
     """A card closes as done only with a last QA verdict of PASS in its QA report."""
@@ -2100,6 +2226,18 @@ class Journal(Case):
             with self.subTest(text), mock.patch.object(event, 'append', fails), self.assertRaises(OSError):
                 event.journal_write(self.ws, 's1', 'memory/shared/tools.md', text)
             self.assertEqual([(p.name, p.read_text()) for p in f.parent.iterdir()], [('tools.md', 'saved by another\n')])
+
+    @unittest.skipUnless(os.geteuid(), 'root may write anywhere')
+    def test_a_removal_the_folder_does_not_permit_is_refused_and_not_on_record(self):
+        f = Path(self.ws) / 'memory/shared/tools.md'
+        self.write('memory/shared/tools.md', 'old\n')
+        f.parent.chmod(0o555)
+        try:
+            with self.assertRaises(PermissionError):
+                self.journal('--path', 'memory/shared/tools.md', '--remove')
+        finally:
+            f.parent.chmod(0o755)
+        self.assertEqual((f.read_text(), [e['ev'] for e in self.events()]), ('old\n', ['write']))
 
     def test_a_text_that_does_not_fit_on_the_disk_leaves_the_old_one_whole_and_no_line(self):
         f = Path(self.ws) / 'memory/shared/tools.md'
