@@ -6,6 +6,9 @@ was built from. Unless an entry says more, upgrading means setting `core_version
 
 ## [Unreleased]
 
+### Fixed
+- The secret-read check no longer refuses a plain search after a `cd` to the repository's top folder, or one in brackets, when it reaches no secret file (issue #198) (new). `cd "$(git rev-parse --show-toplevel)" && grep -rn foo src` was refused everywhere, and `(cd web && grep -rn x .)` when the start folder held a secret file. The check now asks git for the top folder and judges the search there, and judges a line in one pair of brackets as the line inside, so `(cd . && grep -rn x .)` beside a secret file, which passed, is refused. Only these exact shapes count. A folder held in a variable stays refused, and the message says to write its path: `cd /full/path && grep -rn <word> <folder>`. The Security model now lists the calls that pass and were missing from its known gaps. **Upgrade:** nothing to set.
+
 ## [0.13.0] - 2026-12-23
 
 ### Fixed

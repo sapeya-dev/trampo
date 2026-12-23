@@ -638,6 +638,166 @@ class FolderOfTheRead(unittest.TestCase):
                 self.assertTrue(self.judged('clean', f'cd "$X" && grep -rn x --include={pattern} .'))
 
 
+AT_TOP = 'cd "$(git rev-parse --show-toplevel)" && '
+# (folder the shell starts in, command)
+TOP_CLEAR = (
+    ('clean/src', AT_TOP + 'grep -rn x src'),
+    ('clean/src', AT_TOP + 'grep -rn x .'),
+    ('clean', AT_TOP + "grep -rn 'x y' src 2>/dev/null | head -5"),
+    ('mixed/part', AT_TOP + 'grep -rn x src'),
+    ('dirty', AT_TOP + 'grep -rn x src'),
+    ('dirty/src', AT_TOP + 'grep -rn x src'),
+    ('tree/src', AT_TOP + 'grep -rn x src'),
+    ('holder/sub/src', AT_TOP + 'grep -rn x .'),
+    ('linked/src', AT_TOP + 'grep -rn x src'),
+    ('clean/src', f'({AT_TOP}grep -rn x src)'),
+)
+TOP_REACHES = (
+    ('dirty/src', AT_TOP + 'grep -rn x .'),
+    ('dirty/src', AT_TOP + 'grep -rn x'),
+    ('dirty', AT_TOP + 'grep -rn x src ..'),
+    ('mixed/src', AT_TOP + 'grep -rn x part'),
+    ('tree/src', AT_TOP + 'grep -rn x .'),
+    ('holder/src', AT_TOP + 'grep -rn x .'),
+    ('moved/src', AT_TOP + 'grep -rn x .'),
+    ('plain', AT_TOP + 'grep -rn x .'),
+    ('clean/.git', AT_TOP + 'grep -rn x .'),
+    ('dirty/src', f'({AT_TOP}grep -rn x .)'),
+)
+# close to the shape, and not it: refused as before, though the top folder holds no secret file
+TOP_NOT_THE_SHAPE = (
+    'cd $(git rev-parse --show-toplevel) && grep -rn x src',
+    'cd "`git rev-parse --show-toplevel`" && grep -rn x src',
+    'cd "$(git rev-parse --show-toplevel)/src" && grep -rn x .',
+    'cd "$(git rev-parse --show-toplevel)"; grep -rn x src',
+    'cd "$(git rev-parse --show-toplevel)" || grep -rn x src',
+    'cd "$(git -C ../dirty rev-parse --show-toplevel)" && grep -rn x src',
+    'cd "$(git rev-parse --show-toplevel ../dirty)" && grep -rn x src',
+    'cd "$(git rev-parse --show-cdup)" && grep -rn x src',
+    'cd "$(GIT_DIR=../../dirty/.git git rev-parse --show-toplevel)" && grep -rn x src',
+    'GIT_WORK_TREE=../../dirty cd "$(git rev-parse --show-toplevel)" && grep -rn x src',
+    'export GIT_WORK_TREE=../../dirty; ' + AT_TOP + 'grep -rn x src',
+    'git() { echo ../../dirty; }; ' + AT_TOP + 'grep -rn x src',
+    'alias git=x\n' + AT_TOP + 'grep -rn x src',
+    AT_TOP + 'grep -rn x src; grep -rn x .',
+    AT_TOP + 'cd ../dirty && grep -rn x .',
+    AT_TOP + 'grep -Rn x src',
+    AT_TOP + 'grep -rn "$P" src',
+    AT_TOP + 'rg --hidden x src',
+)
+BRACKETS_CLEAR = (
+    '(cd ../clean/src && grep -rn x .)',
+    '( cd ../clean/src && grep -rn x . )',
+    "(cd 'src' && grep -rn 'x)' . 2>/dev/null | head -5)",
+    '(cd ../clean/src && grep -n x a.ts)',
+)
+BRACKETS_REACH = (
+    '(cd ../dirty && grep -rn x .)',
+    '(cd src && grep -rn x ..)',
+    '(cd ../to-dirty && grep -rn x .)',
+    '(cd gone && grep -rn x .)',
+    '(cd "$X" && grep -rn x .)',
+    '(cd ../clean/src; grep -rn x .)',
+    '(cd ../clean/src || grep -rn x .)',
+    '(cd ../clean/src && grep -rn x . ; grep -rn x ..)',
+    '(cd ../clean/src && grep -rn x .); grep -rn x .',
+    '(cd ../clean/src && grep -rn x .) && grep -rn x .',
+    '(cd ../clean/src && grep -rn x .) | head',
+    '((cd ../clean/src && grep -rn x .))',
+    '(cd ../clean/src && (grep -rn x .))',
+    '(cd ../clean/src && grep -rn x .) (grep -rn x .)',
+    '(cd ../clean/src && grep -rn x .',
+    '{ cd ../clean/src && grep -rn x .; }',
+    '(cd ../clean/src) && grep -rn x .',
+    'X=1 (cd ../clean/src && grep -rn x .)',
+    '$(cd ../clean/src && grep -rn x .)',
+    'for d in a b; do (cd ../clean/src && grep -rn x .); done',
+)
+
+
+class SearchAtTheTopOrInBrackets(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.tmp.cleanup)
+        cls.top = Path(cls.tmp.name).resolve() / 'w'
+        for d in ('clean/src', 'mixed/src', 'mixed/part', 'dirty/src', 'holder/src', 'moved/src', 'plain'):
+            (cls.top / d).mkdir(parents=True)
+            (cls.top / d / 'a.ts').write_text('x\n')
+        for repo in ('clean', 'mixed', 'dirty', 'holder', 'moved'):
+            cls.git(repo, 'init', '-q')
+            cls.git(repo, 'add', '.')
+            cls.git(repo, 'commit', '-qm', 'x')
+        cls.git('clean', 'worktree', 'add', '-q', '../tree')
+        cls.git('holder', '-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'add', str(cls.top / 'clean'), 'sub')
+        cls.git('moved', 'config', 'core.worktree', str(cls.top / 'dirty'))
+        for d in ('mixed/part', 'dirty', 'tree', 'holder', 'plain'):
+            (cls.top / d / '.env').write_text('PORT=x\n')
+        (cls.top / 'linked').symlink_to('clean')
+        (cls.top / 'to-dirty').symlink_to('dirty')
+
+    @classmethod
+    def git(cls, repo, *args):
+        subprocess.run(['git', '-C', str(cls.top / repo), '-c', 'user.name=T', '-c', 'user.email=t@example.invalid', *args],
+                       check=True, capture_output=True)
+
+    def judged(self, start, cmd):
+        return hooks.secret_what('Bash', {'command': cmd}, str(self.top / start))
+
+    def test_a_search_after_a_cd_to_the_top_folder_is_judged_there(self):
+        for start, cmd in TOP_CLEAR:
+            with self.subTest(start=start, cmd=cmd):
+                self.assertIsNone(self.judged(start, cmd))
+
+    def test_a_search_from_the_top_that_reaches_a_secret_file_or_has_no_top_is_refused(self):
+        for start, cmd in TOP_REACHES:
+            with self.subTest(start=start, cmd=cmd):
+                self.assertTrue(self.judged(start, cmd))
+
+    def test_a_line_that_only_looks_like_the_cd_to_the_top_is_refused_as_before(self):
+        for cmd in TOP_NOT_THE_SHAPE:
+            with self.subTest(cmd):
+                self.assertTrue(self.judged('clean/src', cmd))
+
+    def test_what_moves_the_top_for_git_in_the_shell_moves_it_for_the_check(self):
+        with mock.patch.dict('os.environ', {'GIT_DIR': str(self.top / 'dirty/.git'), 'GIT_WORK_TREE': str(self.top / 'dirty')}):
+            self.assertTrue(self.judged('clean/src', AT_TOP + 'grep -rn x .'))
+            self.assertIsNone(self.judged('clean/src', AT_TOP + 'grep -rn x src'))
+
+    def test_finding_the_top_runs_nothing_the_repository_configures(self):
+        ran, program = self.top / 'ran', self.top / 'program'
+        program.write_text(f'#!/bin/sh\ntouch {ran}\n')
+        program.chmod(0o755)
+        for key in ('core.fsmonitor', 'core.pager', 'pager.rev-parse', 'alias.rev-parse', 'core.sshCommand', 'filter.f.process'):
+            self.git('mixed', 'config', key, f'!{program}' if key.startswith('alias') else str(program))
+        self.assertIsNone(self.judged('mixed/src', AT_TOP + 'grep -rn x src'))
+        self.assertFalse(ran.exists())
+
+    def test_a_git_that_does_not_answer_leaves_the_search_refused(self):
+        slow = self.top / 'slow'
+        slow.mkdir()
+        (slow / 'git').write_text('#!/bin/sh\nexec sleep 20\n')
+        (slow / 'git').chmod(0o755)
+        began = time.monotonic()
+        with mock.patch.dict('os.environ', {'PATH': f'{slow}:/usr/bin:/bin'}), mock.patch.object(hooks, 'TOP_SECONDS', 0.2):
+            self.assertTrue(self.judged('clean/src', AT_TOP + 'grep -rn x src'))
+        self.assertLess(time.monotonic() - began, 5)
+
+    def test_one_search_in_brackets_is_judged_like_the_line_without_them(self):
+        for cmd in BRACKETS_CLEAR:
+            with self.subTest(cmd):
+                self.assertIsNone(self.judged('dirty', cmd))
+        for cmd in BRACKETS_REACH:
+            with self.subTest(cmd):
+                self.assertTrue(self.judged('dirty', cmd))
+
+    def test_a_folder_in_a_variable_is_refused_with_a_form_that_works(self):
+        for cmd in ('cd "$REPO" && grep -rn x src', 'for d in a b; do (cd $d && grep -rn x src); done'):
+            with self.subTest(cmd):
+                self.assertIn('cd /full/path && grep -rn <word> <folder>', self.judged('clean', cmd))
+        self.assertIsNone(self.judged('dirty', f'cd {self.top}/clean && grep -rn x src'))
+
+
 TICK = '`'
 DATA_HEREDOCS = (
     f"cat > notes.md <<'EOF'\nthe builtin {TICK}env{TICK} prints them\nEOF",
