@@ -661,6 +661,7 @@ TOP_REACHES = (
     ('holder/src', AT_TOP + 'grep -rn x .'),
     ('moved/src', AT_TOP + 'grep -rn x .'),
     ('plain', AT_TOP + 'grep -rn x .'),
+    ('sp /src', AT_TOP + 'grep -rn x .'),
     ('clean/.git', AT_TOP + 'grep -rn x .'),
     ('dirty/src', f'({AT_TOP}grep -rn x .)'),
 )
@@ -709,6 +710,7 @@ BRACKETS_REACH = (
     '(cd ../clean/src && grep -rn x .',
     '{ cd ../clean/src && grep -rn x .; }',
     '(cd ../clean/src) && grep -rn x .',
+    '(cd ../clean/src && grep -n x a.ts) && echo $(cat .env)',
     'X=1 (cd ../clean/src && grep -rn x .)',
     '$(cd ../clean/src && grep -rn x .)',
     'for d in a b; do (cd ../clean/src && grep -rn x .); done',
@@ -721,17 +723,17 @@ class SearchAtTheTopOrInBrackets(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.tmp.cleanup)
         cls.top = Path(cls.tmp.name).resolve() / 'w'
-        for d in ('clean/src', 'mixed/src', 'mixed/part', 'dirty/src', 'holder/src', 'moved/src', 'plain'):
+        for d in ('clean/src', 'mixed/src', 'mixed/part', 'dirty/src', 'holder/src', 'moved/src', 'plain', 'sp /src', 'sp/src'):
             (cls.top / d).mkdir(parents=True)
             (cls.top / d / 'a.ts').write_text('x\n')
-        for repo in ('clean', 'mixed', 'dirty', 'holder', 'moved'):
+        for repo in ('clean', 'mixed', 'dirty', 'holder', 'moved', 'sp '):
             cls.git(repo, 'init', '-q')
             cls.git(repo, 'add', '.')
             cls.git(repo, 'commit', '-qm', 'x')
         cls.git('clean', 'worktree', 'add', '-q', '../tree')
         cls.git('holder', '-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'add', str(cls.top / 'clean'), 'sub')
         cls.git('moved', 'config', 'core.worktree', str(cls.top / 'dirty'))
-        for d in ('mixed/part', 'dirty', 'tree', 'holder', 'plain'):
+        for d in ('mixed/part', 'dirty', 'tree', 'holder', 'plain', 'sp '):
             (cls.top / d / '.env').write_text('PORT=x\n')
         (cls.top / 'linked').symlink_to('clean')
         (cls.top / 'to-dirty').symlink_to('dirty')
@@ -773,15 +775,17 @@ class SearchAtTheTopOrInBrackets(unittest.TestCase):
         self.assertIsNone(self.judged('mixed/src', AT_TOP + 'grep -rn x src'))
         self.assertFalse(ran.exists())
 
-    def test_a_git_that_does_not_answer_leaves_the_search_refused(self):
-        slow = self.top / 'slow'
-        slow.mkdir()
-        (slow / 'git').write_text('#!/bin/sh\nexec sleep 20\n')
-        (slow / 'git').chmod(0o755)
-        began = time.monotonic()
-        with mock.patch.dict('os.environ', {'PATH': f'{slow}:/usr/bin:/bin'}), mock.patch.object(hooks, 'TOP_SECONDS', 0.2):
-            self.assertTrue(self.judged('clean/src', AT_TOP + 'grep -rn x src'))
-        self.assertLess(time.monotonic() - began, 5)
+    def test_a_git_that_does_not_answer_or_fails_leaves_the_search_refused(self):
+        fake = self.top / 'fake'
+        fake.mkdir()
+        for does, seconds in (('exec sleep 20', 0.2), (f'echo {self.top}/clean; exit 1', 5)):
+            (fake / 'git').write_text(f'#!/bin/sh\n{does}\n')
+            (fake / 'git').chmod(0o755)
+            began = time.monotonic()
+            with self.subTest(does), mock.patch.dict('os.environ', {'PATH': f'{fake}:/usr/bin:/bin'}), \
+                    mock.patch.object(hooks, 'TOP_SECONDS', seconds):
+                self.assertTrue(self.judged('clean/src', AT_TOP + 'grep -rn x src'))
+                self.assertLess(time.monotonic() - began, 5)
 
     def test_one_search_in_brackets_is_judged_like_the_line_without_them(self):
         for cmd in BRACKETS_CLEAR:
