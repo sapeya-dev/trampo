@@ -6,6 +6,8 @@ was built from. Unless an entry says more, upgrading means setting `core_version
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-23
+
 ### Fixed
 - A person is told when a promoted runbook text never reached its runbook (issue #270) (new). When a promotion was stopped right after its ledger line, the ledger said the text was in the runbook, every later promotion skipped it, and with storage: git nobody was told. The next promotion of any item, or the next card agent tick, now tells a person once and names the staged file to read; it changes no runbook. `event.py journal --remove` in a folder that does not permit it is refused and no longer recorded as done, and the health check warns of a temporary file a stopped write left. Without an ask slot, a runbook that could not be promoted is noted in `questions runbooks` once and no longer at every run. **Upgrade:** nothing to set. You may get one message, in each workspace copy, for each promoted text that a person cut out of its runbook. If that was on purpose, do nothing.
 - The refusal of a gated command that names its item right after an option now says what to type (issue #225) (new). `./send.sh --force A body.txt` is still refused on a yes for A, because the gate can't know whether `--force` takes a value, and the item it acts on could be another one. The message now names the forms that work: the item before the options, or after a `--` where the program takes one. What the gate lets through is unchanged. `core/protocols/gates.md` now also lists the ways past it that were missing.
