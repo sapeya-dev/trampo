@@ -3252,6 +3252,17 @@ class OwnerValidation(Case):
         self.assertEqual(self.state_of(), 'open')
         self.assertEqual(run.Run(self.ws, 'export').phases()['W-1'], 'Ready for release')
 
+    def test_a_yes_given_before_an_unposted_proof_held_the_item_still_merges_once_it_is_posted(self):
+        self.at_ready_for_release()
+        self.assertIsNone(self.says(self.merge_call(), ('human', self.words())))
+        (self.ws / 'sessions/W-1').mkdir(parents=True, exist_ok=True)
+        (self.ws / 'sessions/W-1/proof.md').write_text('**W-1: works**\nStatus: final\n')
+        self.assertIn('was never posted', self.cmd('merge', 'W-1', status=1))
+        self.assertEqual(self.state_of(), 'open')
+        self.assertIn('proof posted', self.cmd('publish', 'W-1'))
+        self.cmd('merge', 'W-1')
+        self.assertEqual(self.state_of(), 'merged')
+
     def test_a_merge_on_a_yes_is_recorded_as_a_move_to_merged_naming_who_said_yes(self):
         self.at_ready_for_release()
         self.assertIsNone(self.says(self.merge_call(), ('human', self.words())))

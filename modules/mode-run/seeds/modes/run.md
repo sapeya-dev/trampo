@@ -44,8 +44,8 @@ a commit or a final proof left beside it goes out at the next `publish`, and the
 proof moves its item to Ready only while it covers the newest shared commit: after a newer commit, or a work area claimed
 for a second round, `publish` keeps the claims and says the worker writes its proof anew, and `run.py write` refuses the
 move to Ready on a proof older than the commit. It also refuses one while the present text of `sessions/<item>/proof.md`
-was never posted: `write`, `confirm`, `follow`, `state` and `merge` say so and print the `publish` command that posts it,
-once its last line is `Status: final`. An item with no `proof.md` moves on as before. An item already at Ready or later when a newer commit is shared stays
+was never posted: `write`, `confirm`, `follow`, `state` and `merge` say so and print the `publish` command that posts it
+or says what it still needs. Run it again until it says that the proof is posted. An item with no `proof.md` moves on as before. An item already at Ready or later when a newer commit is shared stays
 there: `publish`, `run.py state` and `run.py follow` say so and print the commands that post a new proof or send the item
 back, and `run.py merge` refuses it. You choose: nothing moves it back by itself. It writes what it did to `sessions/<item>/outward.md` for the worker.
 

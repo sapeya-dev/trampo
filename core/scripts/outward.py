@@ -369,16 +369,18 @@ def handed(ws, item, only=None):
     except FileNotFoundError:
         return out
     except OSError:
-        raise Unread(f'sessions/{item}/ is a link or not a folder')
+        raise Unread(f'sessions/{item}/ is a link or not a folder, or cannot be opened')
     try:
         for key, name in (('commit', REPORT), ('proof', PROOF), ('ask', ASK), ('area', AREA)):
             if only not in (None, key):
                 continue
             try:
                 os.stat(name, dir_fd=fd, follow_symlinks=False)
+                raw, why = read_held(fd, name, HANDED_MAX)
             except FileNotFoundError:
                 continue
-            raw, why = read_held(fd, name, HANDED_MAX)
+            except OSError as e:
+                why = f'cannot be read ({e.strerror})'
             if why:
                 raise Unread(f'sessions/{item}/{name} {why}')
             out[key] = raw.decode('utf-8', errors='replace')
@@ -486,7 +488,7 @@ def old_proof(ws, item, then='', publish=''):
     why = [f'the proof on the item does not cover its newest shared commit: {gap}; its worker writes it anew{then}'] if gap else []
     if text is not None and not is_posted(mine, text):
         why.append(f'the present text of sessions/{item}/{PROOF} was never posted on the item from this copy of the workspace. '
-                   f'Once its last line is `{FINAL}`, `{publish}` posts it')
+                   f'`{publish}` posts it, or says what it still needs')
     return '. Also, '.join(why) or None
 
 

@@ -2153,6 +2153,11 @@ def main(argv=None):
     except Refused as e:
         print(f'run: {e}', file=sys.stderr)
         return 1
+    except OSError as e:
+        if a.cmd != 'confirm':
+            raise
+        print(f'run: {a.item} is not confirmed: {e.filename} cannot be read ({e.strerror})', file=sys.stderr)
+        return 1
     return 0
 
 

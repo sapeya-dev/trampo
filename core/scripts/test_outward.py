@@ -728,7 +728,7 @@ class ReadyWithoutProof(AtReady):
             with self.subTest(args=args), mock.patch('slot.merge_refusal', return_value='not under test'):
                 said = self.cmd(*args, status=status)
                 self.assertIn(self.WHY, said)
-                self.assertRegex(said, r'Once its last line is `Status: final`, `[^`]+ publish W-1` posts it')
+                self.assertRegex(said, r'`[^`]+ publish W-1` posts it, or says what it still needs')
         for to in ('Ready', 'Ready for release'):
             with self.subTest(to):
                 said = self.move(to, status=1)
@@ -788,6 +788,83 @@ class ReadyWithoutProof(AtReady):
         hand(self.ws, 'W-1', 'aaa1111')
         os.symlink(self.ws / 'workspace.yaml', self.ws / 'sessions/W-1/proof.md')
         self.assertIn('sessions/W-1/proof.md is a link', self.move('Ready', status=1))
+
+    def test_an_item_whose_own_files_cannot_be_read_is_held_and_the_others_go_on(self):
+        self.cmd('plan', 'W-1', 'W-2')
+        self.move('Ready')
+        self.write({'op': 'move', 'item': 'W-2', 'to': 'Coding', 'why': 'dispatched'})
+        d = self.ws / 'sessions/W-1'
+        d.mkdir(parents=True, exist_ok=True)
+
+        def as_folder():
+            (d / 'proof.md').mkdir()
+
+        def no_permission():
+            (d / 'proof.md').rmdir()
+            (d / 'proof.md').write_text(self.PROOF)
+            (d / 'proof.md').chmod(0)
+
+        def closed_folder():
+            d.chmod(0o600)
+        for made in (as_folder, *(() if os.geteuid() == 0 else (no_permission, closed_folder))):
+            made()
+            self.reads(d, made.__name__)
+
+    def reads(self, d, how):
+        try:
+            for args, status in ((('state',), 0), (('state', 'W-1'), 0), (('follow',), 0), (('confirm', 'W-1'), 1), (('merge', 'W-1'), 1)):
+                with self.subTest(how, args=args):
+                    if args[0] == 'merge':
+                        with mock.patch.object(run.Run, 'phases', return_value={'W-1': 'Ready for release'}), \
+                                mock.patch.object(run.Run, 'ledger', return_value={'W-1': {'review': 'R-1'}}):
+                            said = self.cmd(*args, status=status)
+                    else:
+                        said = self.cmd(*args, status=status)
+                    self.assertRegex(said, r'sessions/W-1/\S+ (is not a|cannot be|could not be)')
+                    if args == ('state',):
+                        self.assertIn('W-2: Coding', said)
+            with self.subTest(how, args='write'):
+                self.assertIn('sessions/W-1/proof.md ', self.move('Ready for release', status=1))
+        finally:
+            d.chmod(0o700)
+
+    @unittest.skipIf(os.geteuid() == 0, 'root reads every file')
+    def test_a_report_that_cannot_be_read_is_named_by_confirm(self):
+        hand(self.ws, 'W-1', 'aaa1111')
+        for name in ('report.md', 'qa-report.md'):
+            f = self.ws / 'sessions/W-1' / name
+            f.write_text('Commit: aaa1111')
+            f.chmod(0)
+            with self.subTest(name):
+                self.assertIn(f'sessions/W-1/{name} cannot be read', self.cmd('confirm', 'W-1', status=1))
+            f.chmod(0o600)
+
+    def test_a_proof_first_handed_over_with_an_older_commit_is_told_the_step_that_posts_it(self):
+        hand(self.ws, 'W-1', 'aaa1111', proof=self.PROOF)
+        with mock.patch.object(run, 'slot_rows', return_value=None):
+            self.cmd('publish', 'W-1', status=1)
+        hand(self.ws, 'W-1', 'bbb2222')
+        said = self.typed(self.held((('confirm', 'W-1'), 1)), 'publish W-1')
+        self.assertIn('writes the proof anew', said)
+        hand(self.ws, 'W-1', proof=self.PROOF + 'Checked again at bbb2222.\n')
+        self.assertIn('proof posted', self.cmd('publish', 'W-1'))
+        self.free()
+
+    def test_a_post_cut_off_after_the_tracker_took_it_is_held_and_sent_once_more(self):
+        hand(self.ws, 'W-1', 'aaa1111', proof=self.PROOF)
+        real = run.slot_rows
+
+        def cut(ws, slot, verb, *args):
+            rows = real(ws, slot, verb, *args)
+            if verb == 'comment':
+                raise KeyboardInterrupt
+            return rows
+        with mock.patch.object(run, 'slot_rows', cut), self.assertRaises(KeyboardInterrupt):
+            self.cmd('publish', 'W-1')
+        said = self.held((('confirm', 'W-1'), 1))
+        self.assertIn('proof posted', self.typed(said, 'publish W-1'))
+        self.assertEqual([c['text'] for c in self.tracker()['comments']], [self.PROOF] * 2)
+        self.free()
 
     def test_an_upgrade_in_mid_run_leaves_a_printed_way_on(self):
         self.move('Ready', 'an older version let it')
