@@ -60,8 +60,11 @@ than one session, and `memory/shared/known-issues.md` holds the sightings.
 
 Review findings repeat by family, hardly ever by their free label. The report's "review:" line shows each family of
 `memory/review/findings.md` that came back on two or more items, the most common first, with the labels behind its number,
-such as `bound 3 on 2 items [page-size 2, retry-cap 1]`; `other` or an empty cell is never a repeat. Propose a standard
-for the most common one only, and name those labels.
+such as `bound 3 on 2 items [page-size 2, retry-cap 1]`. It covers only the important findings the self review missed on
+items that a run's phase log moved to Ready for release in the report's window. Count the important rows it leaves out by
+hand, such as those of card sessions outside a run, by the Family column and together with the rows it covers: a family on
+two or more items is a repeat, and `other` or an empty cell never is. Propose a standard for the most common one only, and
+name the labels behind the number.
 
 ## 4. The periodic review
 
