@@ -954,7 +954,7 @@ def tell_missing(ws):
     try:
         # no agent ticks under this name, and a refusal of a closed card never comes again
         release_held(ws, 'runbooks', time.time())
-    except (OSError, Damaged):
+    except (Exception, Damaged):  # no damaged record may stop a promotion
         pass
     day = f'runbook missing: {datetime.fromtimestamp(time.time(), timezone.utc):%Y-%m-%d}'
     told = told_before(ws)[1]
@@ -1146,13 +1146,13 @@ def told_once(ws, key, text, research='', also=()):
     store that cannot be read tells again rather than stay silent; a worker's own close cannot write there, and leaves the
     telling to the tick or the controller. `also` are the keys of what the text names: a slot that fails leaves them untold, and
     counts the key alone, so a day's notice is not tried again that day."""
-    from agent import notify
+    from agent import Damaged, notify
     f, told = told_before(ws)
     if not isinstance(told, dict) or key in told:
         return
     try:
         sent = notify(ws, 'runbooks', text, research)
-    except OSError:
+    except (Exception, Damaged):
         return
     sent = sent or not (Path(ws) / 'slots' / 'ask').is_file()
     if sent or also:

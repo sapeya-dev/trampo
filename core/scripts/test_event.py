@@ -1726,11 +1726,13 @@ class RefusedOutsidePeopleHours(Case):
         self.refuse('pay')
         self.at(self.MORNING)
         self.slot(1)
-        for _ in range(3):
+        for hour in range(3):
+            self.at(self.MORNING + hour * 3600)
             self.promote()
         self.assertEqual(self.notices(), [])
         self.assertRegex(self.shown_to_a_person(), r'(?s)held until people hours start:.*flows/pay\.md fails')
         self.slot(0)
+        self.at(self.MORNING + 3 * 3600)
         self.promote()
         self.promote()
         self.assertEqual((len(self.sent()), len(self.notices())), (1, 1))
@@ -1744,9 +1746,70 @@ class RefusedOutsidePeopleHours(Case):
             self.assertEqual(self.promote()[0], ['runbooks/systems/billing.md'])
         with mock.patch.object(agent, 'keep_notice', side_effect=PermissionError('no')):
             self.promote()
-        self.assertEqual(self.sent(), [])
+        self.at(self.MORNING + 3600)
         self.promote()
-        self.assertEqual(len(self.sent()), 1)
+        self.assertNotIn('held until', self.shown_to_a_person())
+
+    def test_a_long_night_goes_out_twenty_an_hour_and_questions_never_leaves_one_out(self):
+        import agent
+        for n in range(45):
+            agent.hold(self.ws, 'runbooks', f'refusal {n:02}.')
+        self.at(self.MORNING)
+        for hour, first, still in ((0, 0, 25), (1, 20, 5), (2, 40, 0)):
+            self.at(self.MORNING + hour * 3600)
+            self.promote()
+            self.promote()
+            self.assertEqual(len(self.sent()), hour + 1)
+            self.assertIn(f'{min(20, 45 - first)} held outside people hours{f" and {still} still held" if still else ""}, ', self.sent()[-1])
+            self.assertIn(f': refusal {first:02}.; ', self.sent()[-1])
+            shown = self.shown_to_a_person()
+            self.assertEqual([n for n in range(first, 45) if f'refusal {n:02}.' not in shown], [])
+
+    def test_a_slot_that_posts_and_then_fails_is_tried_once_an_hour(self):
+        ask = Path(self.ws) / 'slots/ask'
+        ask.write_text(ask.read_text().replace('exit 0', 'exit 1'))
+        self.refuse('pay')
+        for hour in (0, 1):
+            self.at(self.MORNING + hour * 3600)
+            for _ in range(5):
+                self.promote()
+            self.assertEqual(len(self.sent()), hour + 1)
+
+    def test_what_another_process_holds_or_notes_while_the_slot_runs_is_kept(self):
+        import agent
+        for code in (0, 1):
+            with self.subTest(code=code):
+                self.at(self.NIGHT + code * 86400)
+                agent.hold(self.ws, 'runbooks', 'first')
+
+                def meanwhile(*args):
+                    agent.hold(self.ws, 'runbooks', f'late {code}')
+                    agent.keep_notice(self.ws, 'runbooks', f'other {code}', '')
+                    return None if code else []
+                self.at(self.MORNING + code * 86400)
+                with mock.patch.object(agent, 'slot_rows', side_effect=meanwhile):
+                    self.promote()
+                self.assertIn(f'held until people hours start: late {code}', self.shown_to_a_person())
+                self.assertIn(f'runbooks: other {code}', self.shown_to_a_person())
+                self.assertIn('first', self.shown_to_a_person())
+                self.assertNotIn('held outside', self.shown_to_a_person())
+
+    def test_no_wrong_shape_of_the_records_stops_a_promotion(self):
+        import agent
+        day = 0
+        for suffix in ('held', 'notices', 'told'):
+            for wrong in ({'1': 'text'}, {'1': None}, {'1': {}}, {'x': {'text': 'a', 'research': ''}}, {'1': {'text': 1, 'research': [2]}}, {'held-sent': 'x'}, []):
+                for start in (self.NIGHT, self.MORNING):
+                    with self.subTest(suffix=suffix, wrong=wrong, start=start):
+                        day += 7
+                        self.at(start + day * 86400)
+                        for name in ('held', 'notices', 'told'):
+                            agent.mark(self.ws, 'runbooks', name, '{}')
+                        agent.mark(self.ws, 'runbooks', 'held', '{"1": {"text": "a", "research": ""}}')
+                        agent.mark(self.ws, 'runbooks', suffix, json.dumps(wrong))
+                        self.stage(f'flows/bad{day}{start:.0f}.md', '## Steps\n\nNone yet.\n')
+                        self.stage('billing.md', f'- fact {day}\n')
+                        self.assertEqual(self.promote()[0], ['runbooks/systems/billing.md'])
 
 
 class QaBeforeDone(Case):

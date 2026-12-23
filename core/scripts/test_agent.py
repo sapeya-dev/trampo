@@ -861,6 +861,14 @@ class PromotedRunbooks(CardAgentWorld):
         self.assertEqual(said, [1, 0])
         self.assertEqual((self.bot / 'runbooks/systems/billing.md').read_text(), '# billing\n')
 
+    def test_the_card_agents_tick_sends_the_runbook_refusals_held_when_no_item_waits_for_release(self):
+        run.slot_rows(self.lead, 'tracker', 'move', self.item, 'done')
+        agent.hold(self.bot, 'runbooks', 'a fact was not promoted')
+        self.notes()
+        self.assertEqual(agent.load(self.bot, 'runbooks', 'held'), {})
+        sent = [n['text'] for n in run.slot_rows(self.lead, 'ask', 'sim-notes')]
+        self.assertEqual(len([t for t in sent if 'a fact was not promoted' in t]), 1, sent)
+
     def test_a_persons_unfinished_runbook_is_never_committed_or_named(self):
         self.stage('flows/refund.md', self.FLOW)
         self.put('runbooks/flows/draft.md', self.FLOW)

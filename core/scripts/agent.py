@@ -1091,18 +1091,20 @@ def hold(ws, name, text, research=''):
 
 def release_held(ws, name, now):
     """What was held outside people hours goes out as one notice when they start, and each is kept in full for `questions`. It
-    stays held when the ask slot fails; with no ask slot the record is all there is."""
-    held = load(ws, name, 'held')
-    if not held or not hours.open_now(ws, 'people_hours', now):
+    stays held when the ask slot fails; with no ask slot the record is all there is. One try an hour, of no more than that
+    record holds: a slot can post and then fail, and a person needs time to read one lot before the next pushes it out."""
+    held, told = load(ws, name, 'held'), load(ws, name, 'told')
+    if not held or not hours.open_now(ws, 'people_hours', now) or now - told.get('held-sent', 0) < 3600:
         return
-    heads = '; '.join(shown(h['text'], 80) for h in held.values())
-    before = load(ws, name, 'notices')
-    went = notify(ws, name, f'{len(held)} held outside people hours, "questions {name}" shows each: {heads}', urgent=True, now=now)
-    mark(ws, name, 'notices', json.dumps(before))
+    mark(ws, name, 'told', json.dumps({**told, 'held-sent': now}))
+    lot = dict(list(held.items())[:NOTICES_KEPT])
+    left = f' and {len(held) - len(lot)} still held' if len(held) > len(lot) else ''
+    heads = '; '.join(shown(h['text'], 80) for h in lot.values())
+    went = post(ws, name, f'{name}: {len(lot)} held outside people hours{left}, "questions {name}" shows each: {heads}')
     if went or not (Path(ws) / 'slots' / 'ask').is_file():
-        for h in held.values():
+        for h in lot.values():
             keep_notice(ws, name, h['text'], h['research'])
-        mark(ws, name, 'held', '{}')
+        mark(ws, name, 'held', json.dumps({k: h for k, h in load(ws, name, 'held').items() if k not in lot}))
 
 
 def keep_notice(ws, name, text, research):
@@ -1122,8 +1124,11 @@ def notify(ws, name, text, research='', urgent=False, now=None):
     if not urgent and not hours.open_now(ws, 'people_hours', now):
         hold(ws, name, text, research)
         return True
-    full = keep_notice(ws, name, text, research)
-    note = mark(ws, name, 'note', shown(masked(full), NOTICE_CHARS) + '\n')
+    return post(ws, name, keep_notice(ws, name, text, research))
+
+
+def post(ws, name, text):
+    note = mark(ws, name, 'note', shown(masked(text), NOTICE_CHARS) + '\n')
     return slot_rows(ws, 'ask', 'notify', str(note)) is not None
 
 
