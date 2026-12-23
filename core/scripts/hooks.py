@@ -1014,7 +1014,8 @@ def gated_why(ws, cfg, data, cmd):
                 reading.unnamed = ws, gate
             return (f'"{gate}" is a gated action and this command names no {subject}: a yes is for one subject, and each gated '
                     f'command on the line must name it. Write {subject}, or a path that holds it, as a plain argument: a variable, '
-                    "a substitution, a redirect's file or an option's value beside another argument does not count")
+                    "a substitution, a redirect's file or an option's value beside another argument does not count. The word after an "
+                    f'option is read as its value: write {subject} before the options, or after a `--` where the program takes one')
         # the one gated action a sitting waits on may be agreed to in the action's own words, typed after it was asked for
         store, waiting = waiting_in(ws, data)
         mine, words = f'{gate}: {subject}', approval.action_words(gate)
