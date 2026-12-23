@@ -181,6 +181,29 @@ class CardAgent(CardAgentWorld):
         self.assertEqual(self.sent(), self.items[:2])
         self.assertEqual(agent.load(self.bot, 'card-agent', 'notices'), {})
 
+    def test_a_ledger_of_the_day_that_cannot_be_read_never_stops_a_tick_and_a_person_is_told_once(self):
+        for n, how in enumerate(testenv.BAD_LEDGERS):
+            with self.subTest(how):
+                if n:
+                    self.tearDown()
+                    self.setUp()
+                day = agent.day_file(self.bot, 'card-agent', time.time())
+                testenv.spoil(day, how)
+                self.assertEqual([self.tick() for _ in range(3)], ['launched', 'capped', 'capped'])
+                self.assertEqual(self.sent(), self.items[:2])
+                told = [e['text'] for ws in ('runbooks', 'card-agent') for e in agent.load(self.bot, ws, 'notices').values()]
+                self.assertEqual(len([t for t in told if 'ledger file' in t]), 1, told)
+
+    def test_a_ledger_file_that_breaks_again_after_it_was_mended_is_told_again_once(self):
+        told = lambda: len([n for w in ('runbooks', 'card-agent') for n in agent.load(self.bot, w, 'notices').values() if 'ledger file' in n['text']])
+        for n in (1, 2):
+            mend = testenv.spoil(self.bot / 'telemetry/events/odd.jsonl', 'folder')
+            self.tick()
+            self.tick()
+            self.assertEqual(told(), n)
+            mend()
+            self.tick()
+
     def test_no_worker_starts_while_a_credential_probe_does_not_hold_and_one_that_starts_gets_the_scoped_environment(self):
         top = Path(self.tmp.name)
         (top / 'probe.sh').write_text('#!/bin/sh\n[ "$CLOUD_PROFILE" = "$1" ]\n')
@@ -808,6 +831,7 @@ class PromotedRunbooks(CardAgentWorld):
         self.stage('flows/refund.md', '---\nstatus: verified\n---\n' + self.FLOW)
         self.stage('flows/checkout.md', self.FLOW)
         self.stage('ledger.md', '---\nbasis: observed\n---\n- closes at midnight\n')
+        self.put(f'sessions/{self.item}/session.md', f'runbook: sessions/{self.item}/runbooks/ledger.md\n')
         self.stage('billing.md', '- the export moved\n')
         notes = self.notes()
         for rel in (self.REL, 'runbooks/flows/checkout.md', 'runbooks/systems/ledger.md', 'runbooks/systems/billing.md'):
@@ -931,6 +955,33 @@ class PromotedRunbooks(CardAgentWorld):
                 self.assertEqual((self.bot / 'runbooks/systems/billing.md').read_text().count(f'- fact {n}'), 1)
                 self.assertEqual(self.told(), [])
 
+    def test_a_ledger_file_that_cannot_be_read_adds_no_text_twice_and_holds_no_other_card(self):
+        first = self.items[1:]
+        for shared, hows in ((True, testenv.BAD_LEDGERS), (False, ('folder', 'link inside'))):
+            for n, how in enumerate(hows):
+                with self.subTest(how, shared=shared):
+                    if n or not shared:
+                        self.tearDown()
+                        self.setUp()
+                        first = self.items[1:]
+                    billing = self.bot / 'runbooks/systems/billing.md'
+                    events = self.bot / 'telemetry/events'
+                    self.stage('billing.md', '- the export moved\n')
+                    if shared:
+                        self.tick()
+                        self.assertEqual(billing.read_text().count('- the export moved'), 1)
+                    (events / 'copy.jsonl').write_text(''.join(l for l in (events / 'w1.jsonl').open() if '"write"' not in l))
+                    mend = testenv.spoil(events / 'w1.jsonl', how)
+                    words = [self.tick() for _ in range(4)]
+                    self.assertEqual(billing.read_text().count('- the export moved'), int(shared), words)
+                    self.assertEqual(self.sent(), first)
+                    told = [e['text'] for who in ('runbooks', 'card-agent') for e in agent.load(self.bot, who, 'notices').values()]
+                    self.assertEqual(len([t for t in told if 'ledger file' in t]), 1, told)
+                    mend()
+                    self.tick()
+                    self.tick()
+                    self.assertEqual(billing.read_text().count('- the export moved'), 1)
+
     def test_a_new_hold_on_a_runbook_is_told_after_the_first_was_resolved_and_an_edit_to_a_held_one_is_not(self):
         rel = 'runbooks/systems/billing.md'
         for n, ticked_between in enumerate((True, False, False), 1):
@@ -1034,6 +1085,14 @@ class NeverList(NeverListWorld):
         self.assertEqual(len([n for n in self.notes() if 'no agent may change' in n]), 2)
         self.assertIn(one, self.research())
         self.assertIn(two, self.research())
+
+    def test_an_instruction_file_at_the_top_counts_and_one_of_the_same_name_below_does_not(self):
+        told = [self.commit(name, 'rules\n') for name in ('AGENTS.md', 'CLAUDE.md')]
+        self.commit('code/AGENTS.md', 'rules\n')
+        self.mon()
+        self.mon()
+        self.assertEqual(len([n for n in self.notes() if 'no agent may change' in n]), 2)
+        self.assertTrue(all(sha in self.research() for sha in told))
 
     def test_a_trial_tick_says_it_and_remembers_nothing(self):
         sha = self.commit('constitution.md', 'rules\n')
@@ -5930,7 +5989,7 @@ class ReviewLens(ReviewAgentWorld):
         self.extra = {'review_daily_cost_cap': cap, **({'prices': {'m': '1 1 1 1'}} if prices else {})}
 
     def spend(self, dollars, at=None, session='sess-spent'):
-        agent.diary(self.bot, 'review-agent', 'review', at or self.now, 'spawn', refs=['x'], worker=session)
+        agent.diary(self.bot, 'review-agent', 'review', at or self.now + 60, 'spawn', refs=['x'], worker=session)
         self.cost[session] = dollars
 
     def brief_file(self):
@@ -6545,6 +6604,23 @@ class LensSettings(ReviewAgentWorld):
                 self.assertEqual(self.reviewer()[0], 'single')
                 self.now += 86400
                 self.assertEqual(self.reviewer(), ('lens', None))
+
+    def test_a_day_that_went_on_in_a_second_file_stays_at_the_cap_once_the_first_is_mended(self):
+        self.priced_day()
+        mend = testenv.spoil(self.ledger(), 'folder')
+        self.assertEqual(agent.day_ledger(self.bot, 'review-agent', 'review', self.now), f'{self.ledger().stem}x')
+        mend()
+        self.assertEqual(self.reviewer()[0], 'single')
+
+    def test_a_day_that_went_on_in_a_third_file_stays_at_the_cap_whichever_of_the_others_is_there(self):
+        self.priced_day()
+        first, second = self.ledger(), self.ledger().with_name(f'{self.ledger().stem}x.jsonl')
+        mends = [testenv.spoil(f, 'folder') for f in (first, second)]
+        self.assertEqual(agent.day_ledger(self.bot, 'review-agent', 'review', self.now), f'{first.stem}xx')
+        for mend in mends:
+            mend()
+        self.assertFalse(second.exists())
+        self.assertEqual(self.reviewer()[0], 'single')
 
     def test_a_ledger_that_is_a_folder_a_link_or_unreadable_counts_as_the_cap_spent(self):
         import shutil

@@ -228,7 +228,7 @@ def same_session(a, b):
 
 def other_review(ws, item, review, head):
     """(whether a session other than the item's own finished a review of `review` at `head`, what the records say if none did)."""
-    events, earlier, why = common.load_events(ws)[0], '', ''
+    events, earlier, why = common.whole_ledger(ws), '', ''
     opened = [e for e in events if e.get('ev') == 'start' and e.get('subject') == item and e.get('kind') != 'review']
     wrote = {e['sid'] for e in opened}
     own = {x for e in events if e['sid'] in wrote for x in (e['sid'], e.get('worker' if e.get('ev') == 'spawn' else 'sitting')) if x}
@@ -314,8 +314,8 @@ def decide(ws, item, head, repo=None, now=None):
     import outward
     rec = load(ws, item)
     colour = colours.effective(colours.load(ws, item))[1]
-    old, warnings, failed = outward.old_proof(ws, item), [], []
-    waits = [f"{old}, and `run.py publish {item}`, or its agent's hand-over, posts it"] if old else []
+    old = outward.old_proof(ws, item, f", and `run.py publish {item}`, or its agent's hand-over, posts it")
+    waits, warnings, failed = [old] if old else [], [], []
     if colour == 'green':
         seen = rec['evidence']
         if not seen or seen['head'] != head:

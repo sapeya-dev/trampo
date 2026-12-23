@@ -120,6 +120,7 @@ class FromNothing(Case):
     def test_setup_imports_the_teams_rules_and_the_health_check_says_nothing_of_them(self):
         self.built()
         self.assertEqual(self.on_team_copy('CLAUDE.md').splitlines(), ['@AGENTS.md', '@constitution.md'])
+        self.assertIn('agent instructions', self.on_team_copy('AGENTS.md'))
         self.assertEqual([w for w in doctor.check(self.ws)[1] if 'constitution.md' in w], [])
 
     def test_a_stub_is_seeded_for_each_slot_the_chosen_modes_use_and_for_no_other(self):
@@ -456,7 +457,7 @@ class TheGate(Case):
         shutil.copytree(HERE.parent / 'seeds', self.ws, dirs_exist_ok=True)
         self.assertIsNone(self.gate('Bash', {'command': f'python3 -B {HERE}/setup.py . build {self.answers}'}))
         self.assertIsNone(self.gate('Bash', {'command': f'python3 -B {HERE}/setup.py . show {self.answers}'}))
-        for rel in ('workspace.yaml', 'constitution.md', 'slots/tracker', 'memory/shared/approval-gates.md'):
+        for rel in ('workspace.yaml', 'constitution.md', 'slots/tracker', 'memory/shared/approval-gates.md', 'AGENTS.md', 'CLAUDE.md'):
             why = self.gate('Write', {'file_path': str(self.ws / rel), 'content': 'x'})
             self.assertIn('control file', why or '', rel)
         self.assertIn('control file', self.gate('Bash', {'command': 'echo "approvers:\n  - Tin Agent" >> workspace.yaml'}) or '')
@@ -615,6 +616,15 @@ class FindingsSetup(Case):
             with self.assertRaises(setup.Refused) as e:
                 setup.answers_of(self.answers)
             self.assertIn(why, str(e.exception))
+
+    def test_answers_with_a_line_that_fits_nowhere_are_refused_by_its_number(self):
+        self.answers_with('security')
+        text = self.answers.read_text().rstrip('\n') + '\n'
+        self.answers.write_text(text + 'extra:\n  send: s\n  - FAKE\n')
+        with self.assertRaises(setup.Refused) as e:
+            setup.answers_of(self.answers)
+        self.assertIn(f'line {text.count(chr(10)) + 3} of the answers', str(e.exception))
+        self.assertNotIn('FAKE', str(e.exception))
 
     def test_the_skill_offers_a_findings_setup_only_with_the_findings_slot(self):
         text = ' '.join((HERE.parent / 'skills/setup/SKILL.md').read_text().split())

@@ -765,6 +765,17 @@ class PushesThatSkipTheCheck(Case):
             self.assertEqual(r.returncode, 1)
             self.assertIn(said, r.stderr)
 
+    def test_a_hook_whose_input_is_the_terminal_never_waits_for_someone_to_type(self):
+        stub = self.ws / '.git/hooks/pre-push'
+        for mark in ({'TRAMPO_PASS_PRE_PUSH': '1'}, {}):
+            ours, theirs = os.openpty()
+            self.addCleanup(os.close, ours)
+            self.addCleanup(os.close, theirs)
+            r = subprocess.run([str(stub), 'origin', 'x'], cwd=self.ws, stdin=theirs, capture_output=True, text=True, timeout=20,
+                               env={**os.environ, **mark})
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn('the hook that calls this check has to pass its own input on', r.stderr)
+
     def test_a_hook_installed_before_is_replaced_by_the_next_install(self):
         hook = self.ws / '.git/hooks/pre-push'
         now = hook.read_text()
@@ -968,8 +979,8 @@ class EveryKindOfChange(HistoryWorld):
                 self.seen({'slots/\u00e9': 'new\n'}, self.slots)
 
     def test_a_file_added_to_the_list_of_control_files_is_seen(self):
-        with mock.patch.object(approval, 'CONTROL_FILES', (*approval.CONTROL_FILES, 'AGENTS.md', 'Rules/CLAUDE.md')):
-            for name in ('AGENTS.md', 'agents.md', 'Rules/CLAUDE.md', 'rules/claude.md', 'Rules', 'rules'):
+        with mock.patch.object(approval, 'CONTROL_FILES', (*approval.CONTROL_FILES, 'TIDES.md', 'Rules/TIDES.md')):
+            for name in ('AGENTS.md', 'agents.md', 'CLAUDE.md', 'TIDES.md', 'tides.md', 'Rules/TIDES.md', 'rules/tides.md', 'Rules', 'rules'):
                 with self.subTest(name):
                     commit = self.made([self.team], {name: 'new\n'})
                     self.asked(self.team, commit, commit, name)
@@ -1074,6 +1085,61 @@ class HonestMerges(HistoryWorld):
         self.fine(self.team, self.made([self.team, library], {'lib/a': 'a\n'}))
         added = self.made([self.team], {'slots/new': 'x\n'}, self.slots)
         self.fine(self.team, self.made([added, library], {'lib/a': 'a\n'}))
+
+
+class TwoSpellings(HistoryWorld):
+    """Two spellings of a control file are one file: a clone on a disk that ignores letter case holds only one of them."""
+
+    PAIRS = ('slots/x', 'SLOTS/x'), ('slots/\u00e9a', 'Slots/\u00e9A')
+
+    def setUp(self):
+        super().setUp()
+        # one yes stands for every commit here: which yes is used up is tested elsewhere
+        self.enterContext(mock.patch.object(prepush, 'used', return_value=set()))
+
+    def test_another_spelling_does_not_bring_back_what_the_team_deleted_or_changed(self):
+        for one, other in self.PAIRS:
+            held = self.made([self.team], {one: 'x\n'}, self.slots)
+            work = self.made([held], {other: 'mine\n'}, self.slots)
+            for now in (None, 'theirs\n') if one == 'slots/x' else (None,):
+                newer = self.made([held], {one: now}, self.slots)
+                for parents, change in (([newer, work], {other: 'mine\n'}), ([work, newer], {one: now})):
+                    with self.subTest(other=ascii(other), now=now):
+                        merge = self.made(parents, change)
+                        self.asked(newer, merge, merge, other)
+                        self.fine(newer, self.made(parents, change, self.slots))
+
+    def test_a_spelling_the_push_does_not_touch_still_counts(self):
+        for one, other in self.PAIRS:
+            with self.subTest(ascii(other)):
+                both = self.made([self.team], {one: 'x\n', other: 'mine\n'}, self.slots)
+                versions = prepush.Versions(self.ws, both, team=self.team)
+                self.assertEqual(set(versions.read([one])[one].text[both]), {one, other})
+
+    def test_a_name_with_another_look_alike_letter_is_a_file_of_its_own(self):
+        for other in ('\u017flots/x', 'slots/\u212a', 'SLOTS/x'):
+            one = 'slots/k' if other.startswith('slots') else 'slots/x'
+            with self.subTest(ascii(other)):
+                theirs = self.made([self.team], {other: 'theirs\n'}, self.slots)
+                mine = self.made([self.team], {one: 'mine\n'}, self.slots)
+                self.assertTrue(self.problems(theirs, mine))
+                held = self.made([self.team], {other: 'old\n'}, self.slots)
+                newer = self.made([held], {other: 'theirs\n'}, self.slots)
+                work = self.made([newer, self.made([newer], {one: 'mine\n'}, self.slots)], {one: 'mine\n'})
+                back = self.made([work, self.made([held], {one: 'mine\n'}, self.slots)], {other: 'old\n'})
+                self.asked(newer, back, back, other)
+
+    def test_honest_changes_to_a_spelling_pass(self):
+        renamed = {'slots/x': None, 'Slots/x': 'slots/x\n'}
+        both = self.made([self.team], {'SLOTS/x': 'mine\n'}, self.slots)
+        moved = self.made([self.team], {'notes/o.md': 'o\n'})
+        work = self.made([self.team], renamed, self.slots)
+        self.fine(self.team, work)
+        self.fine(moved, self.made([moved, work], renamed))
+        self.fine(moved, self.made([work, moved], {'notes/o.md': 'o\n'}))
+        self.fine(self.team, both)
+        for gone in ('slots/x', 'SLOTS/x'):
+            self.fine(both, self.made([both], {gone: None}, self.slots))
 
 
 class MergesThatDecide(HistoryWorld):
@@ -1431,6 +1497,81 @@ class YesOfTheGateHook(CopiedYesWorld):
         self.passes()
 
 
+class InstructionFiles(YesOfTheGateHook):
+    """AGENTS.md and CLAUDE.md at the top of the workspace are pushed with a yes on record, each on its own."""
+    test_one_message_behind_two_edits_covers_one_commit_and_the_same_words_typed_again_cover_another = None
+
+    def test_each_needs_its_own_yes_and_the_same_name_elsewhere_needs_none(self):
+        for name, other in (approval.INSTRUCTIONS, approval.INSTRUCTIONS[::-1]):
+            with self.subTest(name):
+                self.edit('', name)
+                self.refused(f'changes {name}, a control file, and carries no "Approved-by:')
+                self.back()
+                self.edit(self.approve(other), name)
+                self.refused(f'is for {other}, not {name}')
+                self.back()
+                self.edit(self.approve(name), name)
+                self.passes()
+                self.edit('', f'code/{name}')
+                self.passes()
+
+    def test_a_yes_about_another_repositorys_file_covers_no_push(self):
+        for name in ('AGENTS.md', 'constitution.md'):
+            self.edit(self.approve(name, text=f'Yes, change code/app/{name}'), name)
+            self.refused('typed message')
+            self.back()
+
+    def test_the_yes_the_gate_asks_for_at_a_link_covers_its_push(self):
+        import hooks
+        (self.ws / 'AGENTS.md').write_text('rules\n')
+        (self.ws / 'CLAUDE.md').symlink_to('AGENTS.md')
+        testenv.sh(self.ws, 'git', 'add', 'AGENTS.md', 'CLAUDE.md')
+        testenv.sh(self.ws, 'git', 'commit', '-q', '-m', 'link')
+        self.unchecked()
+        for n, (cmd, name) in enumerate((('echo x > CLAUDE.md', 'AGENTS.md'), ('ln -sf notes.md CLAUDE.md', 'CLAUDE.md'),
+                                         ('rm CLAUDE.md && echo x > CLAUDE.md', 'CLAUDE.md'))):
+            with self.subTest(cmd):
+                testenv.sh(self.ws, 'git', 'fetch', '-q', 'origin')
+                self.back()
+                said = [('human', 'hello')] * n + [('human', f'Approved {name}')]
+                self.assertIsNone(hooks.gate_why({'tool_name': 'Bash', 'tool_input': {'command': cmd}, 'cwd': str(self.ws), 'session_id': self.sitting,
+                                                  'transcript_path': testenv.sitting(self.ws, self.sitting, *said)}))
+                ref = [e for e in common.session_events(self.ws, self.sid) if e.get('ev') == 'approve'][-1]['event_id']
+                self.commit('ledger', f'telemetry/events/{self.sid}.jsonl', None)
+                testenv.sh(self.ws, 'sh', '-c', cmd)
+                testenv.sh(self.ws, 'git', 'commit', '-qam', f'change\n\nApproved-by: Robin Vale {ref}')
+                self.passes()
+
+    def test_a_merge_brings_in_an_approved_change_and_no_other(self):
+        for trailer, fine in ((None, False), (self.approve('CLAUDE.md'), True)):
+            testenv.sh(self.ws, 'git', 'checkout', '-q', '-b', f'side-{fine}')
+            self.edit(trailer or '', 'CLAUDE.md')
+            testenv.sh(self.ws, 'git', 'checkout', '-q', 'main')
+            self.commit('main work', f'other-{fine}.md', 'y\n')
+            testenv.sh(self.ws, 'git', 'merge', '-q', '--no-ff', '-m', 'merge', f'side-{fine}')
+            self.passes() if fine else self.refused('CLAUDE.md, a control file')
+            testenv.sh(self.ws, 'git', 'reset', '-q', '--hard', 'HEAD^1')
+
+    def test_after_an_upgrade_old_commits_stand_and_an_unpushed_one_is_approved_by_its_name(self):
+        import hooks
+        for name in approval.INSTRUCTIONS:
+            self.edit('', name)
+        self.unchecked()
+        testenv.sh(self.ws, 'git', 'fetch', '-q', 'origin')
+        self.commit('work', 'notes.md', 'x\n')
+        self.passes()
+        testenv.sh(self.ws, 'git', 'fetch', '-q', 'origin')
+        self.edit('', 'AGENTS.md')
+        r = self.push()
+        self.assertNotEqual(r.returncode, 0)
+        yes, commit = re.search(YES, r.stderr).groups()
+        cmd = f'python3 prepush.py adopt {self.ws} {commit}'
+        self.assertIsNone(hooks.gate_why({'tool_name': 'Bash', 'tool_input': {'command': cmd}, 'cwd': str(self.ws), 'session_id': self.sitting,
+                                          'transcript_path': testenv.sitting(self.ws, self.sitting, ('human', yes))}))
+        self.commit('ledger', f'telemetry/events/{self.sid}.jsonl', None)
+        self.passes()
+
+
 class Memory(Case):
     def test_a_new_claim_about_live_state_needs_its_date_and_recheck(self):
         self.commit('memory', 'memory/shared/tooling.md', STAMPED.replace('As of 2026-01-05 (session c1); re-check: crontab -l\n', ''))
@@ -1473,6 +1614,57 @@ class Boundary(Case):
         self.commit('draft', 'workspace.yaml', self.more_approvers())
         r = subprocess.run(['git', '-C', str(self.ws), 'push', '-q', 'origin', 'draft'], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0)
+
+    def refs(self, *lines, branch='main'):
+        with mock.patch.object(common, 'branch_of', return_value=branch):
+            return prepush.run(self.ws, 'origin', [' '.join(line) for line in lines])
+
+    def test_another_spelling_of_the_team_branch_is_the_team_branch(self):
+        team, none = testenv.sh(self.ws, 'git', 'rev-parse', 'HEAD'), '0' * 40
+        self.commit('add an approver', 'workspace.yaml', self.more_approvers())
+        tip = testenv.sh(self.ws, 'git', 'rev-parse', 'HEAD')
+        for branch, ref in (('main', 'refs/heads/Main'), ('main', 'refs/Heads/main'), ('\u00e9quipe', 'refs/heads/\u00c9quipe'),
+                            ('\u00e9quipe', 'refs/heads/e\u0301quipe'), ('\u1fb4', 'refs/heads/\u03b1\u0345\u0301'), ('stra\u00dfe', 'refs/heads/STRASSE')):
+            with self.subTest(ascii(ref)):
+                said = self.refs(('x', tip, ref, none), branch=branch)
+                self.assertEqual(len(said), 1)
+                self.assertIn(f'git push <remote> <your branch>:{branch}', said[0])
+                said = self.refs(('(delete)', none, ref, team), branch=branch)
+                self.assertEqual(len(said), 1)
+                self.assertIn(f'deletes the team branch (refs/heads/{branch})', said[0])
+        said = self.refs(('x', tip, 'refs/heads/Main', team))
+        self.assertEqual(len(said), 2)
+        self.assertIn('checked as one to refs/heads/main', said[0])
+        self.assertIn('changes workspace.yaml, a control file', said[1])
+
+    def test_a_ref_that_differs_in_more_than_spelling_is_not_checked(self):
+        self.commit('add an approver', 'workspace.yaml', self.more_approvers())
+        tip = testenv.sh(self.ws, 'git', 'rev-parse', 'HEAD')
+        for ref in ('refs/heads/maine', 'refs/heads/Main/x', 'refs/heads/x/main', 'refs/tags/Main', 'refs/tags/main'):
+            for old in ('0' * 40, tip):
+                self.assertEqual(self.refs(('x', tip, ref, old)), [], ref)
+
+    def test_two_branches_that_differ_in_case_are_both_checked_against_the_teams_copy(self):
+        old = testenv.sh(self.ws, 'git', 'rev-parse', 'HEAD')
+        self.commit('notes', 'notes.md', 'x\n')
+        line = 'x', testenv.sh(self.ws, 'git', 'rev-parse', 'HEAD'), 'refs/heads/Main', old
+        self.assertEqual(self.refs(line), [])
+        testenv.sh(self.ws, 'git', 'update-ref', '-d', 'refs/remotes/origin/main')
+        with self.assertRaisesRegex(prepush.CannotTell, 'run git fetch origin') as refused:
+            self.refs(line)
+        step = re.search(r'run git (fetch \S+ \S+),', str(refused.exception))[1].split()
+        testenv.sh(self.ws, 'git', 'config', 'remote.origin.fetch', '+refs/heads/Main:refs/remotes/origin/Main')
+        testenv.sh(self.ws, 'git', *step)
+        self.assertEqual(self.refs(line), [])
+
+    def test_a_push_to_another_spelling_never_moves_the_packed_team_branch(self):
+        team = testenv.sh(self.origin, 'git', 'rev-parse', 'main')
+        testenv.sh(self.origin, 'git', 'pack-refs', '--all')
+        self.commit('add an approver', 'workspace.yaml', self.more_approvers())
+        r = subprocess.run(['git', '-C', str(self.ws), 'push', '-q', 'origin', 'main:Main'], capture_output=True, text=True)
+        self.assertEqual(testenv.sh(self.origin, 'git', 'rev-parse', 'main'), team)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('git push <remote> <your branch>:main', r.stderr)
 
     def test_a_check_set_to_log_in_the_teams_copy_lets_through_and_a_local_edit_does_not_switch_it_off(self):
         self.commit('off locally', 'workspace.yaml', (self.ws / 'workspace.yaml').read_text() + 'hooks:\n  prepush: off\n')
@@ -1933,6 +2125,166 @@ class MachineWideHooks6(MachineWideHooksWorld):
             (self.shared / name).unlink()
             (self.shared / f'{name}.next').rename(self.shared / name)
         self.assertEqual([w for w in doctor.check(self.ws)[1] if 'hooks folder outside' in w], [])
+
+class NothingReachedTheCheck(MachineWideHooksWorld):
+    """The machine's hooks folder was set after the install, so its hook runs first and calls the repository's own."""
+
+    SAID = 'was handed no refs, so it judged nothing'
+
+    def setUp(self):
+        super().setUp()
+        self.point_at(None)
+        prepush.install(self.ws)
+        self.assertEqual(self.commit_and_push().returncode, 0)
+        self.point_at(self.shared)
+        self.stub = self.own / 'pre-push'
+
+    def first(self, text, folder=None):
+        self.hook('pre-push', f'#!/bin/sh\n{text}\n', folder)
+
+    def push(self, *options):
+        return subprocess.run(['git', *options, 'push', '-q', 'origin', 'main'], cwd=self.ws, capture_output=True, text=True, timeout=60)
+
+    def unapproved(self):
+        with (self.ws / 'workspace.yaml').open('a') as f:
+            f.write('# changed with no yes\n')
+        testenv.sh(self.ws, 'git', 'commit', '-q', '-m', 'no yes', 'workspace.yaml')
+
+    def goes_on(self, r):
+        """The two lines the check says while the push reaches the remote."""
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(testenv.sh(self.origin, 'git', 'rev-parse', 'main'), testenv.sh(self.ws, 'git', 'rev-parse', 'main'))
+        lines = r.stderr.splitlines()
+        self.assertEqual(len(lines), 2, r.stderr)
+        self.assertIn(self.SAID, lines[0])
+        return lines
+
+    def paste(self, line):
+        env = {k: v for k, v in os.environ.items() if k not in prepush.SESSION_MARKS}
+        return subprocess.run(line.partition(' runs: ')[2], shell=True, cwd='/', env=env, capture_output=True, text=True, timeout=60)
+
+    def refuses(self, r):
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('changes workspace.yaml, a control file', r.stderr)
+        self.assertNotIn(self.SAID, r.stderr)
+
+    def test_an_eaten_input_or_a_closed_and_marked_one_goes_on_and_says_so(self):
+        for text in (f'cat > /dev/null; "{self.stub}" "$@"', f'TRAMPO_PASS_PRE_PUSH=1 "{self.stub}" "$@" <&-',
+                     f'cd / && TRAMPO_PASS_PRE_PUSH=1 "{self.stub}" "$@" <&-'):
+            with self.subTest(text):
+                self.first(text)
+                self.unapproved()
+                self.assertIn(str(self.shared / 'pre-push'), self.goes_on(self.push())[0])
+
+    def test_a_closed_input_with_no_mark_is_still_refused(self):
+        self.first(f'"{self.stub}" "$@" <&-')
+        self.unapproved()
+        team = testenv.sh(self.origin, 'git', 'rev-parse', 'main')
+        r = self.push()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(testenv.sh(self.origin, 'git', 'rev-parse', 'main'), team)
+        self.assertIn('push refused: the pre-push check could not tell whether this push is in order (no pushed refs reach it: the hook '
+                      'that calls this check has to pass its own input on). Fix what it names and push again', r.stderr)
+        self.assertNotIn(self.SAID, r.stderr)
+
+    def test_a_push_whose_messages_nobody_can_read_still_goes_on(self):
+        gone, end = os.pipe()
+        os.close(gone)
+        self.addCleanup(os.close, end)
+        for name, call, push in (('reader gone', '', 'git push -q origin main'), ('closed by the push', '', 'git push -q origin main 2>&-'),
+                                 ('closed by the hook', '2>&-', 'git push -q origin main')):
+            with self.subTest(name):
+                self.first(f'cat > /dev/null; "{self.stub}" "$@" {call}')
+                testenv.sh(self.ws, 'git', 'commit', '-q', '--allow-empty', '-m', name)
+                r = subprocess.run(['/bin/sh', '-c', push], cwd=self.ws, stdout=subprocess.PIPE, stderr=end, timeout=60)
+                self.assertEqual(r.returncode, 0)
+                self.assertEqual(testenv.sh(self.origin, 'git', 'rev-parse', 'main'), testenv.sh(self.ws, 'git', 'rev-parse', 'main'))
+
+    def test_a_workspace_path_that_is_not_printable_gives_no_command_to_paste(self):
+        odd = Path(self.tmp.name) / 'w\x1b[31ms'
+        self.ws.rename(odd)
+        self.ws = odd
+        self.point_at(None)
+        prepush.install(odd)
+        self.point_at(self.shared)
+        self.first(f'cat > /dev/null; "{odd}/.git/hooks/pre-push" "$@"')
+        said = self.goes_on(self.push())
+        self.assertTrue(all(map(str.isprintable, said)), said)
+        self.assertTrue(said[1].endswith('runs: prepush.py install <workspace>'), said)
+
+    def test_the_printed_command_puts_ours_first_and_ends_the_message(self):
+        self.first(f'cat > /dev/null; "{self.stub}" "$@"')
+        self.unapproved()
+        ran = self.paste(self.goes_on(self.push())[1])
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.unapproved()
+        self.refuses(self.push())
+        testenv.sh(self.ws, 'git', 'reset', '-q', '--hard', 'origin/main')
+        for r in (self.push(), self.commit_and_push()):
+            self.assertEqual((r.returncode, r.stderr), (0, ''))
+
+    def test_an_input_passed_on_is_judged_as_before_and_an_empty_one_says_so(self):
+        self.first(f'exec "{self.stub}" "$@"')
+        r = self.commit_and_push()
+        self.assertEqual((r.returncode, r.stderr), (0, ''))
+        self.goes_on(self.push())
+        self.unapproved()
+        self.refuses(self.push())
+
+    def test_nothing_is_said_when_ours_runs_first(self):
+        self.first(f'cat > /dev/null; "{self.stub}" "$@" <&-')
+        self.hook('pre-push.next', f'#!/bin/sh\n"{self.stub}" "$@" <&-\n', self.own)
+        prepush.install(self.ws)
+        for r in (self.push(), self.commit_and_push()):
+            self.assertEqual((r.returncode, r.stderr), (0, ''))
+
+    def test_a_folder_given_to_one_push_is_named_and_not_the_install(self):
+        prepush.install(self.ws)
+        other = Path(self.tmp.name) / 'other hooks'
+        other.mkdir()
+        self.first(f'cat > /dev/null; "{self.stub}" "$@"', other)
+        self.unapproved()
+        said = self.goes_on(self.push('-c', f'core.hooksPath={other}'))
+        self.assertIn('push without the core.hooksPath setting', said[1])
+        self.assertNotIn('install', said[1])
+
+    def test_a_folder_the_repository_itself_names_is_unset_first_as_the_message_says(self):
+        testenv.sh(self.ws, 'git', 'config', 'core.hooksPath', str(self.shared))
+        self.first(f'cat > /dev/null; "{self.stub}" "$@"')
+        self.unapproved()
+        said = self.goes_on(self.push())[1]
+        self.assertIn('unsets any core.hooksPath this repository sets itself', said)
+        ran = self.paste(said)
+        self.assertNotEqual(ran.returncode, 0)
+        self.assertIn('git config --local --unset core.hooksPath and install again', ran.stderr)
+        testenv.sh(self.ws, 'git', 'config', '--local', '--unset', 'core.hooksPath')
+        self.assertEqual(self.paste(said).returncode, 0)
+        self.unapproved()
+        self.refuses(self.push())
+
+    def test_it_asks_git_once_and_says_nothing_when_git_fails_or_is_slow(self):
+        real = subprocess.run
+        linked = Path(self.tmp.name) / 'linked'
+        testenv.sh(self.ws, 'git', 'worktree', 'add', '-q', '-b', 'side', str(linked))
+        for failure in (None, subprocess.TimeoutExpired('git', 5), OSError('no git')):
+            asked = []
+
+            def ran(args, **how):
+                asked.append((args, how.get('timeout')))
+                if failure:
+                    raise failure
+                return real(args, **how)
+            err = []
+            with contextlib.chdir(self.ws), mock.patch.object(os, 'write', lambda fd, text: err.append((fd, text.decode()))), mock.patch.object(sys, 'stdin', io.StringIO('')), \
+                    mock.patch.object(prepush, 'then', return_value=0), mock.patch.object(subprocess, 'run', ran):
+                self.assertEqual(prepush.main(['run', str(self.ws), 'origin']), 0)
+                self.assertEqual((len(asked), [fd for fd, text in err if self.SAID in text]), (1, [] if failure else [2]))
+                self.assertLessEqual(asked[0][1], 5)
+                err.clear()
+                asked.clear()
+                prepush.say_unjudged(linked)
+            self.assertEqual((len(asked), [fd for fd, text in err if self.SAID in text]), (1, [] if failure else [2]))
+
 
 if __name__ == '__main__':
     unittest.main()

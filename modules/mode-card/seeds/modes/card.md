@@ -154,7 +154,8 @@ On a bug, the first slice reproduces it before anything is fixed, following `/tr
    (`/code-review` on Claude Code) and **checks it against `memory/review/`** (the team's standards, lessons and classes
    of defect fixed before), recording one line per item that applies: pass, not applicable with why, or fixed. Every
    finding, from this self review or from the review after the push (step 6), gets a row in
-   `memory/review/findings.md`: its class, its severity, and whether it was caught by the self review. **Write the self
+   `memory/review/findings.md`: its class, its severity, its family (one of the words that file lists,
+   `other` when none fits), and whether it was caught by the self review. **Write the self
    review down** in `sessions/<item>/self-review.md` (template: `self-review.md`): one section per run, its heading naming
    the base and the full head commit, `Read:` the files it read, `Findings:` where every finding ends in its verdict
    (`: fixed <commit>`, `: refuted (<evidence>)`, `: asked`; a standard `: pass` or `: not applicable, <why>`;
@@ -301,7 +302,10 @@ first write a row for every message since the last one. The count that matters i
    staged: a staged file's own front matter is dropped, and the promotion writes the one a new runbook gets. Put a changed step of an existing flow under the close-out
    for a person: they update the flow and set its `status:` back to `not-yet-replayed`. A new flow becomes verified only
    when a second agent replays it. What was checked for this card alone stays in the record. Then write one
-   line in the record's close-out: `runbook: <the staged paths>`, or `runbook: none learned`. In a workspace with no
+   line in the record's close-out: `runbook: <the staged paths>`, on one line or as
+   a list right under it, or `runbook: none learned`. A system with no runbook gets one only when this entry lists its
+   staged file, by its path or its name and not in a remark: any other file stays staged as a note, and the close says what to write or move. Stage
+   nothing under `sessions/<item>/runbooks/systems/`. In a workspace with no
    `runbooks/` folder (the runbooks part is not installed), keep the facts under the close-out and write
    `runbook: left in <where>`; nothing fails. A done close warns when the line is missing, and is refused only when the
    line names a runbook that is not a file.

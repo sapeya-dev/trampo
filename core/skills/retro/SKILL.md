@@ -23,7 +23,7 @@ not part of this release.)
 3. **The retrospective** questions the process, not the facts: a gate that did not earn its cost, a template field
    nobody filled, a cause that never discriminates, a question asked twice. What it finds edits the mode file
    (`modes/<mode>.md`) or the template now, in this session, not as a described intention. Mode files are edited
-   directly. A change to a gate, a grant, a slot or a core rule is out of bounds here: it becomes a proposal for an
+   directly. A change to a gate, a grant, a slot, a core rule, or the workspace's own `AGENTS.md` or `CLAUDE.md` is out of bounds here: it becomes a proposal for an
    approver.
 
 ## 2. Judging an earlier edit
@@ -58,6 +58,11 @@ reject. An edit the list shows as rejected is not proposed again without new evi
 A repeat is found by its fingerprint, not by reading: `EV report` prints every `<system>:<failure-class>` seen in more
 than one session, and `memory/shared/known-issues.md` holds the sightings.
 
+Review findings repeat by family, hardly ever by their free label, and the report's "review:" line counts only the label. In
+`memory/review/findings.md`, count by the Family column the important rows the self review did not catch: a family on two
+or more items is a repeat, and `other` or an empty cell never is. Propose a standard for the most common one only, and
+name the labels behind the number.
+
 ## 4. The periodic review
 
 Every `retro.every_days` days (in `workspace.yaml`), or when a person asks, review the last `retro.window_days` days. It
@@ -86,7 +91,7 @@ is a session like any other: open one with `--kind review --subject review-<date
 ## 5. Measuring a change with an eval
 
 Use this when an edit is judged on what a model writes, not on how sessions went: a skill's description (does it trigger
-when it should), a skill body, a rule in `AGENTS.md`, a memory read trigger, or a prompt the team ships in its own
+when it should), a skill body, a rule in `AGENTS.md` (an approver's yes first, in the workspace's own), a memory read trigger, or a prompt the team ships in its own
 product. Part 2 judges an edit over weeks of sessions; an eval judges it in one sitting, and it is only as good as these
 rules make it.
 

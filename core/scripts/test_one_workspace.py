@@ -549,6 +549,7 @@ class ThePushCheck(unittest.TestCase):
     def test_each_state_of_a_folder_says_whether_it_is_asked(self):
         put(self.lab.rec / 'held', 'one line')
         self.commit('a sample', 'sessions/refund-letter/held/workspace.yaml')
+        self.share()
         old = testenv.sh(self.ws, 'git', 'rev-parse', 'HEAD')
         (self.lab.rec / 'held' / 'workspace.yaml').unlink()
         for name in ('file', 'working link', 'broken link', 'a folder', 'file gone', 'folder gone', 'renamed', 'no permission'):
@@ -571,6 +572,7 @@ class ThePushCheck(unittest.TestCase):
                 (rec / 'a folder', line(old), True), (rec / 'no permission', line(old), True), (rec / 'file gone', line(old), False),
                 (rec / 'folder gone', line(old), False), (rec / 'renamed', line(old), False), (self.lab.aside / 'was one', line(old), False),
                 (rec / 'held', line(old), True), (rec / 'held', line('0' * 40), False), (rec / 'held', line(old, 'refs/heads/side'), False),
+                (rec / 'held', line('0' * 40, 'refs/heads/Main'), True), (rec / 'file gone', line('0' * 40, 'refs/heads/Main'), False),
                 (rec / 'file gone', line('1' * 40), True)):
             with self.subTest(folder=folder.name, lines=lines):
                 self.assertEqual(prepush.is_asked(str(folder), lines), asked)

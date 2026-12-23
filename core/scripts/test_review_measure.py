@@ -123,6 +123,19 @@ class Line(unittest.TestCase):
             {'Item': 'outside', 'Class': 'std-02', 'Severity': 'BLOCKER', 'Caught by the self review': 'no', 'Source': 'reviewer'})
         self.assertTrue(self.line().endswith('important findings past the self review 3 (error-handling 2, std-02 1)'), self.line())
 
+    def test_a_log_with_the_family_column_without_it_or_mixed_counts_the_same_classes(self):
+        self.moves('alpha', TO_RELEASE)
+        self.findings()
+        log = self.ws / 'memory' / 'review' / 'findings.md'
+        seed, header = log.read_text(), '| Source | Family |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n'
+        self.assertTrue(seed.endswith(header))
+        old = seed.replace(header, '| Source |\n| --- | --- | --- | --- | --- | --- | --- |\n')
+        row = '| 2026-12-01 | alpha | f | std-02 | MAJOR | no | reviewer |'
+        for text in (old + f'{row}\n{row}\n', seed + f'{row} bound |\n{row}\n', seed + f'{row} banana |\n{row} other |\n',
+                     old + f'{row} bound |\n{row}\n'):
+            log.write_text(text)
+            self.assertTrue(self.line().endswith('important findings past the self review 2 (std-02 2)'), self.line())
+
     def test_an_escape_with_no_known_severity_counts_as_important_and_is_said(self):
         self.moves('alpha', TO_RELEASE)
         self.findings({'Item': 'alpha', 'Class': 'tests', 'Caught by the self review': 'no', 'Source': 'reviewer'})
@@ -240,13 +253,13 @@ class Line(unittest.TestCase):
 
     def test_the_seed_names_the_columns_the_measure_reads(self):
         header = next(l for l in SEED.read_text().splitlines() if l.startswith('| ') and 'Class' in l)
-        for column in ('Item', 'Class', 'Severity', 'Caught by the self review', 'Source'):
+        for column in ('Item', 'Class', 'Severity', 'Caught by the self review', 'Source', 'Family'):
             self.assertIn(f'| {column} |', header)
 
-    def test_the_card_mode_and_the_run_brief_ask_for_each_findings_severity(self):
+    def test_the_card_mode_and_the_run_brief_ask_for_each_findings_severity_and_family(self):
         modules = HERE.parent.parent / 'modules'
         for rel in ('mode-card/seeds/modes/card.md', 'mode-run/templates/brief.md'):
-            self.assertIn('its class, its severity', ' '.join((modules / rel).read_text().split()), rel)
+            self.assertIn('its class, its severity, its family', ' '.join((modules / rel).read_text().split()), rel)
 
 
 class Escapes(unittest.TestCase):
@@ -319,6 +332,16 @@ class Escapes(unittest.TestCase):
         self.released(verdict='FAIL')
         self.record(days=1)
         self.assertEqual(self.escapes(), [('alpha', 'watch-failed', ['review', 'qa'])])
+
+    def test_no_escape_is_written_again_while_the_file_that_holds_it_is_skipped(self):
+        self.released(verdict='FAIL')
+        self.record(days=1)
+        (f,) = [f for f in (self.ws / 'telemetry/events').iterdir() if '"escape"' in f.read_text()]
+        mend = testenv.spoil(f, 'folder')
+        self.record(days=2)
+        mend()
+        self.record(days=2)
+        self.assertEqual(len(self.escapes()), 1)
 
     def test_a_passing_watch_with_no_fix_is_no_escape(self):
         self.released(verdict='PASS')

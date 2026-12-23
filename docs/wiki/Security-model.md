@@ -67,14 +67,19 @@ unanswered ask is a no.
 
 - **The team's gated commands.** `gated_commands:` in `workspace.yaml` maps a plain name to a pattern over the
   words of a shell command. A matching command waits for a yes.
-- **Control files.** `workspace.yaml`, `constitution.md`, `memory/shared/grants.md`,
+- **Control files.** `AGENTS.md` and `CLAUDE.md` at the top of the workspace, `workspace.yaml`, `constitution.md`, `memory/shared/grants.md`,
   `memory/shared/approval-gates.md`, `.claude/settings.json`, and everything under `slots/`, `agents/`,
-  `findings/`, `.claude/hooks/`, `.claude/agents/` and `.claude/skills/`. They decide what the assistant may do. `modes/` is
+  `findings/`, `.claude/hooks/`, `.claude/agents/` and `.claude/skills/`. They decide what the assistant may do, or
+  what every session is told. `AGENTS.md` and `CLAUDE.md` anywhere else, such as in a code repository, are ordinary files, and a yes naming
+  one by its path (`code/app/AGENTS.md`) does not open the workspace's own; that holds for every control file. `modes/` is
   not on the list: working instructions are edited directly. The assistant writes a control file only on an
   approver's yes that names it. A file at the workspace root is named by its name (`workspace.yaml`). The settings
   file is named as `.claude/settings.json`. A control folder is named by its path with the slash (`slots/`,
   `agents/`, `findings/`, `.claude/hooks/`, `.claude/agents/`) or by the path of the file being changed. The folder's word alone
   does not count. A skill is named as `skills/<name>`.
+- **Removing a control file or moving it away** waits for the same yes as writing it: with `rm`, `rmdir`, `unlink`, `mv`,
+  `git rm` or `git mv`, by its name, with the folder that holds it (also as `.` inside it) or by a pattern that matches
+  it. Several need one command and one yes each.
 - **Outside the workspace, when the team turns it on.** With `outside: ask-first`, a file tool's write outside the
   workspace, the temp folder and the declared working areas waits for a yes. Off by default.
 - **The team copy.** On git the hooks read the team's rules from `refs/remotes/origin/<branch>`, named in full and
@@ -99,11 +104,21 @@ Every commit in the push is read, the first commit of a merged branch included, 
 deletion, a rename, a file mode, a link or a submodule in place of a file or of a whole control folder. A name counts in
 any letter case and with any characters in it. After a push the check allows, each control file reads as the team last
 shared it, or as an approver said yes to in a commit that already had the team's last change to that file in its history.
-A file whose name differs only in letter case from a control file is an exception on a disk that ignores case (#234).
+Names that differ only in the case of the letters a to z count as one file here, since a clone on a disk that ignores case
+holds only one of them. What is left: names that such a disk takes for one by any other letter (`É` and `é`, or the long
+`ſ` and `s`) each count as a file of their own, so an approved change to one can come in beside a later change to the
+other. And when the team's copy already holds two spellings, a change to one needs a yes and says nothing about the other,
+so after an approved deletion of one, such a clone reads the other in its place.
 So a merge needs its own yes when its version is in no parent, or when it replaces what the team reads now by a version
 written without it: an approver the team removed doesn't come back through an edit approved on a branch that had not seen
 the removal. A merge needs none for bringing in approved changes, or for settling a conflict with the team's version,
 also when the team changes the file again before the push.
+
+A branch whose name differs from the team branch only in letter case, any letter's, or in how an accent is stored may
+be the same branch to the remote, and the check can't see the remote's disk. A push that creates or deletes such a
+branch is refused. One that updates it is checked as a push to the team branch, against the team's copy as this clone
+last fetched it. So once the team changes a control file, that branch has to take the team branch in before its next
+push, and it can still undo a control-file change that the clone has not fetched.
 
 Known limits: a copy that reached the team branch before this rule, or past the hook, with another time or none cannot
 be told from a second message.
@@ -169,11 +184,21 @@ A standing grant is a written entry in `memory/shared/grants.md` that opens a ga
   still runs after the installed one.
 - The installed hooks start Python isolated and in UTF-8: `PYTHONPATH`, `PYTHONHOME` and modules in the current folder have
   no say in them. A hook installed by an earlier version is replaced at the next session start.
-- Before it runs a chained hook, the pre-push hook sets `TRAMPO_PASS_PRE_PUSH`. A pre-push hook that finds it set does the
-  whole check and runs no chained hook, so nothing calls itself without end and setting it by hand skips no check. It does
-  skip the chained hooks. A chained hook may call back from a folder that is in no repository: the push is then judged as
-  the workspace's own. One that closed its input hands over no refs, so that second run has nothing to judge. Git itself
-  always hands them over, and the first run judged them.
+- Before it runs a chained hook, the pre-push hook sets `TRAMPO_PASS_PRE_PUSH`. A pre-push hook that finds it set does
+  the whole check and runs no chained hook, so nothing calls itself without end. Setting it by hand skips the chained
+  hooks, and the check only where another hook runs first and closes the input of ours. A chained hook may call back
+  from a folder that is in no repository: the push is then judged as the workspace's own. One that closed its input
+  hands over no refs, so that second run has nothing to judge: git handed them to the first run, which judged them. With
+  the terminal as input the check refuses the push, marked or not, and so it does with a closed input and no mark.
+- An empty input, or a closed one with the mark set, reads as a push of nothing, and the push goes on. That is a gap
+  where git runs another hook first, such as a machine-wide one set after the install, and that hook keeps the refs to
+  itself: the push goes unchecked. The check then says on the terminal that it judged nothing, which hook runs first,
+  and what puts the check first: a command to paste (`prepush.py install <workspace>`; a session start does the same,
+  and a repository that sets its own `core.hooksPath` unsets it first), or to push without the `core.hooksPath` setting
+  given to that one push. It says so too when that hook passes its input on and nothing is new, since the two look the
+  same. When the check runs first it says nothing, and when git can't tell which hook it runs, or takes over 5 seconds,
+  it says nothing either (issue #254). It is silent too for a push from a linked worktree whose own or relative
+  `core.hooksPath` runs another hook, since it asks git from the workspace's folder.
 - A push is the workspace's own when git's answer says so or when the hook runs in the workspace's top folder. So a push
   told of a copy of the git folder is checked from there too. From a linked worktree or any other folder it is not.
 - Where the machine's git config names one hooks folder for every repository, that folder is left as it is. The
@@ -300,9 +325,36 @@ These are stated in `core/protocols/gates.md` as known ways past the hooks.
   is given to a shell, or in a `case` inside a substitution that is an argument (`cat "$(case a in a) ...;; esac)"`,
   `cat <(case a in a) ...;; esac)`); a control file written, or a push piped, in backticks or a quoted substitution; and
   zsh's own forms `repeat 3 { }`, `=( )`, `{x}` with no spaces and `if [[ ]] { }`.
+- **A `cd` or `pushd` that fails leaves the shell where it was.** When its folder can't be entered at the moment the gate
+  looks, what follows is judged in both folders and the stricter answer counts. What only runs when the `cd` worked is not:
+  the commands tied to it by `&&`, and those after `|| exit` or `|| { echo ...; exit 1; }` with nothing but `echo` and
+  `printf` before the `exit`. Every folder that `..` leaves has to be there too, as in the shell: `cd nope/../sub` fails.
+  So a line that makes a folder first (`mkdir x; cd x; ...`), one that relies on `set -e`, `if cd x; then ...; fi`,
+  `if ! cd x; then exit 1; fi; ...` and `cd x && a || exit 1; ...` are judged in the first folder too, and so is a `cd`
+  over a link where the text and the disk lead to different folders and one of them is missing.
+  The refusal names what works: `cd <folder> && ...`, or full paths. Still read as if the `cd` had worked: a folder with
+  `$`, a backtick, a pattern or `{` in its name, a `cd` that may not have run (`true || cd sub; ...`,
+  `if cd nope; then cd sub; fi; ...`), one in a function that is called, a `cd` with a word too many, a folder removed
+  between the look and the run, a line that mixes a folder it makes first with a `cd` that fails, and a line that gives
+  `exit`, `echo` or `printf` another meaning first.
 - A hook that reads a command is passed by rewording it: quoting, a variable, a wrapper script, a function,
   command substitution, a tool the wiring does not list.
+- A shell write to the workspace's own `AGENTS.md` or `CLAUDE.md` passes the gate hook when the text can't tell which
+  file it is, such as `echo x > "$DIR/CLAUDE.md"`; the pre-push check still refuses its commit. After a `cd` whose path has
+  4,096 characters or more and stays long without its `./` and `sub/..`, such a write is refused by the file's name. A file
+  one of them imports or links to, other than `constitution.md`, and the other files the runtime loads (`CLAUDE.local.md`,
+  `.claude/CLAUDE.md`, `.claude/rules/`) change with no yes: a reviewer reads those.
+- A control file can still be removed without a yes by `git clean`, a `git checkout` or `git restore` that removes it,
+  `git rm --cached`, `find -delete`, `ls slots/* | xargs rm`, a script, a name spelled with braces or a variable, or with the whole
+  workspace folder by its name.
+  The pre-push check refuses the commit that shares the removal. Four gaps have no such backstop: the whole workspace
+  folder by its name, a control file by the real path of a linked folder outside the workspace, the hooks' own memory in
+  the machine's config folder, and a damaged file under `.trampo/state/`.
 - A hook that times out or throws lets the call through. Every hook lets the call through when it cannot tell.
+  The gate hook has 15 seconds. The time it takes grows with the
+  length of a command and not with its square, so 200 KB in any shape measured is answered in a few seconds. What can still
+  outlast its limit: a command of a megabyte or more, and a pattern of the team's own under `gated_commands` that is slow on
+  long text.
   Inside the gate, each check runs on its own: one that throws is skipped, and the checks after it still run and may
   refuse. The skip is logged by name in the workspace's `.trampo/state/hook-log.jsonl` when the call is in a workspace
   the hook can find; outside one, nothing is logged.
@@ -311,7 +363,8 @@ These are stated in `core/protocols/gates.md` as known ways past the hooks.
   own settings and records, so a second file adds refusals and removes none. What stays open:
   - A session that moves to an unrelated folder with a `workspace.yaml` answers to that file, as between two workspaces
     side by side. The gated commands of the workspace it left are not asked there.
-  - The gate is off once the workspace's own `workspace.yaml` is gone, and removing it by a shell command is not refused.
+  - The gate is off once the workspace's own `workspace.yaml` is gone. Removing it waits for a yes in the forms above; the
+    others, such as renaming the workspace folder, pass.
   - A check that needs more than its share of the time beside other files is stopped, as a hook that times out is. A
     read of a file of several GB cannot be stopped midway, so a few of them can use up the hook's whole time.
   - Beside another file, a `workspace.yaml` over 64 KB is passed over. The health check warns of it.

@@ -91,6 +91,14 @@ class Reader(unittest.TestCase):
                 self.assertIsNone(setup)
                 self.assertTrue(any(reason in w for w in why), why)
 
+    def test_a_line_that_fits_nowhere_or_a_name_given_again_refuses_it(self):
+        for old, new in (('protect:\n  - exposure: public\n    scope: production\n', 'protect:\n- exposure: public\n'),
+                         ('  - high\n', '  - high\n- low\n'), ('proof: reproduction\n', 'proof: reproduction\n  - x\n'), ('cap: 5\n', 'cap: 5\ncap: 50\n')):
+            setup, why = findings_setup.parse(VALID.replace(old, new))
+            line = VALID[:VALID.index(old)].count('\n') + 2
+            self.assertIsNone(setup)
+            self.assertIn(f"line {line} fits nothing above it", ' '.join(why))
+
     def test_rules_and_protect_read_as_field_tests(self):
         setup = findings_setup.parse(VALID)[0]
         self.assertEqual(setup['rules'], [

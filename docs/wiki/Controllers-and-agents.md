@@ -47,7 +47,8 @@ Setting it up:
    in `sessions/<item>/`, and a start that differs is refused with the line to type. It names the worker's model and effort: `run: model`
    and `run: effort` in `workspace.yaml`, or Opus at `medium`. Record the move with `run.py write`.
 7. Each tick: `run.py state`, which also marks an item whose worker has ended and prints the command that parks it so
-   it can be dispatched again (a session whose folder is `sessions/<item>/` or the item's worktree counts as its worker)
+   it can be dispatched again (a session whose folder is `sessions/<item>/` or the item's worktree counts as its worker),
+   asks for the session's id or for word that the worker is gone when it cannot tell,
    and records in the run's ledger the model and effort each ended worker really used,
    read reports, `run.py publish <item>` for each worker that handed something over,
    `run.py confirm <item>` when a worker reports, `run.py follow` to move
@@ -151,7 +152,8 @@ What a person still does with unattended agents:
   in `sessions/<item>/proof.md` and a question in `sessions/<item>/ask.md`; the controller (`run.py publish`) or the
   agent's tick shares, deploys to the test environment while holding its one lock, posts and asks, and writes what it
   did to `sessions/<item>/outward.md`. Only a proof whose last line is `Status: final` is posted, and
-  it moves the item to ready only when it was handed over with the newest shared commit, or after it. An item that is already ready when
+  it moves the item to ready only when it was handed over with the newest shared commit, or after it. In a run, an item whose
+  `proof.md` was never posted is refused at Ready, and the refusal prints the command that posts it. An item that is already ready when
   a newer commit is shared is reported by `run.py follow` and held by the release gate until a new proof is posted. Its work area, in
   `sessions/<item>/area.md`, is claimed before it edits, and the call that claims it sends nothing out.
 - **Claims.** A worker's work area, its port block and the test environment's lock are files in

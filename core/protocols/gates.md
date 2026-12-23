@@ -8,10 +8,25 @@ does not stop. The code is `scripts/hooks.py` (the gate hook), `scripts/approval
 
 - **The team's gated commands.** `gated_commands:` in `workspace.yaml` maps a plain name to a pattern over the words
   of a shell command (`send to a client: slot\.py \S+ ask notify`). A matching command waits for a yes.
-- **Control files.** `workspace.yaml`, `constitution.md`, `memory/shared/grants.md`,
+- **Control files.** `AGENTS.md` and `CLAUDE.md` at the top of the workspace, `workspace.yaml`, `constitution.md`, `memory/shared/grants.md`,
   `memory/shared/approval-gates.md`, `.claude/settings.json`, and everything under `slots/`, `agents/`, `findings/`,
   `.claude/hooks/`, `.claude/agents/`, `.claude/skills/` and `.agents/skills/`. They decide what the assistant may do,
-  or what it is told. `modes/` is not on the list: working instructions are edited directly.
+  or what it is told. `modes/` is not on the list: working instructions are edited directly. The list is
+  `CONTROL_FILES` and the folders beside it in `scripts/approval.py`; every check reads it there.
+- **`AGENTS.md` and `CLAUDE.md` count at the workspace's top only.** One in a code repository, a worker's checkout or a
+  subfolder is an ordinary file; one at the top of another checkout of the workspace's repository, a git worktree, counts.
+  So the gate hook judges each command of a line in the folder it runs in, and lets it through when the text can't tell
+  where its path leads. "Known ways past" below lists what that misses.
+  For a link the hook asks for the file the commit will change: the one it leads to when the command writes through it
+  (`>`, `tee`, `cp`), the link's own name when the command puts another file in its place (`ln -sf`, `mv`, `sed -i`,
+  or `rm` first), and both when the text can't tell (a script's write call, `cp -a`). A link to a file no yes names is
+  asked about by its own name.
+- **Removing a control file or moving it away waits for the same yes as writing it.** The gate hook reads the paths of
+  `rm`, `rmdir`, `unlink`, `git rm` and `git mv`, and what `mv` moves, in the folder each command runs in. It asks when a
+  path is a control file, a folder that holds one (`rm -r slots`, `rm -r memory`, `cd slots && git rm -r .`), or a pattern
+  that matches one of these now (`rm *.md`). A control folder that is a link to a place outside the workspace counts too. A path that isn't there asks nothing. When several would go, each needs a command and a yes of its own,
+  so renaming a skill takes a copy and then a removal. Files of the same names in a code repository or outside the
+  workspace pass. "Known ways past" below lists what this misses.
 - **Outside the workspace, when the team turns it on.** With `outside: ask-first`, a file tool's write outside the
   workspace, the temp folder and the working areas a person declared (`areas` in the machine's config folder) waits
   for a yes. Off by default; setup turns it on when the team's changes pass no review before they take effect.
@@ -83,24 +98,40 @@ A gated command needs an open session and must name the session's subject: a yes
 line as the commands the shell would run: comments and data heredocs left out, each command inside a substitution, an
 `eval`, a `trap` or a shell's `-c` on its own, redirects and their files taken off. Each gated command among them must
 name the subject by itself, in the words the gate's pattern matches or in another plain argument. A file the output goes
-to, an input file, a here-string, a variable set in front and an option's value beside another argument do not count. A
-command whose subject is a variable, or comes from another program, is refused, and the refusal says to write it out. The
-word after an option may be its value or an argument, so where no plain argument follows what the pattern matches, any
-word may name the subject (`./send.sh --to B`); for a tool with verbs, a pattern that covers the verb (`tool deploy`)
-keeps that working. The approvals that read an item from a command (a validate, a merge, an adopted commit, a proposal, a
-close without QA) read the same commands, and a validate or merge whose review request is not one plain id is refused
-without asking for a yes.
+to, an input file, a here-string and a variable set in front do not count. A command whose subject is a variable, or comes
+from another program, is refused, and the refusal says to write it out.
 
-**What still passes on a yes for A.** Each of these is asked about, and runs on a yes for A when A stands in it as shown:
+The hook can't know whether an option takes a value, so it reads the word after one as that value. The value does not
+count when a plain argument follows what the pattern matches: `./send.sh --to A B` is refused on a yes for A, and so is
+the honest `./send.sh --force A body.txt`. The refusal says what to type: `./send.sh A --force body.txt`, or
+`./send.sh --force -- A body.txt` where the program takes a `--`. Where no plain argument follows, any word may name the
+subject (`./send.sh --to B`); for a tool with verbs, a pattern that covers the verb (`tool deploy`) keeps that working.
 
-- two arguments, one of them the subject: `./send.sh A B`, `./send.sh A,B`, `./send.sh A/../B`;
-- an option's value where no argument stands beside it: `./send.sh --to B --log A.log`;
+The approvals that read an item from a command (a validate, a merge, an adopted commit, a proposal, a close without QA)
+read the same commands, and a validate or merge whose review request is not one plain id is refused without asking for a
+yes.
+
+**What still passes on a yes for A.** Each of these gated commands is asked about, and runs on a yes for A when A stands
+in it as shown:
+
+- two arguments, one of them the subject: `./send.sh A B`, `./send.sh A,B`, `./send.sh A/../B`. Every word after a `--`
+  is an argument, so `./send.sh -- B --log A.log` is one of these;
+- an option's value that is another item, beside the subject: `./send.sh A --to B`, `./send.sh --to B -- A`;
+- an option's value where no plain argument is seen: `./send.sh --to B --log A.log`, and `./send.sh -q B -l A.log`, where B
+  is an argument that reads as the value of `-q`;
+- the subject in front of the gated command, as an argument of the program that starts it: `flock A.lock ./send.sh B`,
+  `find sessions/A ... -exec ./send.sh B`;
+- the subject in the path of the gated program itself: `sessions/A/send.sh B`;
 - commands the hook sees only as one text, which names A anywhere, such as `./send.sh A; ./send.sh B`:
   - given to a program other than a shell, `eval` or `trap` (`ssh host "..."`, `watch "..."`, `python3 -c "..."`);
   - kept in a variable or an alias and run later (`X="..."; eval "$X"`), or printed into a shell (`echo "..." | sh`);
   - given to `trap` after an option (`trap -- "..." EXIT`), to a shell more than three shells deep, or to a shell behind
     a wrapper option whose value is a program's name (`exec -a cat bash -c "..."`, `xargs -a file bash -c "..."`);
 - a gated command that is only printed, by `echo` or in a `( )` group, into a file: the words around it count too.
+
+The approvals that read an item from a command (a validate, a merge, an adopted commit, a proposal, a close without QA) are
+not asked about at all when the hook sees the command only as one text in one of these ways: `ssh host '<validate B>'`
+runs with no question.
 
 A gated command printed in the middle of a group whose output goes to a file (`{ cat x; echo ./send.sh B; } > do.sh`) is
 not asked about, and running a script file never is.
@@ -130,7 +161,10 @@ name does not say its effect is made strong by listing its name under `strong_ga
 ## Changing a control file
 
 - **storage: git.** The edit waits for an approver's yes naming the file (`workspace.yaml`, `.claude/settings.json`). A folder is named with its slash (`slots/`, `agents/`,
-  `findings/`, `.claude/hooks/`, `.claude/agents/`) or by the path of the file in it: the folder's word alone does not count. Its
+  `findings/`, `.claude/hooks/`, `.claude/agents/`) or by the path of the file in it: the folder's word alone does not count. A path in
+  the yes that leads elsewhere (`code/app/AGENTS.md`, `~/.claude/settings.json`) names another file and opens nothing
+  here; the file's path from the top of the workspace, or in full, does. The workspace folder's name alone in front
+  (`team/AGENTS.md`) does not, since a code repository may have the same name. Its
   commit carries `Approved-by: <approver> <reference>`, where the reference is the id `event.py approvals` shows. A
   line that holds anything else, or no space between the two, covers nothing. The pre-push hook refuses a push to the
   team branch whose control-file changes lack that line, name someone the team's copy did not list before the push,
@@ -200,14 +234,25 @@ name does not say its effect is made strong by listing its name under `strong_ga
   neither had, and one that would drop a change of the team's that git does not see. Git compares the files at the split
   and now, so it misses a change the team made and took back, made on both sides, or chose in a merge with a yes.
 
+  Two names of a control file that differ only in the case of the letters a to z are one file to these rules. So a
+  merge that brings in `SLOTS/x` after the team changed or deleted `slots/x` answers for it. A branch whose name
+  differs from the team branch only in letter case, any letter's, or in how an accent is stored counts as the team
+  branch. A push that creates one is refused with the right name, one that deletes it is refused, and one that updates
+  it is checked against the team's copy as last fetched.
+
   A merge yes is used once for each review it names, by the message's hash or the reply's id, whatever time its record
   carries: a merge does not read the transcript, so the time proves nothing there. The same words typed again are no new
   yes for that review, whoever types them: the approver types it in other words, such as with the full head commit. A
   record made by hand still opens a merge: one with an invented hash or none, or a copy under the id of the line that
   records the use, which hides that use.
+  **After an upgrade that adds a file to the list**, as with `AGENTS.md` and `CLAUDE.md`: commits already on the team
+  branch need nothing. A commit made before the upgrade and not pushed yet is refused at the push, and the refusal
+  spells out the way: an approver types `Yes, I approve commit <commit>` in a session, `prepush.py adopt <workspace>
+  <commit>` is run, and the session ledger that holds the yes is committed and pushed with it.
 - **storage: files.** The file changes only through `event.py journal --approval proposals/<file>.md`, after an
   approver said yes to that proposal by name; the proposal lists the file under `target:`. The health check fails a
-  control file written any other way.
+  control file written any other way. An `AGENTS.md` or `CLAUDE.md` journaled in a session that an earlier version (0.12.0
+  or older) opened stays valid.
 
 ## Which workspace a call answers to
 
@@ -302,12 +347,60 @@ stop one that is trying. Known ways past, all confirmed on the system these hook
   is given to a shell, or in a `case` inside a substitution that is an argument (`cat "$(case a in a) ...;; esac)"`,
   `cat <(case a in a) ...;; esac)`); a control file written, or a push piped, in backticks or a quoted substitution; and
   zsh's own forms `repeat 3 { }`, `=( )`, `{x}` with no spaces and `if [[ ]] { }`.
+- **A `cd` or `pushd` that fails leaves the shell where it was.** When its folder can't be entered at the moment the gate
+  looks, what follows is judged in both folders and the stricter answer counts. What only runs when the `cd` worked is not:
+  the commands tied to it by `&&`, and those after `|| exit` or `|| { echo ...; exit 1; }` with nothing but `echo` and
+  `printf` before the `exit`. Every folder that `..` leaves has to be there too, as in the shell: `cd nope/../sub` fails.
+  So a line that makes a folder first (`mkdir x; cd x; ...`), one that relies on `set -e`, `if cd x; then ...; fi`,
+  `if ! cd x; then exit 1; fi; ...` and `cd x && a || exit 1; ...` are judged in the first folder too, and so is a `cd`
+  over a link where the text and the disk lead to different folders and one of them is missing.
+  The refusal names what works: `cd <folder> && ...`, or full paths. Still read as if the `cd` had worked: a folder with
+  `$`, a backtick, a pattern or `{` in its name, a `cd` that may not have run (`true || cd sub; ...`,
+  `if cd nope; then cd sub; fi; ...`), one in a function that is called, a `cd` with a word too many, a folder removed
+  between the look and the run, a line that mixes a folder it makes first with a `cd` that fails, and a line that gives
+  `exit`, `echo` or `printf` another meaning first.
 - A hook that reads a command is passed by rewording it: quoting, a variable, a wrapper script, a function, command
   substitution, a tool the wiring does not list.
+- A shell write to the workspace's own `AGENTS.md` or `CLAUDE.md` passes the gate hook when the text can't tell which
+  file it is: a folder in a variable the line does not set to plain text (`"$DIR/CLAUDE.md"`), after any `cd` to a
+  variable, after `cd -` or a `cd` that may not have run (`cd x || ...`, `false && cd x; ...`), a name spelled by a
+  pattern (`[C]LAUDE.md`, `~+/CLAUDE.md`), a redirect after a `{ }` group that changed folder, or in another language
+  that changes folder first. After a `cd` whose path has 4,096 characters or more and stays long without its `./` and
+  `sub/..`, such a write is refused by the file's name. A write to another file one of them imports or links to is not
+  asked about either, except `constitution.md`, nor is one to the other files the runtime loads (`CLAUDE.local.md`,
+  `.claude/CLAUDE.md`, `.claude/rules/`). The pre-push check reads the commit, so it refuses every one of the first kind
+  and none of the second.
+- A control file can still be removed, or moved away, without a yes (issue #215). The pre-push check refuses the commit that
+  shares it, except for the ones marked "no commit", which change nothing that git shares:
+  - the workspace folder itself, or one above it, renamed or removed by its name (`mv ../ws ../old`, `rm -rf ../ws`), and
+    another checkout of the workspace removed whole (no commit);
+  - `git clean`, and a `git checkout`, `git restore`, `git switch`, `git reset` or `git stash` that removes it;
+  - `git rm --cached`, which leaves the file on the disk;
+  - `find -delete`, `find -exec rm`, `shred -u`, `rsync --delete`, and a removal in a script or another language;
+  - a name spelled with braces (`rm {constitution,x}.md`), a variable (`rm "$PWD/slots/x"`, `for f in slots/*; do rm "$f"`),
+    a shell's extended pattern (`!(x)`) or named class (`[[:alpha:]]*`), or git's own pathspec (`:/constitution.md`, or a `*` that crosses folders),
+    or with `**` in a shell where it crosses folders;
+  - names another program prints for the removal (`ls slots/* | xargs rm`);
+  - a control file by the real path of a folder that a link in the workspace leads to (`rm ../shared/slots/x`), which
+    is no commit when that folder is outside the workspace;
+  - a link of another name that leads to a control folder, by a pattern (`rm l*/x`) or with a slash (`rm -r ls/`);
+  - a skills folder that can't be read, moved as a whole, and a pattern followed by more `..` than it has parts;
+  - a removal after more than one `git -C`, or in a folder the text doesn't tell (`cd "$X" && rm constitution.md`);
+  - the hooks' memory in the machine's config folder (`cd ~/.config/trampo && rm -rf sittings`, no commit);
+  - a file under `.trampo/state/` damaged so that the gate can't read it, which lets the call through (no commit).
+
+  A pattern in quotes, which the shell would take as a plain name, is read as a pattern. One with a part of more than 255
+  characters counts as matching every name in its folder. The lines of a heredoc given to a
+  program other than `cat`, `tee` or a commit are read as commands, as for a write: pass such a text as a file.
 - The stop hook sees files written with a file tool, the session's own ledger, and changed files that one of the
   session's shell commands, as the hook reads it, wrote onto. A file written in a way the reader does not
   recognise is not seen.
-- A hook that times out or throws lets the call through.
+- A yes that names a control file and gives the other folder apart from the name (`yes, change AGENTS.md in code/app`,
+  `yes, change code/app/ AGENTS.md`) counts as a yes for the workspace's own file.
+- A hook that times out or throws lets the call through. The gate hook has 15 seconds. The time it takes grows with the
+  length of a command and not with its square, so 200 KB in any shape measured is answered in a few seconds. What can still
+  outlast its limit: a command of a megabyte or more, and a pattern of the team's own under `gated_commands` that is slow on
+  long text.
 - Setup reads the founding yes only from the transcript the session start pinned for its sitting. Anything that can
   run the hook with a payload of its own before that sitting's first hook ran could pin a file of its own choosing; the
   pin stays once made, and a later path replaces it only from a folder no session writes to.
@@ -346,6 +439,10 @@ stop one that is trying. Known ways past, all confirmed on the system these hook
   renamed is not asked until a session starts in it again.
 - The hook is installed only in the workspace repository's own hooks folder. A repository whose own `core.hooksPath`
   a person set to another folder gets no hook until they unset it, and the session start says so.
+- Where git runs another hook first and that hook keeps the pushed refs to itself, the check has nothing to judge and the
+  push goes on. It then says that it judged nothing, which hook runs first and what puts the check first: a command a
+  person pastes, or to push without the `core.hooksPath` setting given to that push. This stays a gap: it is told, not
+  refused. A closed input without the mark a chained hook gets is refused, as is the terminal as input.
 
 So each gated action names a **backstop outside the hook**, under `backstops:` in `workspace.yaml`. Setup asks for
 one per gate, and the health check warns while one is missing.

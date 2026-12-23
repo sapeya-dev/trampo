@@ -10,7 +10,7 @@ A signature survives a merge of the base branch and nothing else. The carry is m
 
 ## The proof
 
-Whatever its colour, and signed or not, an item waits while the proof posted on it is older than its newest shared commit, or no record says which commit that proof was for. The reason names the commit. Once the worker has written its proof anew, `run.py publish <item>`, or the agent's hand-over, posts it. An item with no posted proof is not held by this rule.
+Whatever its colour, and signed or not, an item waits while the proof posted on it is older than its newest shared commit, or no record says which commit that proof was for. The reason names the commit. Once the worker has written its proof anew, `run.py publish <item>`, or the agent's hand-over, posts it. An item with no posted proof is not held by this rule, since a person may have posted it by hand in their own session; in a run, `run.py merge` and `confirm` refuse an item whose `proof.md` was never posted.
 
 ## Green items
 

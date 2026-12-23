@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """The evidence rules of a review: a finding that breaks one is dropped in code, so a wrong one never reaches a person."""
+import contextlib
+import io
+import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -304,6 +308,37 @@ SUPPRESSIONS = """# Suppressions
 | S1 | suppress | correctness | *.py | unreleased\\|nonexistent | rejected every time it was raised |
 | S2 | downgrade:MINOR | * | * | not wired | staged work is normal |
 """
+
+class Family(unittest.TestCase):
+    """The fixed families beside a finding's free label: one list in code, read without ever failing."""
+
+    def test_a_known_word_reads_as_itself_an_unknown_one_as_other_and_none_as_none(self):
+        for said, family in (('bound', 'bound'), (' Bad Input ', 'bad-input'), ('`two_rules`', 'two-rules'), ('banana', 'other'),
+                             (['bound'], 'other'), ('other', 'other'), ('', None), (None, None), ('-', None)):
+            self.assertEqual(review_check.family_of(said), family, said)
+
+    def test_the_check_names_the_list_for_an_unknown_word_and_still_keeps_the_finding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp)
+            (tree / 'app.py').write_text(CODE)
+            (tree / 'd.patch').write_text(DIFF)
+            (tree / 'f.json').write_text(json.dumps({'findings': [finding(family='banana'), finding(family='bound'), finding()]}))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = review_check.main([str(tree / 'f.json'), '--worktree', str(tree), '--diff', str(tree / 'd.patch')])
+        self.assertEqual((code, out.getvalue().count('KEEP')), (0, 3))
+        self.assertEqual([l for l in out.getvalue().splitlines() if 'family' in l],
+                         [f'1: family "banana" is read as other: use one of {", ".join(review_check.FAMILIES)}'])
+
+    def test_the_seed_the_template_and_the_guide_name_the_families_of_the_code(self):
+        root = Path(__file__).resolve().parents[2]
+        self.assertEqual(review_check.FAMILIES, ('absence', 'bound', 'bad-input', 'two-rules', 'client-state', 'weak-check', 'other'))
+        seed = (root / 'core/seeds/memory/review/findings.md').read_text()
+        self.assertEqual(tuple(re.findall(r'(?m)^- `([a-z-]+)`: ', seed)), review_check.FAMILIES)
+        template = json.loads((root / 'modules/mode-review/templates/findings.json').read_text())
+        self.assertEqual(tuple(template['findings'][0]['family'].split(' | ')), review_check.FAMILIES)
+        self.assertIn(', '.join(f'`{w}`' for w in review_check.FAMILIES), (root / 'docs/review-and-qa.md').read_text())
+
 
 if __name__ == '__main__':
     unittest.main()

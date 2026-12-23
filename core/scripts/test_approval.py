@@ -142,6 +142,30 @@ class SubjectOfTheCommand(Case):
             with self.subTest(command):
                 self.assertIsNone(self.bash(command, self.YES))
 
+    def test_a_subject_behind_an_option_is_refused_with_a_form_that_works(self):
+        for command in ('./deliver.sh --force refund-letter body.txt', './deliver.sh -f refund-letter body.txt'):
+            with self.subTest(command):
+                self.assertIn('The word after an option is read as its value: write refund-letter before the options, or after a `--` where the '
+                              'program takes one', self.bash(command, self.YES) or '')
+        for form in ('--force -- {} body.txt', '{} --force body.txt', '{} body.txt --force'):
+            with self.subTest(form):
+                self.assertIsNone(self.bash('./deliver.sh ' + form.format('refund-letter'), self.YES))
+            self.refused('./deliver.sh ' + form.format('price-list'))
+
+    def test_the_gaps_the_gate_protocol_lists_are_still_these(self):
+        """When one of these starts to be refused or asked about, its line in core/protocols/gates.md goes."""
+        for command in ('./deliver.sh -q price-list -l refund-letter.log', './deliver.sh --to price-list -- refund-letter',
+                        './deliver.sh -- price-list --log refund-letter.log', 'flock refund-letter.lock ./deliver.sh price-list',
+                        'find sessions/refund-letter -name x -exec ./deliver.sh price-list \\;', 'sessions/refund-letter/deliver.sh price-list'):
+            with self.subTest(command):
+                self.assertIsNone(self.bash(command, self.YES))
+        self.put('proposals/2026-01-05-tone.md', 'target: memory/x.md\n')
+        for command in ('run.py validate R99', 'slot.py . code-host merge R99', 'prepush.py adopt . abcdef1',
+                        'event.py journal --approval proposals/2026-01-05-tone.md'):
+            with self.subTest(command):
+                self.assertIsNotNone(self.bash(command))
+                self.assertIsNone(self.bash(f"ssh host '{command}'"))
+
     def test_the_words_a_gates_pattern_matches_are_the_command_and_not_its_subject(self):
         why = lambda pattern, command: hooks.gated_why(self.ws, {'gated_commands': {'deploy': pattern}}, {'session_id': 'c1', 'cwd': str(self.ws)}, command) or ''
         for pattern in (r'\btool deploy\b', r'\bdeploy\b'):
@@ -712,6 +736,12 @@ class Reader(Case):
         for key, action, text in self.STILL_NO:
             self.assertNotEqual(approval.verdict(text, key, action=action), 'yes', (action, text))
 
+    def test_the_line_in_the_name_of_a_gate_given_twice_is_no_word_for_the_action(self):
+        [first, last] = common.parse_yaml('gated_commands:\n  send to a client: a\n  send to a client: b\n')['gated_commands']
+        self.assertNotEqual(first, last)
+        self.assertEqual(approval.action_words(first), ('send', 'client'))
+        self.assertEqual(approval.action_words(last), ('send', 'client'))
+
     def test_the_gate_hands_the_reader_the_words_of_the_gated_action(self):
         said = ("No, leave the price list. That one is separate work for next week.\n\nYes, send refund-letter to the client. "
                 "Don't put the invoice number in the subject line.")
@@ -1214,6 +1244,178 @@ class ControlFiles(Case):
         self.assertIn('declared by a person', self.gate('Write', {'file_path': str(user), 'content': 'Robin Vale'}))
         self.assertIn('declared by a person', self.bash('TRAMPO_USER="Robin Vale" python3 event.py whoami --ws .'))
         self.assertIn('declared by a person', self.bash('echo Robin Vale > ~/.config/trampo/user'))
+
+
+    def test_the_version_that_took_no_proposal_moves_with_each_release_that_leaves_the_change_out(self):
+        changes = (ROOT / 'CHANGELOG.md').read_text()
+        entry = '- `AGENTS.md` and `CLAUDE.md` at the top of the workspace are control files (issue #209'
+        self.assertIn(entry, changes)
+        self.assertTrue(entry not in changes.split('\n## [')[1] or [int(n) for n in common.core_version().split('.')] <= approval.LAST_WITHOUT,
+                        'a release went out without issue #209: set approval.LAST_WITHOUT, and the version in gates.md, to it')
+
+    def test_an_instruction_file_journaled_before_the_upgrade_stays_valid_and_a_later_one_needs_its_proposal(self):
+        for version, sound in (('0.12.0', True), ('0.9.3', True), ('0.12.1', False), (None, False)):
+            for name in approval.INSTRUCTIONS:
+                with self.subTest(version=version, name=name):
+                    events = [{'ev': 'start', 'sid': 's7', 'core_version': version}, {'ev': 'write', 'sid': 's7', 'path': name, 'text': 'x'}]
+                    self.assertEqual(approval.unapproved_control_writes(self.ws, events) == [], sound)
+        events = [{'ev': 'start', 'sid': 's7', 'core_version': '0.12.0'}, {'ev': 'write', 'sid': 's7', 'path': 'constitution.md', 'text': 'x'}]
+        self.assertEqual(len(approval.unapproved_control_writes(self.ws, events)), 1)
+        with self.assertRaises(SystemExit) as cm:
+            self.journal('AGENTS.md', 'x')
+        self.assertIn('approved proposal', str(cm.exception.code))
+        self.assertIn('journal --approval', self.gate('Edit', {'file_path': str(self.ws / 'CLAUDE.md')}))
+
+
+class InstructionFiles(Case):
+    """AGENTS.md and CLAUDE.md are control files at the top of the workspace, and ordinary files everywhere else."""
+    # {f}: the file as the command names it, seen from the workspace's top
+    WRITES = ('echo x > {f}', 'echo x >> {f}', 'echo x > "{f}"', 'echo x 2>{f}', 'echo x &> {f}', 'echo x >& {f}', '> {f}', "sed -i '' s/a/b/ {f}", 'mv new.md {f}',
+              'cp new.md {f}', 'echo x | tee -a {f}', 'curl -o{f} https://x.invalid/a', '"curl" -o{f} https://x.invalid/a', 'f={f}; echo x > $f',
+              "cat > {f} <<'EOF'\nx\nEOF", "bash -c 'echo x > {f}'", "python3 -c \"open('{f}', 'w').write('x')\"",
+              "python3 - <<'EOF'\nfrom pathlib import Path\nPath('{f}').write_text('do not')\nEOF", '(cd code; ls) > {f}',
+              'if true; then echo x > {f}; fi', 'cd sessions && echo x > ../{f}', '(cd code && ls); echo x > {f}')
+    READS = ('cat {f}', 'grep -n x {f} > out.txt', 'git add {f}', 'cp {f} code/{f}', 'cp {f} /tmp/', 'diff {f} new.md', "git commit -m 'Change {f}'")
+
+    def setUp(self):
+        super().setUp()
+        for folder in ('code', 'sessions'):
+            (self.ws / folder).mkdir(exist_ok=True)
+        self.beside = Path(self.tmp.name) / 'shop'
+        self.beside.mkdir()
+
+    def asked(self, name, why, case=''):
+        self.assertIn(f'{name} is a control file', why or 'passed', case)
+        self.assertIn(f'It changes on an approver\'s yes naming {name}, and its commit carries "Approved-by: <approver> <reference>"', why)
+
+    def test_a_file_tool_waits_for_a_yes_naming_the_file_at_the_top_only(self):
+        for name, other in (approval.INSTRUCTIONS, approval.INSTRUCTIONS[::-1]):
+            for tool in ('Write', 'Edit'):
+                for spelled in (name, name.lower(), f'code/../{name}'):
+                    self.asked(name, self.gate(tool, {'file_path': f'{self.ws}/{spelled}', 'content': 'x'}), spelled)
+                self.assertIn('needs a yes', self.gate(tool, {'file_path': f'{self.ws}/{name}'}, ('human', f'Approved {other}')))
+                self.assertIsNone(self.gate(tool, {'file_path': f'{self.ws}/{name}'}, ('human', approval.shortest_yes(name))))
+                for path in (self.ws / 'code' / name, self.ws / 'sessions' / name, self.beside / name):
+                    self.assertIsNone(self.gate(tool, {'file_path': str(path), 'content': 'x'}), path)
+
+    def test_a_shell_command_that_writes_the_one_at_the_top_waits(self):
+        for name in approval.INSTRUCTIONS:
+            for cmd in self.WRITES:
+                self.asked(name, self.bash(cmd.format(f=name)), cmd)
+            for spelled in (f'./{name}', f'{self.ws}/{name}', name.lower(), f'code/../{name}', name.replace('S', '\\S').replace('U', '\\U')):
+                self.asked(name, self.bash(f'echo x > {spelled}'), spelled)
+            self.asked(name, self.bash(f'echo x > ../{name}', cwd=self.ws / 'code'))
+            self.assertIsNone(self.bash(f'echo x > {name}', ('human', f'Approved {name}')))
+
+    def test_a_shell_command_that_writes_another_file_of_the_name_passes(self):
+        for name in approval.INSTRUCTIONS:
+            for cmd in self.READS:
+                self.assertIsNone(self.bash(cmd.format(f=name)), cmd)
+            for cmd in self.WRITES[:15]:
+                for place in (f'code/{name}', f'{self.beside}/{name}'):
+                    self.assertIsNone(self.bash(cmd.format(f=place)), (cmd, place))
+                for folder in (self.ws / 'code', self.beside):
+                    self.assertIsNone(self.bash(cmd.format(f=name), cwd=folder), (cmd, folder))
+                self.assertIsNone(self.bash(f'cd code && {cmd.format(f=name)}'), cmd)
+            for unknown in ("cd code && python3 - <<'EOF'\nopen('{f}', 'w')\nEOF", 'cd "$X" && echo x > {f}', 'echo x > "$X/{f}"', 'echo x > {f}.bak', 'echo x > my-{f}'):
+                self.assertIsNone(self.bash(unknown.format(f=name)), unknown)
+
+    def test_two_of_them_change_one_command_at_a_time(self):
+        self.assertIn('more than one control file', self.bash('echo x > AGENTS.md; echo x > CLAUDE.md'))
+        self.asked('CLAUDE.md', self.bash('cp AGENTS.md CLAUDE.md'))
+
+    def test_each_command_is_judged_in_its_own_folder(self):
+        for name in approval.INSTRUCTIONS:
+            for cmd in ('cat {f}; cd code && echo x > {f}', 'cd code && echo x > {f} && cd .. && cat {f}', 'cat {f} && (cd code && echo x > {f})',
+                        "bash -c 'cd code && echo x > {f}'", 'cp {f} /tmp/a; cd code; cp x {f}', 'F={f}; cd code; echo x > $F', 'echo "write > {f}"',
+                        'echo "a > {f}" > notes.md', "git commit -m 'write > {f}'"):
+                self.assertIsNone(self.bash(cmd.format(f=name)), cmd)
+            for cmd in ('cat code/{f}; echo x > {f}', '(cd code && echo x > {f}); echo x > {f}', 'echo x > {f}; cd code && echo x > {f}',
+                        "cd code; bash -c 'cd .. && echo x > {f}'", 'echo x > "$PWD/{f}"', f'D={self.ws}; echo x > $D/{{f}}',
+                        "echo 'echo x > {f}' | sh", 'rm {f}; echo x > {f}'):
+                self.asked(name, self.bash(cmd.format(f=name)), cmd)
+
+    def test_a_form_that_passes_for_the_constitution_passes_for_them_too(self):
+        for cmd in (*self.READS, "gh pr comment 3 --body 'tee {f}'", "gh pr comment 3 --body 'tell {f}'", 'ssh host "cat {f}"', 'ssh host "echo x > {f}"',
+                    "python3 -c \"print(open('{f}').read())\"", "python3 - <<'EOF'\nopen('notes/a.md', 'w').write('see {f}')\nEOF",
+                    'docker run img sh -c "echo x > {f}"', 'git commit -F - <<EOF\nwrite > {f}\nEOF'):
+            if self.bash(cmd.format(f='constitution.md')) is None:
+                self.assertIsNone(self.bash(cmd.format(f='AGENTS.md')), cmd)
+
+    def test_the_other_checkouts_of_the_workspace_count_and_other_repositories_do_not(self):
+        testenv.sh(self.ws, 'git', 'add', 'workspace.yaml')
+        testenv.sh(self.ws, 'git', 'commit', '-q', '-m', 'w')
+        tree = Path(self.tmp.name) / 'tree'
+        testenv.sh(self.ws, 'git', 'worktree', 'add', '-q', str(tree), '-b', 'side')
+        testenv.sh(self.beside, 'git', 'init', '-q')
+        for here, there in ((self.ws, tree), (tree, self.ws)):
+            for cmd in (f'echo x > {there}/AGENTS.md', f'echo x > ../{there.name}/AGENTS.md', f'cd {there} && echo x > AGENTS.md'):
+                self.asked('AGENTS.md', self.bash(cmd, cwd=here), cmd)
+            self.assertIsNone(self.bash(f'echo x > {there}/sub/AGENTS.md', cwd=here))
+            self.assertIsNone(self.bash(f'echo x > {self.beside}/AGENTS.md', cwd=here))
+
+    def named(self, why):
+        return set(re.findall(r'([A-Z]+\.md) is a control file', why or ''))
+
+    def test_a_link_waits_for_the_name_its_commit_will_change(self):
+        (self.ws / 'AGENTS.md').write_text('x')
+        (self.ws / 'CLAUDE.md').symlink_to('AGENTS.md')
+        (self.ws / 'code/AGENTS.md').symlink_to(self.ws / 'AGENTS.md')
+        python = "python3 -c \"open('CLAUDE.md', 'w').write('x')\""
+        for cmd, want in (('echo x > CLAUDE.md', 'AGENTS'), ('tee CLAUDE.md < x', 'AGENTS'), ('cp x.md CLAUDE.md', 'AGENTS'),
+                          ('curl -oCLAUDE.md https://x.invalid', 'AGENTS'), ('ln -sf docs/r.md CLAUDE.md', 'CLAUDE'), ('mv x.md CLAUDE.md', 'CLAUDE'),
+                          ("sed -i '' s/a/b/ CLAUDE.md", 'CLAUDE'), ('rm CLAUDE.md && echo x > CLAUDE.md', 'CLAUDE'), (python, 'AGENTS CLAUDE'),
+                          ('git rm -q CLAUDE.md && echo x > CLAUDE.md', 'CLAUDE'), ('git mv CLAUDE.md old.md; echo x > CLAUDE.md', 'CLAUDE'),
+                          ('git rm --cached CLAUDE.md; echo x > CLAUDE.md', 'AGENTS'), ('git rm -n CLAUDE.md; echo x > CLAUDE.md', 'AGENTS'),
+                          ('cp -a x.md CLAUDE.md', 'AGENTS CLAUDE'), ('echo x > code/AGENTS.md', 'AGENTS'), ('ln -sf x code/AGENTS.md', ''),
+                          ('cat CLAUDE.md', '')):
+            self.assertEqual(self.named(self.bash(cmd)), {f'{w}.md' for w in want.split()}, cmd)
+        self.assertEqual(self.named(self.bash(python, ('human', 'Approved AGENTS.md'))), {'CLAUDE.md'})
+        self.assertIsNone(self.bash(python, ('human', 'Yes, change AGENTS.md and CLAUDE.md')))
+        for path in ('CLAUDE.md', 'code/AGENTS.md'):
+            self.assertEqual(self.named(self.gate('Edit', {'file_path': str(self.ws / path)})), {'AGENTS.md'})
+        (self.ws / 'CLAUDE.md').unlink()
+        (self.ws / 'CLAUDE.md').symlink_to('code/rules.md')
+        self.asked('CLAUDE.md', self.bash('echo x > CLAUDE.md'))
+
+
+class APathInAYes(Case):
+    """A yes names a control file of the workspace, and a path in it that leads elsewhere names another file."""
+
+    def test_a_path_that_leads_elsewhere_does_not_name_the_workspaces_file(self):
+        for rel in ('AGENTS.md', 'constitution.md', 'workspace.yaml', 'memory/shared/grants.md', '.claude/settings.json', 'slots/tracker',
+                    '.claude/skills/tidy-up/SKILL.md'):
+            call = ('Write', {'file_path': str(self.ws / rel), 'content': 'x'})
+            for other in (f'code/app/{rel}', f'/srv/{rel}', f'~/{rel}', f'../{rel}'):
+                for said in (f'Yes, change {other}', f'Approved {other}.', f'Yes, change `{other}`'):
+                    self.assertIn('needs a yes', self.gate(*call, ('human', said)) or 'opened', said)
+                self.assertIsNone(self.gate(*call, ('human', f'Yes, change {other} and {rel}')), other)
+            for own in (rel, f'./{rel}', f'{self.ws}/{rel}', f'**{rel}**', f'`{rel}`.'):
+                self.assertIsNone(self.gate(*call, ('human', f'Yes, change {own}')), own)
+        for said, rel in (('Yes, change slots/', 'slots/tracker'), ('Yes, change skills/tidy-up', '.claude/skills/tidy-up/SKILL.md'), ('Approved grants.md', 'memory/shared/grants.md')):
+            self.assertIsNone(self.gate('Write', {'file_path': str(self.ws / rel), 'content': 'x'}, ('human', said)), said)
+
+    def test_the_ways_people_write_the_files_own_path_count_and_look_alikes_do_not(self):
+        home = Path(self.tmp.name)
+        ws = testenv.workspace(home / 'My Work/team', self.storage, self.who, self.extra)
+        escaped = str(ws).replace(' ', '\\ ')
+        with mock.patch.dict(os.environ, {'HOME': str(home)}):
+            for rel in ('AGENTS.md', 'constitution.md', 'slots/tracker', '.claude/settings.json'):
+                key = approval.control_label(rel)
+                for own in (f'{ws}/{rel}', f'`{ws}/{rel}`', f'"{os.path.realpath(ws)}/{rel}".', f'~/My Work/team/{rel}', f'{escaped}/{rel}',
+                            f'@{ws}/{rel}', f'@{rel}', f'@./{rel}', f'\u201c{rel}\u201d', f'\u201c./{rel}\u201d', f'\u2018./{rel}.\u2019',
+                            f'./{rel}#L3', f'{ws}/{rel}#L3', f'./{rel}\u2026', f'./{rel}\u2014go'):
+                    self.assertEqual(approval.read_yes(ws, f'Approved {own}', key), 'yes', own)
+                for other in (f'{ws}-2/{rel}', f'{ws}/code/app/{rel}', f'{ws}/../team-2/{rel}', f'/srv{ws}/{rel}', f'/srv/My team/{rel}',
+                              f'~/My Work/{rel}', f'@code/app/{rel}', f'@scope/{rel}', f'code/@{rel}', f'\u201ccode/app/{rel}\u201d',
+                              f'code/app#1/{rel}', f'code/app\u2014{rel}', f'\u2026/{rel}', f'code/app/{rel}#L3'):
+                    self.assertIsNone(approval.read_yes(ws, f'Approved {other}', key), other)
+
+    def test_a_no_about_another_path_still_holds_and_other_gates_read_as_before(self):
+        call = ('Write', {'file_path': str(self.ws / 'constitution.md'), 'content': 'x'})
+        said = ('human', 'Yes, change constitution.md'), ('human', "No, don't change code/constitution.md")
+        self.assertIn('is a no', self.gate(*call, *said) or 'opened')
+        self.assertIsNone(self.bash(SEND, ('human', 'Yes, send sessions/refund-letter')))
 
 
 class Outside(Case):

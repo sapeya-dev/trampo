@@ -629,6 +629,68 @@ class PersonsSession(RecoveryWorld):
                 self.assertEqual(seen[0], ('', None))
                 self.assertEqual(self.records(self.a), (want or '', want))
 
+    def after_a_failed_resume(self, first, second):
+        """What recovery says of the worker, and the launches, when the two list reads after its failed resume are these."""
+        for f in agent.kept(self.bot).glob('agent-*'):
+            f.unlink()
+        self.launched.unlink(missing_ok=True)
+        self.opened(self.a)
+        (self.top / 'resume-fails').write_text('')
+        (self.top / 'prints').write_text(full(7))
+        rows = {'working': [worker(1, 'working')], 'failed': [worker(1, 'failed')], 'gone': [], 'unreadable': ['unread']}
+        self.raw(worker(1, 'failed'))
+        reads, real = [second, first], runtime.sessions
+
+        def listed(rt='claude'):
+            if self.launched.exists():
+                self.raw(*rows[reads.pop() if len(reads) > 1 else reads[0]])
+            return real(rt)
+        with mock.patch.object(runtime, 'sessions', listed):
+            word, notes = self.recover()
+        self.assertEqual(word, 'recovered')
+        return '\n'.join(notes), self.launched.read_text().splitlines()
+
+    def test_a_failed_resume_always_says_what_happens_next_whatever_the_next_two_reads_of_the_list_say(self):
+        states, fresh = ('working', 'failed', 'gone', 'unreadable'), []
+        for first in states:
+            for second in states:
+                with self.subTest(first=first, second=second):
+                    said, launches = self.after_a_failed_resume(first, second)
+                    self.assertTrue(said.startswith(f'{self.a}: '), said)
+                    if len(launches) > 1:
+                        fresh.append((first, second))
+                        self.assertIn('a new worker started from its records', said)
+                    elif first not in ('failed', 'gone') and second != 'working':
+                        (self.top / 'resume-fails').unlink()
+                        self.raw(worker(1, 'failed'))
+                        self.recover(controller=None)
+                        self.assertIn(f'{self.a} resume={full(1)}', self.launched.read_text().splitlines()[-1])
+                        self.assertEqual(len(self.launched.read_text().splitlines()), 2)
+        self.assertEqual(fresh, [(a, b) for a in ('failed', 'gone') for b in ('working', 'failed', 'gone')])
+
+    def test_a_resume_that_fails_at_every_tick_tells_a_person_once_a_day(self):
+        self.opened(self.a)
+        (self.top / 'resume-fails').write_text('')
+        reads, real, now = [], runtime.sessions, int(time.time())
+        self.raw(worker(1, 'failed'))
+
+        def listed(rt='claude'):
+            launches = len(self.launched.read_text().splitlines()) if self.launched.exists() else 0
+            if launches > len(reads):
+                reads.append(launches)
+                self.raw(worker(1, 'working'))
+            else:
+                self.raw(worker(1, 'failed'))
+            return real(rt)
+        with mock.patch.object(runtime, 'sessions', listed):
+            for n in range(9):
+                self.recover('c1', now + n * agent.DAY / 3)
+        self.assertEqual(len(reads), 9)
+        sent = [n for f in agent.kept(self.bot).glob('agent-*.notices') for n in json.loads(f.read_text()).values()]
+        self.assertEqual(len(sent), 3, sent)
+        self.assertIn('The next tick tries again', sent[0]['text'])
+        self.assertIn('launch program: printed nothing', sent[0]['research'])
+
     def test_a_resume_that_printed_no_id_is_not_resumed_again_beside_a_person(self):
         self.opened(self.a)
         (self.top / 'prints').write_text('launched\n')

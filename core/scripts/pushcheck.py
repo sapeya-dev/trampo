@@ -76,7 +76,7 @@ def pushes(cmd, cwd):
     (repo folder, None, Unread), so the repository is known; a command it cannot read at all raises Unread."""
     out = []
     typed = [(None, toks) for toks in shellread.typed_words(shellread.spoken(cmd))]
-    for folder, toks in typed + [(f, toks) for f, toks, grouped in shellread.placed(cmd, cwd) if grouped and f is not None]:
+    for folder, toks in typed + [(f, toks) for f, toks, grouped in shellread.placed(cmd, cwd) if grouped and f]:
         toks = shellread.unwrapped(toks)
         if folder is None and toks[:1] == ['cd'] and len(toks) == 2:
             cwd = os.path.join(cwd, os.path.expanduser(toks[1]))

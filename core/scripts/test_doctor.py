@@ -158,6 +158,43 @@ class Files(Case):
                          [f'unreadable ledger line s9.jsonl:{n}' for n in (1, 2, 3, 4, 5)])
 
 
+class BadLedgerFile(Case):
+    def test_the_health_check_names_each_file_it_skipped_and_what_to_do(self):
+        for how in testenv.BAD_LEDGERS:
+            with self.subTest(how):
+                mend = testenv.spoil(self.ws / 'telemetry/events/s9.jsonl', how)
+                said = [f for f in self.check()[0] if f.startswith('ledger file skipped: s9.jsonl')]
+                self.assertEqual(len(said), 1)
+                self.assertIn('A person', said[0])
+                mend()
+        self.assertEqual(self.check()[0], [])
+
+
+    def test_a_file_name_cannot_forge_a_line_of_the_health_check(self):
+        events = self.ws / 'telemetry/events'
+        events.mkdir(parents=True)
+        for n, make in enumerate((lambda f: f.mkdir(), lambda f: f.symlink_to('gone'), lambda f: f.write_text('not json\n'))):
+            make(events / f'a\nFAIL  \x1b[2J forged {n}.jsonl')
+        fails = [f for f in self.check()[0] if 'forged' in f]
+        self.assertEqual(len(fails), 4)
+        self.assertFalse([f for f in fails if not f.isprintable()])
+
+
+class BadLedgerFileOnFiles(Case):
+    storage = 'files'
+    journal = Files.journal
+
+    def test_a_rebuild_or_a_difference_from_the_journal_waits_for_the_whole_ledger(self):
+        self.journal('memory/shared/tools.md', ENTRY)
+        event.append(self.ws, 's2', {'ev': 'write', 'path': 'memory/shared/tools.md', 'prev_sha': event.sha(ENTRY), 'text': ENTRY + 'more\n'})
+        (self.ws / 'memory/shared/tools.md').unlink()
+        testenv.spoil(self.ws / 'telemetry/events/s2.jsonl', 'folder')
+        fails = self.check(rebuild=True)[0]
+        self.assertFalse((self.ws / 'memory/shared/tools.md').exists())
+        self.assertFalse([f for f in fails if 'differs from its journal' in f])
+        self.assertIn_any('ledger file skipped: s2.jsonl', fails)
+
+
 class Reviews(Case):
     BODY = '## Repeated causes\n\nNone found, 1 session compared.\n\n## Standing warnings\n\nThe health check printed none.\n'
 
@@ -456,6 +493,7 @@ class TeamRules(Case):
         said = self.said({'CLAUDE.md': '@AGENTS.md\n', 'AGENTS.md': 'The team rules are in `constitution.md`.\n'})
         self.assertEqual(len(said), 1, said)
         self.assertIn('Add the line `@constitution.md` at the end of CLAUDE.md', said[0])
+        self.assertIn("with an approver's yes naming CLAUDE.md", said[0])
 
     def test_with_no_claude_md_the_warning_names_both_lines(self):
         said = self.said({'AGENTS.md': 'Rules.\n'})

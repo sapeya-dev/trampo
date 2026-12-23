@@ -246,7 +246,7 @@ def record_escapes(ws, name, kind, now):
     try:
         import agent
         import outward
-        events = common.load_events(ws)[0]
+        events = common.whole_ledger(ws)
         have = {e.get('subject') for e in events if e.get('ev') == 'escape' and e.get('refs')}
         state = {e.get('subject'): e.get('note') for e in events if e.get('ev') == 'escape' and e.get('note') in event.SCAN_STATES}
         failed = {e['refs'][0] for e in events if e.get('ev') == 'usage' and e.get('refs') and isinstance(e.get('usage'), dict)
@@ -282,7 +282,7 @@ def record_escapes(ws, name, kind, now):
                 write(item, 'fix-within-14-days')
             elif (found is None) != (state.get(item) == 'not-scanned') and (found is None or item in state):
                 write(item, 'not-scanned' if found is None else 'scanned')
-    except Exception:  # noqa: BLE001
+    except (Exception, SystemExit):  # noqa: BLE001
         pass
 
 

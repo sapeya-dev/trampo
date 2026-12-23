@@ -10,7 +10,6 @@ import functools
 import json
 import os
 import re
-import shlex
 import signal
 import subprocess
 import sys
@@ -35,7 +34,14 @@ DECLARED_FILES = ['trampo/user', 'trampo/areas', 'trampo/bound']
 GIT_CONFIG_FILES = [r'\.git/config', r'\.gitconfig', r'\.config/git/config']
 ASK_FILE = re.compile(r'state/ask/([\w.-]+)')
 HOOK_RECORD = r'state/(?:proof(?![\w-])\S*|p\S*[*?]\S*)'
-REMOVES = re.compile(r'(?<![\w-])(?:rm|unlink|shred|rmdir)\b[^;&|\n]*?(?:' + HOOK_RECORD + r'|\.trampo(?:/state)?/?(?=\s|$))')
+
+
+def after_first(program, ends=r';&|\n'):
+    """An expression for the rest of a part from its first call of this program, whose later calls have no more to show."""
+    return rf'(?:\A|[{ends}])(?>[^{ends}]*?(?<![\w-]){program}\b)[^{ends}]*'
+
+
+REMOVES = re.compile(after_first('(?:rm|unlink|shred|rmdir)') + '(?:' + HOOK_RECORD + r'|\.trampo(?:/state)?/?(?=\s|$))')
 # programs that write, make, move or remove a file: a line naming the proof folder and one of these anywhere is refused
 WRITE_PROGRAMS = ('touch', 'mkdir', 'mv', 'cp', 'ln', 'rm', 'rmdir', 'unlink', 'shred', 'tee', 'install', 'dd', 'truncate', 'unzip', 'rsync')
 FIND_ACTS = ('-delete', '-exec', '-execdir', '-ok', '-okdir')
@@ -44,16 +50,23 @@ WRITE_CALLS = ('remove', 'rmtree', 'removedirs', 'rename', 'replace', 'makedirs'
                'copyfile', 'copytree', 'move', 'rmSync', 'rmdirSync', 'unlinkSync', 'mkdirSync', 'renameSync', 'copyFileSync',
                'writeFileSync', 'appendFileSync', 'writeFile', 'appendFile', 'rm', 'unlink', 'mkdir', 'rename')
 AGENT_STATE = r'(?:state/agent-[\w.-]+|\.trampo/agents/[\w.-]+|sessions/agents/[\w.-]+)'
-LEDGER_FILE = r'''telemetry/events/[^\s;&|<>"']*\.jsonl'''
+
+
+def jsonl_under(folder):
+    """An expression for a .jsonl file under this folder, named from the last time the word names the folder."""
+    again = f'(?!{folder}/)' if shellread.in_one_run(folder) else ''
+    return rf'''{folder}/(?:{again}[^\s;&|<>"'])*\.jsonl'''
+
+
+LEDGER_FILE = jsonl_under('telemetry/events')
 PROPOSAL = re.compile(r'proposals/([\w.-]+)\.md')
 SETS_HOME = re.compile(r'(?<!\w)(?:home|claude_config_dir|pi_coding_agent_dir)\b[\]\s]*=(?!=)')
 STUB_NAME = re.compile(r'pre-push|prepare-commit-msg', re.I)
 STUB_TEXT = r'hooks/(?:pre-push|prepare-commit-msg)'
 PATH_WORD = re.compile(r'''[^\s;&|<>"'=()]+''')
-TRANSCRIPT_FILE = r'''/[^\s;&|<>"']*\.jsonl'''
 # the words of a file name a person would call the file by: a code whole, a longer word by its start
 DESCRIBES = re.compile(r'[A-Za-z]+-\d+|[A-Za-z]{5,}')
-RELATIVE_JSONL = re.compile(r'''[^\s;&|<>"'=()]+\.jsonl''', re.I)
+RELATIVE_JSONL = re.compile(r'''(?<![^\s;&|<>"'=()])[^\s;&|<>"'=()]+\.jsonl''', re.I)
 
 
 def file_tool_path(tool, given):
@@ -111,6 +124,57 @@ def joined_call(data):
     shell = str(given.get('language') or 'shell').lower() in JOINS_LINES
     one = {k: v if k == 'code' and not shell else fix(v) for k, v in given.items()}
     return {**data, 'tool_input': one} if one != given else None
+
+
+class Place:
+    """A path as its names, so a step costs that step's own names: with `links` as os.path.realpath reads it, else as abspath."""
+
+    def __init__(self, path, links=True):
+        self.links, self.names, self.size = links, [], 0
+        self.go(path)
+
+    def go(self, word):
+        word = os.path.expanduser(word)
+        if word.startswith('/'):
+            self.names, self.size = [], 0
+        for name in word.split('/'):
+            if name == '..' and self.names:
+                self.size -= len(self.names.pop()) + 1
+            elif name not in ('', '.', '..'):
+                self.names.append(name)
+                self.size += len(name) + 1
+                # a longer path names nothing on any disk, so no link
+                if self.links and self.size <= shellread.LONGEST_PATH and os.path.islink(str(self)):
+                    self.names = [n for n in os.path.realpath(str(self)).split('/') if n]
+                    self.size = sum(len(n) + 1 for n in self.names)
+        return self
+
+    def then(self, word=''):
+        """Where the word leads from here; this place stays."""
+        out = Place('', self.links)
+        out.names, out.size = [*self.names], self.size
+        return out.go(word)
+
+    def leads(self, word, folder):
+        """Whether the word leads from here into that folder."""
+        # a place too long for any disk is copied for no word that can't shorten it
+        stays = self.size > shellread.LONGEST_PATH and not word.startswith(('/', '~')) and '..' not in word.split('/')
+        names = self.names if stays else self.then(word).names
+        return len(names) > len(folder.names) and names[:len(folder.names)] == folder.names
+
+    def __str__(self):
+        return '/' + '/'.join(self.names)
+
+
+def places_from(at, folder):
+    """The places the folder leads to, with each folder on the way kept in `at`, so that one below it is one step."""
+    key, way = folder, []
+    while key not in at:
+        way.append(key)
+        key = key.rpartition('/')[0]
+    for key in reversed(way):
+        at[key] = [p.then('./' + key.rpartition('/')[2]) for p in at[key.rpartition('/')[0]]]
+    return at[key]
 
 
 def within(path, top):
@@ -284,18 +348,26 @@ def writer_named(cmd):
     backticks), is a program that writes: one of WRITE_PROGRAMS, `sed -i`, `find` with an action, or `tar` that extracts. A
     word that is a path names its program by its last part, unless it names the proof folder itself."""
     # quotes and backslashes join what the shell joins: "t"ouch and t\\ouch both run touch
-    toks = re.findall(r'[^\s;&|()<>`{}$=:.,\[\]]+', re.sub(r'''[\\"']''', '', cmd))
+    bare = re.sub(r'''[\\"']''', '', cmd)
+    toks = re.findall(r'[^\s;&|()<>`{}$=:.,\[\]]+', bare)
+    acts = {'find': '|'.join(FIND_ACTS), 'sed': r'-[a-zA-Z]*i\S*|--in-place\S*', 'tar': r'-[a-wyzA-Z]*x[a-zA-Z]*|--extract|--get'}
+    last = {program: max((i for i, w in enumerate(toks) if re.fullmatch(act, w)), default=-1) if program in bare else -1 for program, act in acts.items()}
     calls = shellread.INTERPRETER.search(cmd)
     for i, tok in enumerate(toks):
         name = tok if '/' not in tok else ('' if re.search(r'state/p', tok, re.I) else tok.rsplit('/', 1)[1])
         name = name[1:] if name[:1] == '-' and name[1:] in WRITE_PROGRAMS else name
-        rest = toks[i + 1:]
-        if name in WRITE_PROGRAMS or (calls and name in WRITE_CALLS) or (name == 'find' and any(w in FIND_ACTS for w in rest)) \
-                or (name == 'sed' and any(re.fullmatch(r'-[a-zA-Z]*i\S*|--in-place\S*', w) for w in rest)) \
-                or (name == 'tar' and (any(re.fullmatch(r'-[a-wyzA-Z]*x[a-zA-Z]*|--extract|--get', w) for w in rest)
-                                       or (rest and re.fullmatch(r'[a-wyzA-Z]*x[a-zA-Z]*', rest[0])))):
+        if name in WRITE_PROGRAMS or (calls and name in WRITE_CALLS) or last.get(name, -1) > i \
+                or (name == 'tar' and i + 1 < len(toks) and re.fullmatch(r'[a-wyzA-Z]*x[a-zA-Z]*', toks[i + 1])):
             return True
     return False
+
+
+def with_records_marked(cmd):
+    """The command with `state` respelled where no * or ? after its /p in a long word makes that a name for the proof folder."""
+    def respelled(m):
+        end = max(m[0].rfind('*'), m[0].rfind('?')) + 1
+        return m[0][:end] + re.sub(r'(?i)state(?=[\\/]+p(?!roof(?![\w-])))', 'stote', m[0][end:])
+    return re.sub(r'\S{256,}+', respelled, cmd)
 
 
 def records_why(ws, cmd, path, tool=''):
@@ -306,12 +378,13 @@ def records_why(ws, cmd, path, tool=''):
                 'would be a yes it gave itself. Read them, never write them')
     state = common.state_dir(ws)
     case = re.I if folds(state) else 0
-    powershell = tool.lower() == 'powershell' and cmd and PROOF_NAMED.search(cmd) \
+    marked = with_records_marked(cmd or '')
+    powershell = tool.lower() == 'powershell' and cmd and (PROOF_NAMED.search(marked) or re.search(r'(?i)state[\\/]+proof', cmd)) \
         and not all(POWERSHELL_READS.match(seg) for seg in re.split(r'[;\n]|\|\||&&', cmd) if seg.strip())
     if (path and inside(path, common.proof_dir(ws))) or powershell \
-            or (cmd and ((re.search(HOOK_RECORD, cmd, case) and writer_named(cmd))
-                         or shellread.shell_write(cmd, [f'(?i:{HOOK_RECORD})' if case else HOOK_RECORD], raw=True)
-                         or re.search(REMOVES.pattern, cmd, case))):
+            or (cmd and ((re.search(HOOK_RECORD, marked, case) and writer_named(cmd))
+                         or shellread.shell_write(marked, [f'(?i:{HOOK_RECORD})' if case else HOOK_RECORD], raw=True)
+                         or re.search(REMOVES.pattern, marked, case))):
         return ('the record of who wrote a QA report and the snapshot of the card check are written only by the hooks '
                 'and checks that read them: a record the session could write or remove would prove nothing. Read them, never change them')
     if (path and ((inside(path, state) and Path(path).name.startswith('agent-')) or inside(path, state.parent / 'agents')
@@ -340,19 +413,18 @@ def transcripts_why(cmd, path, cwd, data=None):
     under, files, flat = tuple(t.lower() + os.sep for t in tops), {g.lower() for g in given}, {b.lower() for b in beside}
 
     def guarded(p):
-        resolved = os.path.realpath(p).lower()
+        resolved = str(here.then(p)).lower()
         return resolved.endswith('.jsonl') and (resolved in files or os.path.dirname(resolved) in flat or resolved.startswith(under))
-    if path and guarded(path):
+    here = Place(cwd)
+    if path and guarded(os.path.abspath(path)):
         return said
     if not cmd:
         return None
     roots = {s for t in tops for s in (str(t), os.path.realpath(t))}
-    names = [re.escape(t) + TRANSCRIPT_FILE for t in roots] + [
-        r'\.claude/projects' + TRANSCRIPT_FILE,
-    ]
+    names = [jsonl_under(t) for t in (*map(re.escape, roots), r'\.claude/projects')]
     names += [re.escape(b) + r'''/[^/\s;&|<>"']*\.jsonl''' for b in beside]
     names += [re.escape(g) for g in given]
-    names += [re.escape(t) for t in RELATIVE_JSONL.findall(cmd) if guarded(os.path.join(cwd, os.path.expanduser(t)))]
+    names += [re.escape(t) for t in dict.fromkeys(RELATIVE_JSONL.findall(cmd)) if guarded(t)]
     return said if shellread.shell_write(cmd, [f'(?i:{n})' for n in names], raw=True) else None
 
 
@@ -383,11 +455,13 @@ def stub_why(ws, cmd, path, cwd):
     except Exception:
         return None
 
+    here = Place(cwd)
+
     def is_stub(p):
-        return os.path.realpath(p).casefold() in stubs
-    if path and is_stub(path):
+        return str(here.then(p)).casefold() in stubs
+    if path and is_stub(os.path.abspath(path)):
         return said
-    named = [re.escape(t) for t in PATH_WORD.findall(cmd or '') if name.search(t) and is_stub(os.path.join(cwd, os.path.expanduser(t)))]
+    named = [re.escape(t) for t in dict.fromkeys(PATH_WORD.findall(cmd or '')) if name.search(t) and is_stub(t)]
     return said if named and shellread.shell_write(cmd, [f'(?i:{n})' for n in named], raw=True) else None
 
 
@@ -412,7 +486,7 @@ def control_patterns(ws):
     component, at the start of a word, after ./ or after the workspace's own path."""
     roots = '|'.join(f'(?<={re.escape(str(r))}/)' for r in {Path(ws), Path(os.path.realpath(ws))})
     out = []
-    for rel in approval.CONTROL_FILES:
+    for rel in (f for f in approval.CONTROL_FILES if f not in approval.INSTRUCTIONS):
         out.append((approval.control_label(rel), rf'(?i:(?<![\w.-]){re.escape(rel if rel.startswith(".") else Path(rel).name)})'))
     for d in approval.CONTROL_DIRS:
         start = r'(?<![\w.-])' if d.startswith('.') else rf'(?:(?<=[\s"\'=<>(])|(?<=\./)|{roots})'
@@ -421,23 +495,133 @@ def control_patterns(ws):
 
 
 # the machine's file system does not tell Skills from skills, so no pattern here does either
-SKILL_PATH = re.compile(r'(?i)(?<![\w.-])\.(?:claude|agents)/skills/[^\s;&|<>"\']*')
+SKILLS = r'(?i:(?<![\w.-])\.(?:claude|agents)/skills/)'
+SKILL_PATH = re.compile(SKILLS + r'[^\s;&|<>"\']*')
 
 
-def written_controls(ws, cmd):
+INSTRUCTION_PATH = re.compile(rf'(?i)(?<![^\s;&|<>"\'=(),])[^\s;&|<>"\'=(),]*(?<![\w.-])(?:{"|".join(map(re.escape, approval.INSTRUCTIONS))})(?![\w-]|\.\w)')
+
+
+# what a program does to a link it writes onto: opens the file it leads to, or puts another file in its place
+OPENS, REPLACES = ('tee', 'truncate', 'dd', 'curl', 'wget', 'cp'), ('ln', 'mv', 'install', 'rsync', 'sed', 'perl')
+REDIRECT = '\1'
+UNPLACED = ('the path of the folder this command changes to is too long to tell which AGENTS.md or CLAUDE.md it writes. Give `cd` a '
+            'short path, or name the file by its full path, and run it again')
+
+
+def instruction_writes(ws, cmd, cwd, read=shellread.placed_within):
+    """For each write onto an instruction file, the labels its commit may need: two when the text can't tell which."""
+    bare = re.sub(r"""[\\"']""", '', cmd).casefold()
+    if not any(f.casefold() in bare for f in approval.INSTRUCTIONS):
+        return []
+    # a redirect stands as a word of its own, since placed_within() leaves redirects out
+    line = re.sub(r'[&<]?>+[|&]?(?!\()', f' {REDIRECT} ', shellread.joined_outputs_split(cmd) + shellread.downloads_spelled_out(cmd))
+    whole = shellread.write_texts(cmd)
+    piped = shellread.PIPED_TO_A_RUNNER.search(cmd)
+    placed = [(folder, toks, whole if piped else None) for folder, toks in read(line, str(cwd))]
+    # a heredoc may hold another language: its paths count from the last folder
+    placed += [(placed[-1][0] if placed else str(cwd), [body], whole) for body in shellread.split_heredocs(line)[1] if placed or read is shellread.placed_within]
+    values, gone, out = {}, set(), []
+    for folder, toks, text in placed:
+        values.update([('PWD', '$PWD' if not folder or shellread.too_long(folder) else folder), *(t.split('=', 1) for t in toks if re.match(r'\w+=', t))])
+        # what a shell is given is judged on its own, and what is printed or recorded is no command
+        said = text is None and (shellread.ONLY_READS.search(' '.join(toks)) or shellread.COMMIT.search(' '.join(toks)))
+        given = set(shellread.texts_to_run(toks))
+        toks = [re.sub(r'\$\{?(\w+)\}?', lambda m: values.get(m[1], m[0]), t) for t in toks if t not in given and not (said and re.search(r'\s', t))]
+        words = toks[shellread.program_at(toks):] or ['']
+        program = os.path.basename(words[0])
+        command = shellread.Split(' '.join(toks).replace(REDIRECT, '>')) if text is None else text
+        for word, redirected in dict.fromkeys((m[0], n > 0 and toks[n - 1] == REDIRECT) for n, t in enumerate(toks) if folder is not None for m in INSTRUCTION_PATH.finditer(t)):
+            to = os.path.expanduser(word)
+            lost = shellread.too_long(folder) and not os.path.isabs(to)
+            path = to if lost else os.path.normpath(os.path.join(folder, to))
+            if program in ('rm', 'unlink', 'mv') or words[:2] in (['git', 'rm'], ['git', 'mv']) and not {'--cached', '-n', '--dry-run'} & set(words):
+                gone.add(path)
+            own = UNPLACED if lost else approval.control_at(ws, path)
+            target = own if lost else approval.control_at(ws, os.path.realpath(path)) or own
+            if not target or not shellread.shell_write(command, [rf'(?<![^\s;&|<>"\'=(,]){re.escape(word)}(?![\w-]|\.\w)'], raw=True):
+                continue
+            onto = redirected or program in OPENS and not (program == 'cp' and any(re.match(r'-\w*[adPR]|--', t) for t in toks))
+            replaced = path in gone or program in REPLACES and not redirected
+            out.append({own} if replaced else {target} if onto else {own, target})
+    return [labels - {None} for labels in out if labels != {None}]
+
+
+REMOVERS = ('rm', 'rmdir', 'unlink', 'mv', 'git rm', 'git mv')
+INTO = {'-t', '--target-directory'}
+
+
+def removals(folder, toks):
+    """(the folder it runs in, a path) for each path this command removes or moves away."""
+    rest = toks[shellread.program_at(toks):] or ['']
+    program, (opts, paths) = os.path.basename(rest[0]), shellread.options(rest[1:], (*shellread.GIT_VALUE_OPTIONS, *INTO))
+    if program == 'git':
+        program, paths, folder = ' '.join(['git', *paths[:1]]), paths[1:], os.path.join(folder or '', os.path.expanduser(opts.get('-C', '')))
+    if program not in REMOVERS or program.startswith('git') and {'--cached', '-n', '--dry-run'} & set(opts):
+        return []
+    return [(folder, path) for path in (paths[:-1] if program.endswith('mv') and not INTO & set(opts) else paths)]
+
+
+def controls_in(ws):
+    """A function from a folder and one part of a path to [(path, the labels of the control files there now that go with it)]."""
+    readable_names = lambda folder: [name for found in next(os.walk(folder), ())[1:] for name in found]
+    tops = dict.fromkeys([os.path.abspath(ws), *approval.checkouts(str(ws))])
+    held = [(top, os.path.join(top, rel), approval.control_label(rel + '/x' * (rel in approval.CONTROL_DIRS))) for top in tops for rel in
+            (*approval.CONTROL_FILES, *approval.CONTROL_DIRS, *(f'{d}/{name}' for d in approval.SKILL_DIRS for name in readable_names(os.path.join(top, d)))) if os.path.lexists(os.path.join(top, rel))]
+    labels_of = lambda path: {approval.control_label(path[len(top) + 1:]) for top in tops if path.casefold().startswith(top.casefold() + '/')} - {None}
+    @functools.lru_cache(maxsize=None)
+    def inside_of(start, wild):
+        out = {name.casefold(): (start + name, labels_of(start + name)) for name in (readable_names(start) if wild and labels_of(start + 'x') else ())}
+        for top, path, label in held:
+            if path.casefold().startswith(start.casefold()):
+                name = path.split('/')[start.count('/')]
+                # the workspace's own folder and those above it carry no label
+                out.setdefault(name.casefold(), (start + name, set()))[1].update({label} if start.count('/') > top.count('/') else ())
+        return out
+    def reached(folder, part):
+        start, wild = folder.rstrip('/') + '/', part == '.' or bool(re.search(r'[*?\[]', part))
+        names = inside_of(start, wild)
+        if not wild:
+            return [names.get(part.casefold()) or (start + part, labels_of(start + part))] if os.path.lexists(start + part) else []
+        # reading a pattern takes the square of its length, so one longer than any name counts as matching them all
+        pattern = '*' if part == '.' or len(part) > 255 else part.casefold().replace('[^', '[!')
+        return [names[name] for name in fnmatch.filter(names, pattern) if part[0] == '.' or name[0] != '.']
+    return reached
+
+
+def removed_controls(ws, cmd, cwd):
+    """The labels of the control files the command removes or moves away: by name, with their folder or by a pattern."""
+    paths = dict.fromkeys(found for read in (shellread.placed_within, shellread.placed_if_cd_fails) for folder, toks in read(cmd, cwd) for found in removals(folder, toks) if found[1])
+    reached, real, labels = controls_in(ws) if paths else None, functools.lru_cache(maxsize=None)(os.path.realpath), set()
+    for folder, path in paths:
+        head, rest = re.match(r'(?s)((?:[^*?\[]*/)?(?:\.\.\Z)?)(.*)', os.path.expanduser(path).rstrip('/')).groups()
+        head = os.path.join(os.path.normpath(folder) if folder else '', head)
+        if os.path.isabs(head) and len(head) < shellread.LONGEST_PATH and os.path.isdir(head):
+            # as typed too: a control folder may be a link that leads out of the workspace
+            found = [(at, ()) for at in {os.path.normpath(head), real(head)}]
+            for part in os.path.normpath(rest).split('/'):
+                found = [f for at, _ in found for f in reached(at, part)]
+            labels.update(*(gone for _, gone in found))
+    return labels
+
+
+def written_controls(ws, cmd, cwd=None):
     """(labels, why): the label of every control path the command writes, or why it is refused outright. A note fed
     to cat or handed to the event script may name a control path."""
+    instructions = instruction_writes(ws, cmd, cwd or ws)
+    stayed = instruction_writes(ws, cmd, cwd or ws, shellread.placed_if_cd_fails)
+    if any(UNPLACED in labels for labels in instructions + stayed):
+        return set(), UNPLACED
+    removed = guarded(ws, 'removed_controls', lambda: removed_controls(ws, cmd, str(cwd or ws))) or ()
     cmd = shellread.write_texts(cmd)
-    labels = {l for l, pat in control_patterns(ws) if shellread.shell_write(cmd, [pat], raw=True)}
-    for path in {m.group(0) for m in SKILL_PATH.finditer(cmd)}:
-        if not shellread.shell_write(cmd, [rf'(?<![\w.-]){re.escape(path)}(?![^\s;&|<>"\'])'], raw=True):
-            continue
+    labels = {l for l, pat in control_patterns(ws) if shellread.shell_write(cmd, [pat], raw=True)}.union(*instructions, *stayed, removed)
+    for path in shellread.written_among(cmd, {m.group(0) for m in SKILL_PATH.finditer(cmd)}, SKILLS):
         if '..' in path.split('/'):
             return labels, f'{shown(path, 80)} reaches a skill through "..": name the skill\'s own path'
         label = approval.control_label(path)
         if label:
             labels.add(label)
-    if len(labels) > 1:
+    if len(labels) > 1 and labels not in instructions:
         return labels, (f'this command changes more than one control file ({", ".join(sorted(labels))}). Each changes on its '
                         'own yes: one command for each')
     return labels, None
@@ -447,17 +631,18 @@ FOLDER_HINT = ' (with its slash, or the path of the file: the folder\'s word alo
 
 
 def control_why(ws, data, cmd, path):
-    label, rel = None, None
+    labels, rel = set(), None
     if path and inside(path, ws):
         rel = within(path, ws).as_posix()
-        label = approval.control_label(rel)
+        labels = {approval.control_label(rel)} - {None}
     elif cmd:
-        labels, why = written_controls(ws, cmd)
+        labels, why = written_controls(ws, cmd, data.get('cwd'))
         if why:
             return why
-        label = next(iter(labels), None)
-    if not label:
-        return None
+    return '\n'.join(filter(None, [label_why(ws, data, cmd, rel, label) for label in sorted(labels)])) or None
+
+
+def label_why(ws, data, cmd, rel, label):
     if approval.skill_problem(label):
         return approval.skill_problem(label)
     if common.storage_of(ws) == 'files':
@@ -480,19 +665,24 @@ def store_write(ws, cwd, cmd, path):
     `.git` folder, or in the folder the workspace's or this checkout's worktrees share, wherever it is kept and however
     the path to it is spelled."""
     runs = shellread.write_texts(cmd) if cmd and not path else ''
-    if not re.search(r'(?i)refs|config', runs or str(path or '')):
+    if not re.search(r'(?i)refs|config', runs or str(path or '')) or not path and not any(shellread.write_forms(runs)):
         return False, False
     found = [common.git(f, 'rev-parse', '--path-format=absolute', '--git-common-dir') for f in (ws, cwd)]
-    stores = [d for ok, d in found if ok and d]
+    stores = [Place(d) for ok, d in found if ok and d]
+
+    here = Place(cwd)
 
     def kept(p):
-        p = os.path.join(cwd, os.path.expanduser(p))
-        return bool(re.search(REF_WORDS + '$', p)) or any(
-            (rel := within(p, s)) is not None and STORE_FILE.fullmatch(rel.as_posix()) for s in stores)
+        if re.search(REF_WORDS + '$', os.path.join(cwd, os.path.expanduser(p))):
+            return True
+        p = here.then(p)
+        folders = {n.casefold() for n in p.names}
+        return any(s.names[-1].casefold() in folders and (rel := within(str(p), str(s))) is not None and STORE_FILE.fullmatch(rel.as_posix())
+                   for s in stores)
     if path:
         return kept(str(path)), False
     # a part that only reads, such as a grep filtering a commit's output, names a ref file as a pattern, not a target
-    names = [REF_WORDS, *(re.escape(t) for t in PATH_WORD.findall(runs) if kept(t))]
+    names = [REF_WORDS, *(re.escape(t) for t in dict.fromkeys(PATH_WORD.findall(runs)) if kept(t))]
     return shellread.shell_write(runs, names, raw=True), shellread.text_only(runs, names, raw=True)
 
 
@@ -528,6 +718,7 @@ def journal_proposals(cmd):
             rest = toks[i + 2:]
             found += [rest[j + 1] for j, a in enumerate(rest[:-1]) if a == '--approval']
             found += [a.split('=', 1)[1] for a in rest if a.startswith('--approval=')]
+            break  # the words after a second call are among these already
     return found
 
 
@@ -575,9 +766,10 @@ def slot_call(toks):
 
 def subject_words(pattern, text, toks):
     """The words of a gated command that may name its subject, or None when the pattern does not match it."""
-    program = shellread.program_at(toks)
-    words = [w for n, w in enumerate(toks) if n >= program or not re.match(r'\w+=', w)] or toks
-    if not pattern.search(text):
+    if pattern.search(text):
+        program = shellread.program_at(toks)
+        words = [w for n, w in enumerate(toks) if n >= program or not re.match(r'\w+=', w)] or toks
+    else:
         words = slot_call(toks)
         if not pattern.search(' '.join(words)):
             return None
@@ -753,35 +945,38 @@ SLOT_RUNNER = Path(__file__).resolve().parent / 'slot.py'
 RUNS_A_FILE = re.compile(r'(?:ba|da|z|k)?sh|python[\d.]*|perl|ruby|node|source|\.')
 
 
-def direct_slot_why(ws, data, cmd):
+def direct_slot_why(ws, data, cmd, places=None, slots=None):
     """Why the command runs a program in the workspace's slots/ folder itself, or None. The slot runner checks a call
     after the shell has expanded it; the typed text a gate pattern meets can hide the verb in quotes or spacing."""
-    top = Path(ws) / 'slots'
-    folders = {os.path.abspath(top), os.path.realpath(top)}
-    cwd = data.get('cwd') or str(ws)
-    grouped = [(f, toks) for f, toks, in_group in shellread.placed(cmd, cwd) if in_group and f is not None]
-    # the second reading starts in the shell's own folder again
-    typed_and_run = [*shellread.typed_words(cmd), ['cd', cwd], *(toks for _, toks in shellread.calls(cmd))]
-    for folder, toks in [*((None, toks) for toks in typed_and_run), *grouped]:
-        toks = shellread.unwrapped(toks)
-        cwd = cwd if folder is None else folder
-        if toks[:1] == ['cd'] and len(toks) > 1:
-            cwd = os.path.join(cwd, os.path.expanduser(toks[1]))
-            continue
+    cwd, top = data.get('cwd') or ('' if places else str(ws)), str(Path(ws) / 'slots')
+    # as typed and as the disk has it
+    places = places or (Place(os.path.abspath(cwd), links=False), Place(cwd))
+    slots = slots or (Place(os.path.abspath(top), links=False), Place(top))
+
+    def why(cwd, places, toks, lost=False):
         if '-c' in toks[1:-1] and RUNS_A_FILE.fullmatch(toks[0].rsplit('/', 1)[-1]):
-            why = direct_slot_why(ws, {**data, 'cwd': cwd}, toks[toks.index('-c') + 1])
-            if why:
-                return why
-            continue
+            return direct_slot_why(ws, {**data, 'cwd': cwd}, toks[toks.index('-c') + 1], places, slots)
         if toks and RUNS_A_FILE.fullmatch(toks[0].rsplit('/', 1)[-1]):
             toks = [t for t in toks[1:] if not t.startswith('-')]
         prog = toks[0] if toks else ''
-        p = os.path.join(cwd, os.path.expanduser(prog))
-        built = re.search(r'[$`*?\[]', prog) and re.search(r'(?:^|/)slots/', prog)
-        inside = any(q.startswith(f + os.sep) for q in (os.path.abspath(p), os.path.realpath(p)) for f in folders)
-        if '/' in prog and (built or inside):
+        built = '/' in prog and (lost and prog[0] not in '/~' or re.search(r'[$`*?\[]', prog)) and re.search(r'(?:^|/)slots/', prog)
+        if built or '/' in prog and any(p.leads(prog, s) for p in places for s in slots):
             return (f'{prog} is a slot program run directly. Call it through the slot runner, which checks the call as the '
                     f'shell expanded it: python3 -B {SLOT_RUNNER} . <slot> <verb> [arguments]')
+        return None
+    # the second reading starts in the shell's own folder again
+    for said in (shellread.typed_words(cmd), [toks for _, toks in shellread.calls(cmd)]):
+        here, typed = [p.then() for p in places], cwd
+        for toks in map(shellread.unwrapped, said):
+            if toks[:1] == ['cd'] and len(toks) > 1:
+                here, typed = [p.go(toks[1]) for p in here], shellread.step(typed, os.path.expanduser(toks[1])) or typed
+            elif found := why(typed, here, toks, shellread.too_long(typed)):
+                return found
+    at = {'': [Place('/', links=False), Place('/')], cwd: places}
+    for folder, toks, in_group in [*shellread.placed(cmd, cwd), *((*c, True) for c in shellread.placed_if_cd_fails(cmd, cwd))]:
+        toks = shellread.unwrapped(toks) if in_group and folder is not None else []
+        if toks and toks[0] != 'cd' and (found := why(folder, places_from(at, folder), toks, shellread.too_long(folder))):
+            return found
     return None
 
 
@@ -798,8 +993,9 @@ def gated_why(ws, cfg, data, cmd):
     if why:
         return why
     parts, commands = shellread.run(cmd), shellread.calls(cmd)
+    parts = [(text, words, ' '.join(slot_call(words))) for text, words in parts]
     for gate, pattern in gate_patterns(cfg, ws):
-        runs = [words for text, words in parts if pattern.search(text) or pattern.search(' '.join(slot_call(words)))]
+        runs = [words for text, words, slot_line in parts if pattern.search(text) or pattern.search(slot_line)]
         runs += [words for words in (subject_words(pattern, *c) for c in commands) if words is not None]
         if not runs:
             continue
@@ -818,7 +1014,8 @@ def gated_why(ws, cfg, data, cmd):
                 reading.unnamed = ws, gate
             return (f'"{gate}" is a gated action and this command names no {subject}: a yes is for one subject, and each gated '
                     f'command on the line must name it. Write {subject}, or a path that holds it, as a plain argument: a variable, '
-                    "a substitution, a redirect's file or an option's value beside another argument does not count")
+                    "a substitution, a redirect's file or an option's value beside another argument does not count. The word after an "
+                    f'option is read as its value: write {subject} before the options, or after a `--` where the program takes one')
         # the one gated action a sitting waits on may be agreed to in the action's own words, typed after it was asked for
         store, waiting = waiting_in(ws, data)
         mine, words = f'{gate}: {subject}', approval.action_words(gate)
@@ -894,7 +1091,8 @@ def outside_why(ws, cfg, data, path):
 
 
 RECURSIVE = re.compile(r'-[a-zA-Z]*[rR][a-zA-Z]*|--recursive')
-KILL_BY_PATTERN = re.compile(r'(?<![\w-])(?:pkill|killall)\b|(?<![\w-])pgrep\b[^;&\n]*\|\s*xargs\s+kill\b|(?<![\w-])kill\b[^;&|\n]*(?:\$\(|`)\s*pgrep\b')
+KILL_BY_PATTERN = re.compile(r'(?<![\w-])(?:pkill|killall)\b|' + after_first('pgrep', r';&\n') + r'\|\s*xargs\s+kill\b|'
+                             + after_first('kill') + r'(?:\$\(|`)\s*pgrep\b')
 
 
 def spawned(data):
@@ -980,10 +1178,11 @@ def guard_why(ws, data, cmd, path):
     env = run.credential_env(cfg)[0]
     for name, value in env.items():
         changed = [m.group(1).strip('"\'') for m in re.finditer(rf'''(?<![\w$]){re.escape(name)}=("[^"]*"|'[^']*'|\S*)''', cmd or '')]
-        if any(v != value for v in changed) or re.search(rf'(?<![\w-])unset\b[^;&|\n]*\b{name}\b|(?<![\w-])env\b[^;&|\n]*\s-u\s*{name}\b',
-                                                        cmd or ''):
+        if any(v != value for v in changed) or re.search(
+                rf"{after_first('unset')}\b{name}\b|{after_first('env')}\s-u\s*{name}\b", cmd or ''):
             return f'a call without the scoped credential: it changes or drops {name}, which run: credential_env sets for workers'
-    if env and re.search(r'(?<![\w-])env\s+(?:\S+\s+)*?(?:-i|--ignore-environment)\b', cmd or ''):
+    clears = re.search(r'(?<![\w-])env\s+', cmd or '') if env else None
+    if clears and re.compile(r'(?<!\S)(?:-i|--ignore-environment)\b').search(cmd, clears.end()):
         return 'a call without the scoped credential: it clears the environment run: credential_env sets for workers'
     for d in common.listed(cfg, 'credential_dirs'):
         if (cmd and any(f in cmd for f in {d, os.path.expanduser(d)})) or (path and inside(path, os.path.expanduser(d))):
@@ -1016,14 +1215,16 @@ def starts_or_stops(toks):
         verbs = [w for i, w in enumerate(rest) if not w.startswith('-') and (i == 0 or rest[i - 1] != '--ws')]
         if verbs and verbs[0] not in agent.QUIET_VERBS:
             return True
-    for at in [n for n, name in enumerate(names) if name in ('launchctl', 'systemctl', 'crontab', 'schtasks', 'claude')]:
-        prog, args = names[at], [a for a in toks[at + 1:] if not a.startswith('-')]
-        if (prog == 'launchctl' and args[:1] and args[0] in LAUNCHCTL_WRITES
-                or prog == 'systemctl' and args[:1] and args[0] in SYSTEMCTL_WRITES
-                or prog == 'crontab' and toks[at + 1:] != ['-l']
-                or prog == 'schtasks' and any(a.lower() in ('/create', '/delete', '/change', '/run', '/end') for a in toks[at + 1:])
-                or prog == 'claude' and bool({'--bg', '--background'} & set(toks[at:]))):
+    # read from the end, so what follows each program is known without reading it again
+    first, schedules, background = None, False, False
+    for at in range(len(toks) - 1, -1, -1):
+        prog, word = names[at], toks[at]
+        background = background or word in ('--bg', '--background')
+        if (prog == 'launchctl' and first in LAUNCHCTL_WRITES or prog == 'systemctl' and first in SYSTEMCTL_WRITES
+                or prog == 'crontab' and toks[at + 1:at + 3] != ['-l'] or prog == 'schtasks' and schedules or prog == 'claude' and background):
             return True
+        schedules = schedules or word.lower() in ('/create', '/delete', '/change', '/run', '/end')
+        first = first if word.startswith('-') else word
     return False
 
 
@@ -1076,7 +1277,7 @@ def read_only_why(cmd, raw, path):
 
 MASK = Path(__file__).resolve().parent / 'mask.py'
 SECRET_FILE = re.compile(r'''(?<![\w.-])\.env(?!\.(?:example|sample)(?![\w.-]))(?:\.[\w-]+)*(?![\w-])'''
-                         r'''|(?<![\w-])\.(?:claude|pi(?:/agent)?)/settings(?:\.local)?\.json|[\w-]+\.settings\.json''', re.I)
+                         r'''|(?<![\w-])\.(?:claude|pi(?:/agent)?)/settings(?:\.local)?\.json|[\w-]\.settings\.json''', re.I)
 SECRET_NAME = r'\w*(?:token|secret|password|api_?key|private_?key|credential)\w*'
 VAR_USE = re.compile(r'\$(\{#?)?(\w+)(:?\+)?')
 NO_OUTPUT = {'cp', 'mv', 'rm', 'ls', 'touch', 'chmod', 'chown', 'stat', 'test', '[', 'ln', 'mkdir', 'source', '.', 'echo', 'printf',
@@ -1168,7 +1369,7 @@ def dump_or_value(toks):
 
 def words_of(stage):
     try:
-        said = shlex.split(stage, comments=True)
+        said = shellread.split_words(stage, comments=True)
     except ValueError:
         said = stage.split()
     return said, shellread.unwrapped(said)
@@ -1279,7 +1480,7 @@ def search_reaches_secret(toks, cwd):
 
 
 def names_secret_file(text, toks, cwd):
-    return bool(SECRET_FILE.search(text)) or any(secret_path(normal_path(t, cwd) or '') for t in toks if not t.startswith('-'))
+    return bool(SECRET_FILE.search(text)) or any(secret_path(normal_path(t, cwd) or '') for t in dict.fromkeys(toks) if not t.startswith('-'))
 
 
 def substituted_leak(stage, cwd):
@@ -1461,7 +1662,7 @@ def leak_after_a_move(cmd, folders, judged):
 
 def unknown_folder_leak(stage):
     m = ONE_SEARCH.fullmatch(stage)
-    if m and included(shlex.split(m['search'])) and not takes_a_secret(shlex.split(m['search']), SECRET_NAMES):
+    if m and included(shellread.split_words(m['search'])) and not takes_a_secret(shellread.split_words(m['search']), SECRET_NAMES):
         return None
     return UNKNOWN_FOLDER if search_reaches_secret(words_of(stage)[1], None) else None
 
@@ -1482,12 +1683,12 @@ def one_clean_search(cmd, cwd):
         return False
     here = os.path.realpath(cwd)
     if m['folder']:
-        to = os.path.join(cwd, shlex.split(m['folder'])[0])
+        to = os.path.join(cwd, shellread.split_words(m['folder'])[0])
         here = os.path.realpath(to)
         # the shell follows `..` by name and grep by the disk: a folder the two read differently is not a plain one
         if os.path.realpath(os.path.normpath(to)) != here or not os.path.isdir(here) or not os.access(here, os.X_OK):
             return False
-    toks = shlex.split(m['search'])
+    toks = shellread.split_words(m['search'])
     opts, args = grep_options(toks)
     if SECRET_FILE.search(m['search']) or takes_a_secret(toks, SECRET_NAMES):
         return False
@@ -1689,7 +1890,7 @@ def push_skips(cmd, ws, cwd):
     """Whether the line sends this workspace's commits with no pre-push hook, or tells git or the hook of another place."""
     import prepush
     kept, names = set(), lambda words: {w.partition('=')[0] for w in words if '=' in w} & MOVES_PUSH
-    for folder, toks in shellread.placed_within(cmd, str(cwd)):
+    for folder, toks in shellread.placed_within(cmd, str(cwd)) + shellread.placed_if_cd_fails(cmd, str(cwd)):
         # an unknown folder is no repository: only a full path on the command still names one
         folder, start = folder or os.sep, shellread.program_at(toks)
         rest = toks[start:] or ['']
@@ -1715,12 +1916,15 @@ def push_skips(cmd, ws, cwd):
         if hooks_moved:
             return True
         if sends or call[0] == 'push' and moved or hooks_moved is None:
-            ok, here = common.git(folder, *place, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+            # a full path in --git-dir leads there from any folder, also from one that git can't open
+            ok, here = common.git(folder if os.path.isdir(folder) else os.sep, *place, 'rev-parse', '--path-format=absolute', '--git-common-dir')
             if ok and os.path.samefile(here, prepush.common_git_dir(ws)):
                 return True
     return False
 
 
+CD_MAY_FAIL = ('\nA folder this line changes to can\'t be entered now. If the change fails, the shell goes on in the folder it was in, so what follows '
+               'is judged there too. If that is the reason, write `cd <folder> && ...`, or use full paths')
 PIPED_PUSH = ('this push, or the pre-push check run by hand, is piped into another program, and the shell then reports that program\'s exit status, '
               'so a refusal does not stop the line. Redirect the output to a file and read it in a second call, or run `set -o pipefail` first')
 
@@ -1834,6 +2038,8 @@ def answer_of(ws, data, cmd, path, cwd, unreadable, away):
         gated_action,
         ('outside_why', lambda: outside_why(ws, cfg, data, path)),
     ])
+    if why and cmd and guarded(ws, 'cd_may_fail', lambda: shellread.placed_if_cd_fails(cmd, cwd)):
+        why += CD_MAY_FAIL
     if why and mode == 'log':
         common.hook_log(ws, {'hook': 'gate', 'would_block': True, 'tool': tool, 'why': why[:200]})
         return None
