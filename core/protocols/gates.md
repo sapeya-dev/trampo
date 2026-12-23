@@ -27,6 +27,19 @@ does not stop. The code is `scripts/hooks.py` (the gate hook), `scripts/approval
   that matches one of these now (`rm *.md`). A control folder that is a link to a place outside the workspace counts too. A path that isn't there asks nothing. When several would go, each needs a command and a yes of its own,
   so renaming a skill takes a copy and then a removal. Files of the same names in a code repository or outside the
   workspace pass. "Known ways past" below lists what this misses.
+- **A git command that takes a control file off the disk waits for the same yes.** The gate hook asks git what would go, and
+  asks for a yes only when a control file is among it:
+  - `git clean -f`: an untracked one, and with `-x` or `-X` an ignored one;
+  - `git checkout <commit>`, `git switch <commit>` (also with `-b` or `-c`) and `git reset --keep`: one the commit you are on holds and the other
+    lacks; with `-f`, `--discard-changes`, `git reset --hard` or `--merge`, also a new one that is staged and in no commit;
+  - `git restore --source=<commit> <path>` and `git restore -SW <path>`: a tracked or staged one that commit lacks;
+  - `git stash`: a new one that is staged, with `-u` an untracked one, with `-a` an ignored one.
+
+  Everything else passes: `git checkout -b x`, `git checkout -- src/a.py`, `git reset --soft`, `git clean -n`, and any of these in a code
+  repository. So does going to the team's own branch (`git switch main`, `git checkout origin/main`), which brings the version the
+  team agreed. The question is a dry run of `git clean` or a comparison of two commits or of the index with one. It
+  changes nothing, runs no program a repository names, and has 2 seconds for all the git commands of a line. A switch that would take
+  several control files can't be split, so a person runs it.
 - **Outside the workspace, when the team turns it on.** With `outside: ask-first`, a file tool's write outside the
   workspace, the temp folder and the working areas a person declared (`areas` in the machine's config folder) waits
   for a yes. Off by default; setup turns it on when the team's changes pass no review before they take effect.
@@ -374,7 +387,12 @@ stop one that is trying. Known ways past, all confirmed on the system these hook
   shares it, except for the ones marked "no commit", which change nothing that git shares:
   - the workspace folder itself, or one above it, renamed or removed by its name (`mv ../ws ../old`, `rm -rf ../ws`), and
     another checkout of the workspace removed whole (no commit);
-  - `git clean`, and a `git checkout`, `git restore`, `git switch`, `git reset` or `git stash` that removes it;
+  - by git, in a form the check does not read: `git checkout --no-overlay`, `git switch --orphan`, `git stash save`, `pop`, `apply`
+    or `branch`, a branch that is only on origin so far (`git switch x` creates it), `git merge`, `pull`, `rebase`,
+    `cherry-pick`, `revert` or `apply`, an alias, `--git-dir` or `--work-tree`, a commit or a path in a variable, `git clean` with no `-f`
+    where `clean.requireForce` is off, a file an earlier command of the same line makes or stages (`git add slots/x && git stash`), and whatever git has
+    not answered in its 2 seconds. A file that was never committed leaves no commit to refuse, and one a stash took is still in the stash;
+  - going to the team's branch by its name when that branch lacks the file. It stays in the branch you left;
   - `git rm --cached`, which leaves the file on the disk;
   - `find -delete`, `find -exec rm`, `shred -u`, `rsync --delete`, and a removal in a script or another language;
   - a name spelled with braces (`rm {constitution,x}.md`), a variable (`rm "$PWD/slots/x"`, `for f in slots/*; do rm "$f"`),
