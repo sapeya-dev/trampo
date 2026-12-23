@@ -944,6 +944,17 @@ class PublishNamesRepository(test_run.Case):
         self.assertEqual(lines(self.top / 'published'), [])
         self.assertEqual(self.review(), '')
 
+    def test_with_no_publish_program_a_work_area_that_is_no_declared_repository_holds_nothing_back(self):
+        self.two()
+        cfg = self.ws / 'workspace.yaml'
+        cfg.write_text(''.join(l for l in cfg.read_text().splitlines(True) if 'agents/publish.sh' not in l))
+        area(self.ws, 'W-1', 'site\n')
+        self.cmd('publish', 'W-1')
+        said = self.cmd('publish', 'W-1')
+        self.assertIn('names no program, so aaa1111 is not shared: a person shares it', said)
+        self.assertNotIn('not a repository', said)
+        self.assertIn('nothing new', self.cmd('publish', 'W-1'))
+
     def test_with_one_repository_the_program_is_given_the_item_and_the_commit_and_a_bare_id_is_fine(self):
         self.prints('7')
         self.cmd('publish', 'W-1')
