@@ -941,7 +941,6 @@ def flow_problems(name, text):
 
 
 def on_disk(path):
-    """The hash a ledger line gives a file as it is now, or '?' when it is not readable text."""
     try:
         return sha(path.read_text(encoding='utf-8') if os.path.lexists(path) else None)
     except (OSError, UnicodeDecodeError):
@@ -949,8 +948,7 @@ def on_disk(path):
 
 
 def finish_promotions(ws, events):
-    """(paths put in place, refusals) for promotions stopped after their ledger line. The temporary file is the proof: the
-    rename takes it away, so a text a person removed has none."""
+    """(paths put in place, refusals) for promotions stopped before the move that takes their temporary file away."""
     ws, finished, refused = Path(ws), [], []
     lines = {(e.get('path'), sha(str(e.get('text')))): e for e in events if e.get('ev') == 'write' and str(e.get('note')).startswith(PROMOTION)}
     for tmp in sorted(ws.glob('runbooks/*/.*.tmp')):

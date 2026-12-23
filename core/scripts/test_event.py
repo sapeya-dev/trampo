@@ -1440,6 +1440,9 @@ class PromotionHalfway(Case):
     def failed(self):
         with mock.patch.object(Path, 'replace', side_effect=OSError(5, 'Input/output error')):
             self.assertEqual(self.promote()[0], [])
+            promoted, _, refused = self.promote()
+        self.assertEqual((promoted, len(refused)), ([], 1), refused)
+        self.assertIn('could not be moved', refused[0])
 
     def leftovers(self):
         return [p for p in Path(self.ws).rglob('.*.tmp')]

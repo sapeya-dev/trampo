@@ -84,6 +84,7 @@ A flow a card staged is read by the same check before it is promoted, and one th
 | `flows/<flow>.md`, no runbook yet | creates `runbooks/flows/<flow>.md` when it passes the health check |
 | `flows/<flow>.md`, the flow has a runbook | stays staged: a promotion never changes a flow |
 | `systems/<system>.md`, or a flow outside `flows/` (its `status:` is `not-yet-replayed` or `verified` and it has numbered steps) | stays staged; the close names the place to move it to |
+| a file promoted before, whose text is no longer in the runbook, which reads as it did before the promotion | stays staged, nothing is added; the close gives the command that brings it back |
 | another folder or name, a file with no text, front matter that is not closed, a file that is not text, a link | stays staged; the close says why |
 
 The `runbook:` entry is a list, on one line, wrapped or as bullets under it, with commas, semicolons, "and" or line ends between

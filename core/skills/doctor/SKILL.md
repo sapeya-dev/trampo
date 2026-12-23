@@ -33,6 +33,8 @@ sending, run `telemetry.py . off` and read out what it prints. `TELEMETRY.md` at
 
 **Warnings** (a prompt, not a refusal):
 
+- A file named `.<name>.<number>.tmp`: a write was stopped before it finished. A promoted runbook text in it is put in
+  place by the next promotion or card agent tick. If it stays, show a person how it differs from `<name>`; they delete it.
 - A memory file over the team's word cap: split first, compress only with a person's yes.
 - A memory file no index routes to: add its row.
 - `constitution.md` that nothing loads at a session's start, so the team's own rules are not in force: add the line the

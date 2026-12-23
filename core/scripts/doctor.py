@@ -578,10 +578,9 @@ def check(ws, rebuild=False):
         files = walk(ws)[0] if rebuild else files
     files = [f for f in files if f.parent != ws / 'telemetry' / 'events' or f.is_file() and os.access(f, os.R_OK)]
 
-    warns += [f'{shown(f.relative_to(ws).as_posix())} is left from a write that was stopped. A promoted runbook text in it is put in place by the '
-              'next promotion or card agent tick; if it stays, a person compares it with the file it is named for, then deletes it'
+    warns += [f'{shown(f.relative_to(ws).as_posix())} is left from a write that was stopped. The next promotion or card agent tick puts a '
+              'promoted runbook text in place; if the file stays, a person compares it with the file it is named for, then deletes it'
               for f in files if re.fullmatch(r'\..+\.\d+\.tmp', f.name)]
-
     index = ws / 'memory.md'
     if index not in files:
         fails.append('memory.md, the index of the category indexes, is missing')
