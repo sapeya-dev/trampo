@@ -523,10 +523,7 @@ def damage(ws, text):
     return f
 
 
-class ReadyThenCommit(test_run.Case):
-    """An item at Ready for release whose newest shared commit its posted proof does not cover is said, never moved alone."""
-    seed, orders = 199, 8
-
+class AtReady(test_run.Case):
     def setUp(self):
         super().setUp()
         self.top = Path(self.tmp.name)
@@ -559,6 +556,11 @@ class ReadyThenCommit(test_run.Case):
         r = subprocess.run(command, shell=True, capture_output=True, text=True, cwd=self.top)
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout
+
+
+class ReadyThenCommit(AtReady):
+    """An item at Ready for release whose newest shared commit its posted proof does not cover is said, never moved alone."""
+    seed, orders = 199, 8
 
     def test_every_command_says_a_commit_shared_after_the_proof_and_none_moves_the_item(self):
         self.at_ready()
@@ -713,6 +715,175 @@ class ReadyThenCommit(test_run.Case):
         f = self.top / 'draft.md'
         f.write_text(f'title: Item {n}\nneeds: \n\nbody\n')
         return f
+
+
+class ReadyWithoutProof(AtReady):
+    """An item whose proof.md holds a text that was never posted is refused at Ready, with the command that posts it."""
+    WHY = 'the present text of sessions/W-1/proof.md was never posted on the item from this copy of the workspace'
+    PROOF = '**W-1: aaa1111 works**\n'
+
+    def held(self, *ways):
+        """Every way to Ready says why and prints the command."""
+        for args, status in ways or ((('confirm', 'W-1'), 1), (('follow',), 0), (('state', 'W-1'), 0), (('merge', 'W-1'), 1)):
+            with self.subTest(args=args), mock.patch('slot.merge_refusal', return_value='not under test'):
+                said = self.cmd(*args, status=status)
+                self.assertIn(self.WHY, said)
+                self.assertRegex(said, r'`[^`]+ publish W-1` posts it, or says what it still needs')
+        for to in ('Ready', 'Ready for release'):
+            with self.subTest(to):
+                said = self.move(to, status=1)
+                self.assertIn(f'W-1 does not move to {to}: {self.WHY}', said)
+        return said
+
+    def free(self):
+        self.assertNotIn(self.WHY, self.cmd('confirm', 'W-1', status=1))
+        self.move('Ready')
+        self.move('Ready for release')
+        self.assertNotIn(self.WHY, self.cmd('state', 'W-1') + self.cmd('follow'))
+
+    def test_a_held_proof_keeps_the_item_from_ready_until_the_printed_command_posts_it(self):
+        self.move('Coding', 'dispatched')
+        hand(self.ws, 'W-1', 'aaa1111', proof=self.PROOF, final=False)
+        self.cmd('publish', 'W-1')
+        said = self.held((('confirm', 'W-1'), 1))
+        hand(self.ws, 'W-1', proof=self.PROOF)
+        self.assertIn('proof posted', self.typed(said, 'publish W-1'))
+        self.free()
+
+    def test_a_proof_nobody_published_keeps_the_item_from_ready(self):
+        for commit in (None, 'aaa1111'):
+            hand(self.ws, 'W-1', commit, proof=self.PROOF)
+            self.held((('confirm', 'W-1'), 1))
+
+    def test_a_proof_changed_at_ready_for_release_is_said_by_every_command_and_held(self):
+        self.at_ready()
+        hand(self.ws, 'W-1', proof=self.PROOF + 'And the header.\n')
+        self.assertNotIn('To send it back', self.held())
+        self.assertIn('proof posted', self.cmd('publish', 'W-1'))
+        self.free()
+
+    def test_line_ends_blank_lines_and_the_last_line_make_no_new_text(self):
+        self.at_ready()
+        f = self.ws / 'sessions/W-1/proof.md'
+        for text in (self.PROOF, f'{self.PROOF}\n\nStatus: final\n\n', f'{self.PROOF}And more.\nStatus: final\n'):
+            hand(self.ws, 'W-1', proof=text)
+            self.cmd('publish', 'W-1')
+            with self.subTest(text):
+                f.write_bytes(text.replace('\n', '\r\n').encode())
+                self.free()
+
+    def test_a_post_the_tracker_refused_is_no_post(self):
+        hand(self.ws, 'W-1', 'aaa1111', proof=self.PROOF)
+        with mock.patch.object(run, 'slot_rows', return_value=None):
+            self.assertIn('the tracker refused it', self.cmd('publish', 'W-1', status=1))
+        said = self.held((('confirm', 'W-1'), 1))
+        self.assertIn('proof posted', self.typed(said, 'publish W-1'))
+        self.free()
+
+    def test_an_item_with_no_proof_file_goes_on_whatever_else_its_record_holds(self):
+        hand(self.ws, 'W-1', '`aaa1111`')
+        self.free()
+
+    def test_a_proof_that_is_a_link_holds_the_item(self):
+        hand(self.ws, 'W-1', 'aaa1111')
+        os.symlink(self.ws / 'workspace.yaml', self.ws / 'sessions/W-1/proof.md')
+        self.assertIn('sessions/W-1/proof.md is a link', self.move('Ready', status=1))
+
+    def test_an_item_whose_own_files_cannot_be_read_is_held_and_the_others_go_on(self):
+        self.cmd('plan', 'W-1', 'W-2')
+        self.move('Ready')
+        self.write({'op': 'move', 'item': 'W-2', 'to': 'Coding', 'why': 'dispatched'})
+        d = self.ws / 'sessions/W-1'
+        d.mkdir(parents=True, exist_ok=True)
+
+        def as_folder():
+            (d / 'proof.md').mkdir()
+
+        def no_permission():
+            (d / 'proof.md').rmdir()
+            (d / 'proof.md').write_text(self.PROOF)
+            (d / 'proof.md').chmod(0)
+
+        def closed_folder():
+            d.chmod(0o600)
+        for made in (as_folder, *(() if os.geteuid() == 0 else (no_permission, closed_folder))):
+            made()
+            self.reads(d, made.__name__)
+
+    def reads(self, d, how):
+        try:
+            for args, status in ((('state',), 0), (('state', 'W-1'), 0), (('follow',), 0), (('confirm', 'W-1'), 1), (('merge', 'W-1'), 1)):
+                with self.subTest(how, args=args):
+                    if args[0] == 'merge':
+                        with mock.patch.object(run.Run, 'phases', return_value={'W-1': 'Ready for release'}), \
+                                mock.patch.object(run.Run, 'ledger', return_value={'W-1': {'review': 'R-1'}}):
+                            said = self.cmd(*args, status=status)
+                    else:
+                        said = self.cmd(*args, status=status)
+                    self.assertRegex(said, r'sessions/W-1/\S+ (is not a|cannot be|could not be)')
+                    if args == ('state',):
+                        self.assertIn('W-2: Coding', said)
+            with self.subTest(how, args='write'):
+                self.assertIn('sessions/W-1/proof.md ', self.move('Ready for release', status=1))
+        finally:
+            d.chmod(0o700)
+
+    @unittest.skipIf(os.geteuid() == 0, 'root reads every file')
+    def test_a_report_that_cannot_be_read_is_named_by_confirm(self):
+        hand(self.ws, 'W-1', 'aaa1111')
+        for name in ('report.md', 'qa-report.md'):
+            f = self.ws / 'sessions/W-1' / name
+            f.write_text('Commit: aaa1111')
+            f.chmod(0)
+            with self.subTest(name):
+                self.assertIn(f'sessions/W-1/{name} cannot be read', self.cmd('confirm', 'W-1', status=1))
+            f.chmod(0o600)
+
+    def test_a_proof_first_handed_over_with_an_older_commit_is_told_the_step_that_posts_it(self):
+        hand(self.ws, 'W-1', 'aaa1111', proof=self.PROOF)
+        with mock.patch.object(run, 'slot_rows', return_value=None):
+            self.cmd('publish', 'W-1', status=1)
+        hand(self.ws, 'W-1', 'bbb2222')
+        said = self.typed(self.held((('confirm', 'W-1'), 1)), 'publish W-1')
+        self.assertIn('writes the proof anew', said)
+        hand(self.ws, 'W-1', proof=self.PROOF + 'Checked again at bbb2222.\n')
+        self.assertIn('proof posted', self.cmd('publish', 'W-1'))
+        self.free()
+
+    def test_a_post_cut_off_after_the_tracker_took_it_is_held_and_sent_once_more(self):
+        hand(self.ws, 'W-1', 'aaa1111', proof=self.PROOF)
+        real = run.slot_rows
+
+        def cut(ws, slot, verb, *args):
+            rows = real(ws, slot, verb, *args)
+            if verb == 'comment':
+                raise KeyboardInterrupt
+            return rows
+        with mock.patch.object(run, 'slot_rows', cut), self.assertRaises(KeyboardInterrupt):
+            self.cmd('publish', 'W-1')
+        said = self.held((('confirm', 'W-1'), 1))
+        self.assertIn('proof posted', self.typed(said, 'publish W-1'))
+        self.assertEqual([c['text'] for c in self.tracker()['comments']], [self.PROOF] * 2)
+        self.free()
+
+    def test_an_upgrade_in_mid_run_leaves_a_printed_way_on(self):
+        self.move('Ready', 'an older version let it')
+        hand(self.ws, 'W-1', 'aaa1111', proof=self.PROOF, final=False)
+        store = outward.progress(self.ws)[0]
+        store.parent.mkdir(parents=True, exist_ok=True)
+        for record in ({'commit': 'aaa1111', 'review': 'R-W-1'}, {}):
+            store.write_text(json.dumps({'W-1': record}))
+            said = self.held((('confirm', 'W-1'), 1), (('follow',), 0), (('state',), 0))
+        hand(self.ws, 'W-1', proof=self.PROOF)
+        self.typed(said, 'publish W-1')
+        self.free()
+
+    def test_a_proof_an_earlier_version_posted_counts_by_the_digest_it_kept(self):
+        hand(self.ws, 'W-1', proof=self.PROOF, final=False)
+        store = outward.progress(self.ws)[0]
+        store.parent.mkdir(parents=True, exist_ok=True)
+        store.write_text(json.dumps({'W-1': {'proof': outward.digest(self.PROOF)}}))
+        self.free()
 
 
 class PublishNamesRepository(test_run.Case):
