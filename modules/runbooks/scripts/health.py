@@ -11,6 +11,9 @@ import re
 import sys
 from pathlib import Path
 
+if sys.version_info < (3, 12):
+    sys.exit('Trampo needs Python 3.12 or later; this is %d.%d.%d at %s' % (*sys.version_info[:3], sys.executable))
+
 STATUSES = ('not-yet-replayed', 'verified')
 LABELS = ('(observed)', '(traced from code)')
 STAMP = re.compile(r'_Written \d{4}-\d{2}-\d{2} from (?:code|documents) at [\w.-]+@(?:[0-9a-f]{7,64}|\d{4}-\d{2}-\d{2}); '

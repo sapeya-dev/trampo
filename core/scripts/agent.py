@@ -2433,7 +2433,7 @@ def alarm_pass(ws, name, cfg, now, dry):
             if not dry:
                 (Path(ws) / relative).parent.mkdir(parents=True, exist_ok=True)
                 (Path(ws) / relative).write_text(
-                    f'# Alarm: {rid}\n\nAlarm: {rid}\nSystem: {system}\nFired: {stamp(fired)}\nRunbook entry: {entry_name or ''}\nTitle: {shown(row.get('title'), 120)}\nAction recorded:\nFalse alarm:\nCleared:\n\n'
+                    f"# Alarm: {rid}\n\nAlarm: {rid}\nSystem: {system}\nFired: {stamp(fired)}\nRunbook entry: {entry_name or ''}\nTitle: {shown(row.get('title'), 120)}\nAction recorded:\nFalse alarm:\nCleared:\n\n"
                     f"What fired: {shown(row.get('title'), 120)}\n", encoding='utf-8')
             if not (entry or {}).get('action'):
                 say([f'alarm:{rid}:{state[rid]["record"]}:action'], f'alarm {rid} on {system} fired and its runbook entry names no action: a person adds one', state[rid]['record'])
