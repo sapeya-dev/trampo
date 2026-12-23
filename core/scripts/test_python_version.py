@@ -169,11 +169,11 @@ class Patched(unittest.TestCase):
 
 
 class Real(unittest.TestCase):
-    """The same under the older Pythons on this machine. CI installs 3.9 and 3.11 for it."""
+    """The same under the older Pythons on this machine. CI installs 3.10 and 3.11 for it."""
 
     def setUp(self):
-        if not {(3, 9), (3, 11)} <= set(OLD) and os.environ.get('GITHUB_ACTIONS'):
-            self.fail('CI has no Python 3.9 and 3.11 to try')
+        if not {(3, 10), (3, 11)} <= set(OLD) and os.environ.get('GITHUB_ACTIONS'):
+            self.fail('CI has no Python 3.10 and 3.11 to try')
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.ws = testenv.workspace(Path(self.tmp.name) / 'ws', extra='gated_commands:\n  send to client: deliver\\.sh\n')
