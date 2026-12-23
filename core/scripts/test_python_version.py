@@ -130,14 +130,18 @@ class Patched(unittest.TestCase):
 
     def run_as(self, version, *argv, script=CHECK, stdin=''):
         """(what it exits with or None, stdout, stderr) of loading the check as if `argv` was started by that Python."""
-        out, err, code = io.StringIO(), io.StringIO(), None
+        out, err, code, at_exit = io.StringIO(), io.StringIO(), None, []
         with mock.patch.object(sys, 'version_info', version), mock.patch.object(sys, 'argv', list(argv)), \
                 mock.patch.object(sys, 'stdin', io.StringIO(stdin)), mock.patch.object(tempfile, 'tempdir', self.tmp.name), \
+                mock.patch('atexit.register', at_exit.append), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             try:
                 exec(compile(script.read_text(), str(script), 'exec'), {'__name__': script.stem})
+                print(sys.stdin.read(), end='')
             except SystemExit as e:
                 code = e.code
+            for call in at_exit:
+                call()
         return code, out.getvalue(), err.getvalue()
 
     def test_a_script_and_the_push_check_stop_with_the_line(self):
@@ -162,6 +166,16 @@ class Patched(unittest.TestCase):
     def test_a_hook_that_cannot_tell_the_session_says_it_each_time(self):
         for given in ('', '[]', '{}'):
             self.assertIn('systemMessage', self.run_as((3, 9, 6), 'hooks.py', 'touch', stdin=given)[1])
+
+    def test_a_hook_that_loads_says_once_that_no_script_runs_and_keeps_its_input_and_output(self):
+        given = json.dumps({'session_id': 's'})
+        first, again = (self.run_as((3, 11, 0), 'hooks.py', 'touch', stdin=given) for _ in range(2))
+        said = json.loads(first[1])
+        self.assertIn(line_for('3.11.0', sys.executable), said['systemMessage'])
+        self.assertIn("this workspace isn't synced", said['systemMessage'])
+        self.assertNotIn('check nothing', said['systemMessage'])
+        self.assertEqual(said['hookSpecificOutput'], {'hookEventName': 'UserPromptSubmit', 'additionalContext': given})
+        self.assertEqual((first[0], again), (None, (None, given, '')))
 
     def test_a_hook_that_loads_goes_on_and_a_commit_goes_on_with_the_line(self):
         self.assertEqual(self.run_as((3, 11, 0), 'hooks.py', 'gate'), (None, '', ''))
@@ -198,6 +212,22 @@ class Real(unittest.TestCase):
                 else:
                     self.assertEqual(r.returncode, 2, r.stderr)
                     self.assertIn('send to client', r.stderr)
+
+    def test_the_person_is_told_once_and_the_prompt_hook_still_speaks_where_it_loads(self):
+        for key, (path, version) in OLD.items():
+            with self.subTest(python=key):
+                folder = Path(self.tmp.name) / f'tmp{key[1]}'
+                folder.mkdir()
+                given = {'session_id': f's{key[1]}', 'cwd': str(self.ws),
+                         'transcript_path': testenv.transcript(Path(self.tmp.name) / f's{key[1]}.jsonl', ('human', 'carry on'))}
+                first, again = (subprocess.run([path, '-B', str(HERE / 'hooks.py'), 'touch'], input=json.dumps(given), text=True,
+                                               capture_output=True, env={**os.environ, 'TMPDIR': str(folder)}) for _ in range(2))
+                said = json.loads(first.stdout)
+                self.assertIn(line_for(version, '/'), said['systemMessage'])
+                self.assertEqual("this workspace isn't synced" in said['systemMessage'], key >= (3, 11))
+                self.assertEqual('no record is open' in str(said.get('hookSpecificOutput')), key >= (3, 11))
+                self.assertEqual((first.returncode, again.returncode, first.stderr), (0, 0, ''))
+                self.assertNotIn('systemMessage', again.stdout)
 
     def test_an_installed_push_check_refuses_every_push_and_a_commit_goes_through(self):
         for key, (path, version) in OLD.items():
