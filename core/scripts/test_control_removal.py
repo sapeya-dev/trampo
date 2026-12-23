@@ -2,6 +2,7 @@
 """Removing a control file, or moving it away, waits for the same yes as writing it (issue #215)."""
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -132,7 +133,7 @@ class Removals(test_approval.Case):
             return ''.join(pick.choice(of) if ch == mark else ch for ch in text)
         for _ in range(300):
             cmd = ''.join(fill(fill(pick.choice(forms), 'Y', verbs), 'X', names) + pick.choice(('; ', ' && ', ' || ', '\n')) for _ in range(pick.randint(1, 4))) + 'true'
-            with mock.patch.object(hooks, 'removed_controls', lambda *a: set()):
+            with mock.patch.object(hooks, 'removed_controls', lambda *a: ((), ())):
                 before = self.said(cmd)
             if before != 'passed':
                 with self.subTest(cmd):
@@ -160,21 +161,20 @@ class Removals(test_approval.Case):
         for name, cmd in shapes.items():
             with self.subTest(name), mock.patch.object(os, 'scandir', side_effect=os.scandir) as scanned, mock.patch.object(os, 'listdir', side_effect=os.listdir) as listed:
                 began = time.process_time()
-                self.assertEqual(hooks.removed_controls(self.ws, cmd, str(self.ws)), set())
+                self.assertEqual(hooks.removed_controls(self.ws, cmd, str(self.ws)), (set(), []))
                 self.assertLess(time.process_time() - began, 5)
                 self.assertFalse([c for c in scanned.call_args_list + listed.call_args_list if 'many' in str(c)])
 
 
 TAKES = (('git clean -f', 'slots/new'), ('git clean -fd', 'slots/new .claude/skills/new-one/SKILL.md'), ('git clean -xdf', 'slots/new .claude/skills/new-one/SKILL.md slots/x.ign'), ('git clean -fX', 'slots/x.ign'),
          ('git clean -f slots', 'slots/new'), ('git clean -fd .claude', '.claude/skills/new-one/SKILL.md'), ('cd slots && git clean -f', 'slots/new'), ('git -C slots clean --force', 'slots/new'), ("git clean -fd -e '.claude'", 'slots/new'),
-         ('git checkout old', 'slots/tracked agents/feature.yaml'), ('git checkout old --', 'slots/tracked agents/feature.yaml'), ('git checkout -b x old', 'slots/tracked agents/feature.yaml'), ('git checkout -f same', 'slots/staged agents/feature.yaml'),
-         ('git checkout -f main', 'slots/staged agents/feature.yaml'), ('git switch same', 'agents/feature.yaml'), ('git switch -c x same', 'agents/feature.yaml'), ('git switch --detach same', 'agents/feature.yaml'), ('git -C code/.. switch -C x same', 'agents/feature.yaml'),
-         ('git switch --discard-changes same', 'slots/staged agents/feature.yaml'), ('git checkout -', 'agents/feature.yaml'), ('git restore -SW .', 'slots/staged'), ('git restore --source=old slots', 'slots/tracked slots/staged'),
+         ('git checkout -f', 'slots/staged'), ('git checkout -f --', 'slots/staged'), ('git checkout -fb x', 'slots/staged'), ('git checkout -f feature --', 'slots/staged'),
+         ('git switch --discard-changes feature', 'slots/staged'), ('git switch -f -c x feature', 'slots/staged'), ('git -C code/.. switch --force feature', 'slots/staged'), ('git restore -SW .', 'slots/staged'), ('git restore --source=old slots', 'slots/tracked slots/staged'),
          ('git restore -s same .', 'slots/staged agents/feature.yaml'), ('cd slots && git restore -s old .', 'slots/tracked slots/staged'), ('git reset --hard', 'slots/staged'), ('git reset --hard same', 'slots/staged agents/feature.yaml'),
-         ('git reset --hard HEAD~1', 'slots/staged agents/feature.yaml'), ('git reset --keep same', 'agents/feature.yaml'), ('git reset --merge same', 'slots/staged agents/feature.yaml'), ('git stash', 'slots/staged'), ('git stash push -m x', 'slots/staged'), ('git stash -u -k', 'slots/new .claude/skills/new-one/SKILL.md'),
-         ('git stash push -u -- slots', 'slots/staged slots/new'), ('cd src && git stash -u -k', 'slots/new .claude/skills/new-one/SKILL.md'), ('git stash push -a -- slots', 'slots/staged slots/new slots/x.ign'), ("bash -c 'git stash'", 'slots/staged'), ('cd nope; git stash', 'slots/staged'))
-FREE = ('git switch main', 'git checkout main', 'git checkout -b x', 'git switch -c x', 'git switch -c x main', 'git checkout --detach origin/main', 'git checkout -- src/a.py', 'git checkout src/a.py', 'git checkout old -- src/a.py', 'git checkout .', 'git restore src/a.py', 'git restore .',
-        'git restore --staged .', 'git restore -s old', 'git restore --source=old src', 'git restore --source=old --staged slots', 'git reset', 'git reset --soft old', 'git reset old', 'git reset --keep', 'git stash -k', 'git stash list', 'git stash push -m slots -- src', 'git stash -k; git stash pop',
+         ('git reset --hard HEAD~1', 'slots/staged agents/feature.yaml'), ('git reset --merge same', 'slots/staged agents/feature.yaml'), ('git stash', 'slots/staged'), ('git stash push -m x', 'slots/staged'), ('git stash -u -k', 'slots/new .claude/skills/new-one/SKILL.md'),
+         ('git stash push -u -- slots', 'slots/staged slots/new'), ('git stash -- slots', 'slots/staged'), ('git stash -u -- slots', 'slots/staged slots/new'), ('git stash -u -- .', 'slots/staged slots/new .claude/skills/new-one/SKILL.md'), ('cd src && git stash -u -k', 'slots/new .claude/skills/new-one/SKILL.md'), ('git stash push -a -- slots', 'slots/staged slots/new slots/x.ign'), ("bash -c 'git stash'", 'slots/staged'), ('cd nope; git stash', 'slots/staged'))
+FREE = ('git switch main', 'git checkout main', 'git checkout -b x', 'git switch -c x', 'git switch -c x main', 'git checkout --detach origin/main', 'git switch old', 'git checkout old', 'git checkout -', 'git checkout -b x old', 'git switch -C x old', 'git checkout -f src/a.py', 'git checkout -f -- src/a.py', 'git checkout -f old -- src/a.py', 'git checkout -- src/a.py', 'git checkout src/a.py', 'git checkout old -- src/a.py', 'git checkout .', 'git restore src/a.py', 'git restore .',
+        'git restore --staged .', 'git restore -s old', 'git restore --overlay -s old .', 'git restore --source=old src', 'git restore --source=old --staged slots', 'git reset', 'git reset --soft old', 'git reset old', 'git reset --keep', 'git stash -k', 'git stash list', 'git stash -- src', 'git switch -f -c x', 'git stash push -m slots -- src', 'git stash -k; git stash pop',
         'git clean -n', 'git clean -fdn', 'git clean', 'git clean -fd src', 'cd src && git clean -fdx', "git clean -fd -e slots -e .claude", "git clean -fd --exclude=slots --exclude=.claude", 'cd code && git clean -fdx', 'cd code && git stash -u', 'cd code && git switch old', 'git -C code reset --hard old', 'cd code/slots && git clean -fd')
 PLACED = '''git switch -q -c feature; echo '*.ign' > .gitignore; echo code/ >> .gitignore; echo sessions/ >> .gitignore; mkdir -p slots src agents .claude/skills/new-one
 echo a > src/a.py; git add -A . ':!slots' ':!.claude' ':!agents'; git commit -qm old; git branch old
@@ -194,7 +194,7 @@ class TakenByGit(test_approval.Case):
         testenv.sh(self.ws, 'bash', '-ec', PLACED)
 
     def asked(self, cmd, **kw):
-        found = hooks.removed_controls(self.ws, cmd, str(kw.get('cwd') or self.ws))
+        found = hooks.removed_controls(self.ws, cmd, str(kw.get('cwd') or self.ws))[0]
         self.assertEqual(bool(found), 'control file' in (self.bash(cmd, **kw) or ''), cmd)
         return found
 
@@ -214,11 +214,27 @@ class TakenByGit(test_approval.Case):
                 self.assertEqual(self.really_taken(cmd), set(files.split()))
                 self.assertEqual(self.asked(cmd), {approval.control_label(f) for f in files.split()})
 
+    def test_what_git_takes_together_is_left_to_a_person_with_the_files_named(self):
+        self.assertIn('take these control files off the disk together: agents/feature.yaml, slots/staged. A yes covers one, so a person runs this command', self.bash('cd slots; git reset --hard same'))
+        self.assertIn('one command for each', self.bash('rm slots/new agents/feature.yaml'))
+
+    def test_the_questions_share_one_time_and_fetch_nothing(self):
+        asked = []
+        with mock.patch.object(subprocess, 'run', side_effect=lambda *a, run=subprocess.run, **kw: asked.append(kw) or run(*a, **kw)):
+            self.asked('git stash -u; git stash -a')
+        asked = [kw for kw in asked if 'env' in kw][:4]
+        left = [kw['timeout'] for kw in asked]
+        self.assertEqual((left, len(left)), (sorted(left, reverse=True), 4))
+        self.assertLess(left[-1], left[0])
+        self.assertLess(left[0], hooks.TAKES_SECONDS)
+        self.assertEqual({kw['env']['GIT_NO_LAZY_FETCH'] for kw in asked}, {'1'})
+
     def test_everyday_git_work_and_a_code_repository_stay_free(self):
         for cmd in FREE:
             with self.subTest(cmd):
-                # going to the team's branch leaves out only what the team does not have
-                self.assertEqual(self.really_taken(cmd), {'agents/feature.yaml'} if cmd.endswith('main') else set())
+                # what a plain switch leaves behind stays committed in the branch it left
+                left = {'agents/feature.yaml', 'slots/tracked'} if re.fullmatch('git (switch|checkout) [^/]*(old|main|-)|.* origin/main', cmd) else set()
+                self.assertLessEqual(self.really_taken(cmd), left)
                 self.assertEqual(self.asked(cmd), set())
 
     def test_the_yes_for_the_file_opens_it(self):
@@ -235,12 +251,12 @@ class TakenByGit(test_approval.Case):
             self.assertEqual([p.name for p in out.parent.iterdir() if p.name.startswith(('out', 'ran'))], [], cmd)
 
     def test_no_answer_in_time_lets_it_through_and_leaves_the_other_checks_standing(self):
-        many = ''.join(f'git clean -f a{n}; git switch b{n}; ' for n in range(3000))
+        many = ''.join(f'git clean -f a{n}; git reset --hard b{n}; ' for n in range(3000))
         began = time.monotonic()
         self.assertIn('constitution.md is a control file', self.bash(many + 'echo a > constitution.md'))
         self.assertLess(time.monotonic() - began, 5)
         (self.ws / 'constitution.md').write_text('x')
-        for odd in ("git clean -f $'a\\0b'", 'git -C "$X" stash', 'git', 'git restore -s', 'git switch ' + 'a' * 300_000):
+        for odd in ("git clean -f $'a\\0b'", 'git -C "$X" stash', 'git', 'git restore -s', 'git reset --hard ' + 'a' * 300_000):
             with self.subTest(odd[:20]):
                 self.assertEqual(self.asked('rm constitution.md; ' + odd), {'constitution.md'})
         with mock.patch.object(hooks, 'TAKES_SECONDS', 0):

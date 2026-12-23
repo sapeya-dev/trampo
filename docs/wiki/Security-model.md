@@ -79,9 +79,9 @@ unanswered ask is a no.
   does not count. A skill is named as `skills/<name>`.
 - **Removing a control file or moving it away** waits for the same yes as writing it: with `rm`, `rmdir`, `unlink`, `mv`,
   `git rm` or `git mv`, by its name, with the folder that holds it (also as `.` inside it) or by a pattern that matches
-  it. Several need one command and one yes each. The same goes for `git clean`, `git checkout`, `git switch`, `git restore`,
-  `git reset` and `git stash` when git, asked with a dry run or a comparison, says that a control file would go. Going to the
-  team's own branch asks nothing.
+  it. Several need one command and one yes each. The same goes for `git clean -f`, `git reset --hard`,
+  `git restore`, `git stash` and a forced `git checkout` or `git switch` when git, asked with a dry run or a comparison, says that a
+  control file would go. When several would go together, a person runs the command. A plain switch to another branch asks nothing.
 - **Outside the workspace, when the team turns it on.** With `outside: ask-first`, a file tool's write outside the
   workspace, the temp folder and the declared working areas waits for a yes. Off by default.
 - **The team copy.** On git the hooks read the team's rules from `refs/remotes/origin/<branch>`, named in full and
@@ -359,8 +359,10 @@ These are stated in `core/protocols/gates.md` as known ways past the hooks.
   4,096 characters or more and stays long without its `./` and `sub/..`, such a write is refused by the file's name. A file
   one of them imports or links to, other than `constitution.md`, and the other files the runtime loads (`CLAUDE.local.md`,
   `.claude/CLAUDE.md`, `.claude/rules/`) change with no yes: a reviewer reads those.
-- A control file can still be removed without a yes by the git forms the check does not read (`git merge`, `git pull`,
-  `git rebase`, `git stash pop`, `git checkout --no-overlay` and the others in `core/protocols/gates.md`), `git rm --cached`, `find -delete`, `ls slots/* | xargs rm`, a script, a name spelled with braces or a variable, or with the whole
+- A control file can still be removed without a yes by a plain `git switch` or `git checkout` to a commit that lacks it (it stays
+  in the branch that was left), by the git forms the check does not read (`git merge`, `git pull`, `git rebase`, `git reset --keep`,
+  `git stash pop`, `git checkout --no-overlay` and the others in `core/protocols/gates.md`),
+  `git rm --cached`, `find -delete`, `ls slots/* | xargs rm`, a script, a name spelled with braces or a variable, or with the whole
   workspace folder by its name.
   The pre-push check refuses the commit that shares the removal. A file that was never committed has no such backstop, and
   neither have four gaps: the whole workspace

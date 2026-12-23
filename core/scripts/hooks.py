@@ -597,29 +597,27 @@ TAKES_SECONDS = 2.0
 
 
 def git_takes(ws, folder, toks, ends):
-    """(folder, path) of each file this git command would take off the disk, as git answers without changing anything."""
+    """(folder, path) of each file this git command would take off the disk, as git answers without changing any content."""
     words = list(toks[shellread.program_at(toks):])
     name = next(iter(shellread.options(words[1:], shellread.GIT_VALUE_OPTIONS)[1]), '') if words and os.path.basename(words[0]) == 'git' else ''
     if name not in TAKERS or time.monotonic() > ends:
         return []
     at = words.index(name, 1)
-    folder = os.path.join(folder or '', os.path.expanduser(shellread.options(words[1:at], shellread.GIT_VALUE_OPTIONS)[0].get('-C', '')))
-    given = words[at + 1:]
+    folder, given = os.path.join(folder or '', os.path.expanduser(shellread.options(words[1:at], shellread.GIT_VALUE_OPTIONS)[0].get('-C', ''))), words[at + 1:]
     opts, args = shellread.options(given, TAKERS[name])
     has, ref, clean, paths = (lambda *names: not opts.keys().isdisjoint(names)), None, None, []
-    forced = name in ('stash', 'restore') or has('-f', '--force', '--discard-changes', '--hard', '--merge')
-    if name == 'clean' and (forced or has('-i', '--interactive')) and not has('-n', '--dry-run'):
+    if name == 'clean' and has('-f', '--force') and not has('-n', '--dry-run'):
         kept = [*opts.items(), *zip(given, given[1:]), *(word.partition('=')[::2] for word in given)]
         clean, paths = [*(o for o in ('-d', '-x', '-X') if has(o)), *(f'--exclude={value}' for o, value in kept if o in TAKERS[name])], args
-    elif name == 'stash' and args[:1] in ([], ['push']):
-        ref, paths = None if has('-k', '--keep-index') else 'HEAD', args[1:]
+    elif name == 'stash' and (not given or given[0] == 'push' or given[0].startswith('-')):
+        ref, paths = None if has('-k', '--keep-index') else 'HEAD', args[given[:1] == ['push']:]
         clean = ['-d', '-x'] if has('-a', '--all') else ['-d'] if has('-u', '--include-untracked') else None
     elif name == 'restore' and args and not has('--overlay') and (has('-W', '--worktree') or not has('-S', '--staged')):
         ref, paths = opts.get('-s') or opts.get('--source') or ('HEAD' if has('-S', '--staged') else None), args
-    elif name == 'reset' and has('--hard', '--keep', '--merge'):
+    elif name == 'reset' and has('--hard', '--merge'):
         ref = (args or ['HEAD'])[0]
-    elif name in ('checkout', 'switch') and len(args) == 1 and '--' not in given[:-1]:
-        ref = '@{-1}' if args[0] == '-' else args[0] if forced or args[0].removeprefix('origin/') != common.branch_of(ws) else None
+    elif name in ('checkout', 'switch') and has('-f', '--force', '--discard-changes') and '--' not in given[:-1] and len(args) < 2 and not any(os.path.lexists(os.path.join(folder, a)) for a in args) and (args or name == 'checkout'):
+        ref = 'HEAD'
 
     def answer(*question):
         # a missing object is not fetched: the repository's own config names the program that would fetch it
@@ -627,27 +625,27 @@ def git_takes(ws, folder, toks, ends):
                               timeout=max(0.001, ends - time.monotonic()), env={**os.environ, 'LC_ALL': 'C', 'GIT_NO_LAZY_FETCH': '1'})
         return os.fsdecode(said.stdout) if said.returncode == 0 else ''
     try:
-        real = Path(os.path.realpath(folder)) if os.path.isabs(folder) and os.path.isdir(folder) and (ref or clean is not None) else Path()
+        real = Path(os.path.realpath(folder))
         top = next((str(p) for p in (real, *real.parents) if os.path.lexists(p / '.git')), None)
-        if top not in approval.checkouts(str(ws)):
+        if not (ref or clean is not None) or not os.path.isabs(folder) or not os.path.isdir(folder) or top not in approval.checkouts(str(ws)):
             return []
         # a stash with no path takes the whole repository, from any folder of it
         folder = folder if paths or name == 'clean' else top
         found = [(folder, line[13:]) for line in answer('clean', '-n', *clean).splitlines() if line.startswith('Would remove ')] if clean is not None else []
         # a word that starts with a dash would be an option to git, and one of those writes a file
         if ref and ref[0] != '-':
-            trees = ('diff-index', '--cached', ref + '^{commit}') if forced else ('diff-tree', '-r', ref + '^{commit}', 'HEAD')
-            found += [(top, line) for line in answer(*trees[:2], '--diff-filter=A', '--name-only', '-z', *trees[2:]).split('\0') if line]
+            found += [(top, line) for line in answer('diff-index', '--cached', '--diff-filter=A', '--name-only', '-z', ref + '^{commit}').split('\0') if line]
         return [(where, glob.escape(path)) for where, path in found]
     except (OSError, ValueError, subprocess.SubprocessError):
         return []
 
 
 def removed_controls(ws, cmd, cwd):
-    """The labels of the control files the command removes or moves away: by name, with their folder or by a pattern."""
+    """The labels of the control files the command removes or moves away, by name, with their folder or by a pattern, and the paths git takes."""
     placed, ends = [found for read in (shellread.placed_within, shellread.placed_if_cd_fails) for found in read(cmd, cwd)], time.monotonic() + TAKES_SECONDS
-    paths = dict.fromkeys(found for folder, toks in placed for found in (*removals(folder, toks), *git_takes(ws, folder, toks, ends)) if found[1])
-    reached, real, labels = controls_in(ws) if paths else None, functools.lru_cache(maxsize=None)(os.path.realpath), set()
+    by_git = dict.fromkeys(found for folder, toks in placed for found in git_takes(ws, folder, toks, ends))
+    paths = {**by_git, **dict.fromkeys(found for folder, toks in placed for found in removals(folder, toks) if found[1])}
+    reached, real, labels, taken = controls_in(ws) if paths else None, functools.lru_cache(maxsize=None)(os.path.realpath), set(), set()
     for folder, path in paths:
         head, rest = re.match(r'(?s)((?:[^*?\[]*/)?(?:\.\.\Z)?)(.*)', os.path.expanduser(path).rstrip('/')).groups()
         head = os.path.join(os.path.normpath(folder) if folder else '', head)
@@ -657,7 +655,8 @@ def removed_controls(ws, cmd, cwd):
             for part in os.path.normpath(rest).split('/'):
                 found = [f for at, _ in found for f in reached(at, part)]
             labels.update(*(gone for _, gone in found))
-    return labels
+            taken.update(os.path.relpath(real(at), real(ws)) for at, gone in found if gone and (folder, path) in by_git)
+    return labels, sorted(taken)
 
 
 def written_controls(ws, cmd, cwd=None):
@@ -667,7 +666,7 @@ def written_controls(ws, cmd, cwd=None):
     stayed = instruction_writes(ws, cmd, cwd or ws, shellread.placed_if_cd_fails)
     if any(UNPLACED in labels for labels in instructions + stayed):
         return set(), UNPLACED
-    removed = guarded(ws, 'removed_controls', lambda: removed_controls(ws, cmd, str(cwd or ws))) or ()
+    removed, taken = guarded(ws, 'removed_controls', lambda: removed_controls(ws, cmd, str(cwd or ws))) or ((), ())
     cmd = shellread.write_texts(cmd)
     labels = {l for l, pat in control_patterns(ws) if shellread.shell_write(cmd, [pat], raw=True)}.union(*instructions, *stayed, removed)
     for path in shellread.written_among(cmd, {m.group(0) for m in SKILL_PATH.finditer(cmd)}, SKILLS):
@@ -676,6 +675,8 @@ def written_controls(ws, cmd, cwd=None):
         label = approval.control_label(path)
         if label:
             labels.add(label)
+    if taken and len(removed) > 1:
+        return labels, f'git would take these control files off the disk together: {shown(", ".join(taken), 600)}. A yes covers one, so a person runs this command'
     if len(labels) > 1 and labels not in instructions:
         return labels, (f'this command changes more than one control file ({", ".join(sorted(labels))}). Each changes on its '
                         'own yes: one command for each')
