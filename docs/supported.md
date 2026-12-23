@@ -20,7 +20,7 @@ nothing is added for them, and only its security is reviewed.
 
 | Hook | What it does under an older Python |
 | --- | --- |
-| The session hooks, the gate among them | Under 3.11 they still load and the gates work as before, but no script runs, so the workspace isn't synced. Under 3.10 and older they can't load: every call goes through unchecked. In both cases the person is told so once a session, at their first prompt |
+| The session hooks, the gate among them | Under 3.11 they still load and the gates work as before, but no script runs, so the workspace isn't synced: where a sync would start, the session start says so instead. Under 3.10 and older they can't load: every call goes through unchecked, and the person is told so once a session, at their first prompt |
 | git's pre-push hook | Refuses every push with the line. It keeps the Python it was installed with, so after an upgrade start a session with 3.12 or later first on `PATH`, or run `prepush.py install <workspace>` with it |
 | git's prepare-commit-msg hook | Prints the line and lets the commit go on |
 

@@ -18,7 +18,9 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import testenv  # noqa: E402
+import hooks  # noqa: E402
 import prepush  # noqa: E402
+import python_version  # noqa: E402
 
 PLUGIN = HERE.parent.parent
 CHECK = HERE / 'python_version.py'
@@ -130,18 +132,14 @@ class Patched(unittest.TestCase):
 
     def run_as(self, version, *argv, script=CHECK, stdin=''):
         """(what it exits with or None, stdout, stderr) of loading the check as if `argv` was started by that Python."""
-        out, err, code, at_exit = io.StringIO(), io.StringIO(), None, []
+        out, err, code = io.StringIO(), io.StringIO(), None
         with mock.patch.object(sys, 'version_info', version), mock.patch.object(sys, 'argv', list(argv)), \
                 mock.patch.object(sys, 'stdin', io.StringIO(stdin)), mock.patch.object(tempfile, 'tempdir', self.tmp.name), \
-                mock.patch('atexit.register', at_exit.append), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             try:
                 exec(compile(script.read_text(), str(script), 'exec'), {'__name__': script.stem})
-                print(sys.stdin.read(), end='')
             except SystemExit as e:
                 code = e.code
-            for call in at_exit:
-                call()
         return code, out.getvalue(), err.getvalue()
 
     def test_a_script_and_the_push_check_stop_with_the_line(self):
@@ -167,19 +165,35 @@ class Patched(unittest.TestCase):
         for given in ('', '[]', '{}'):
             self.assertIn('systemMessage', self.run_as((3, 9, 6), 'hooks.py', 'touch', stdin=given)[1])
 
-    def test_a_hook_that_loads_says_once_that_no_script_runs_and_keeps_its_input_and_output(self):
-        given = json.dumps({'session_id': 's'})
-        first, again = (self.run_as((3, 11, 0), 'hooks.py', 'touch', stdin=given) for _ in range(2))
-        said = json.loads(first[1])
-        self.assertIn(line_for('3.11.0', sys.executable), said['systemMessage'])
-        self.assertIn("this workspace isn't synced", said['systemMessage'])
-        self.assertNotIn('check nothing', said['systemMessage'])
-        self.assertEqual(said['hookSpecificOutput'], {'hookEventName': 'UserPromptSubmit', 'additionalContext': given})
-        self.assertEqual((first[0], again), (None, (None, given, '')))
-
     def test_a_hook_that_loads_goes_on_and_a_commit_goes_on_with_the_line(self):
         self.assertEqual(self.run_as((3, 11, 0), 'hooks.py', 'gate'), (None, '', ''))
         self.assertEqual(self.run_as((3, 9, 6), '.git/hooks/prepare-commit-msg'), (None, '', line_for('3.9.6', sys.executable) + '\n'))
+
+
+class SessionStart(unittest.TestCase):
+    def start(self, version, extra='', **data):
+        """(what the start step says, the commands it started) under that Python."""
+        ran, line = [], line_for('.'.join(map(str, version)), '/bin/python3')
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = testenv.workspace(Path(tmp) / 'ws', extra=extra)
+            with mock.patch.object(sys, 'version_info', version), mock.patch.object(python_version, 'LINE', line), \
+                    mock.patch.object(hooks, 'detach', lambda argv, log: ran.append(argv)):
+                return (hooks.start({'session_id': 's', 'cwd': str(ws), **data}) or {}).get('say', ''), ran
+
+    def test_an_older_python_starts_no_sync_and_says_so(self):
+        said, ran = self.start((3, 11, 9))
+        self.assertEqual(ran, [])
+        for part in (line_for('3.11.9', '/bin/python3'), 'the gates still work', 'no script runs', "this workspace isn't synced", 'Tell the person.'):
+            self.assertEqual(said.count(part), 1, said)
+
+    def test_a_supported_python_syncs_and_says_nothing(self):
+        said, ran = self.start((3, 12, 0))
+        self.assertEqual((said, len(ran)), ('', 1))
+
+    def test_nothing_is_said_where_no_sync_is_skipped(self):
+        for how in ({'extra': 'hooks:\n  session-sync: off\n'}, {'permission_mode': 'bypassPermissions'}):
+            with self.subTest(how=how):
+                self.assertEqual(self.start((3, 11, 9), **how), ('', []))
 
 
 class Real(unittest.TestCase):
@@ -213,21 +227,14 @@ class Real(unittest.TestCase):
                     self.assertEqual(r.returncode, 2, r.stderr)
                     self.assertIn('send to client', r.stderr)
 
-    def test_the_person_is_told_once_and_the_prompt_hook_still_speaks_where_it_loads(self):
+    def test_the_session_start_says_that_the_workspace_is_not_synced_where_the_hooks_load(self):
         for key, (path, version) in OLD.items():
             with self.subTest(python=key):
-                folder = Path(self.tmp.name) / f'tmp{key[1]}'
-                folder.mkdir()
-                given = {'session_id': f's{key[1]}', 'cwd': str(self.ws),
-                         'transcript_path': testenv.transcript(Path(self.tmp.name) / f's{key[1]}.jsonl', ('human', 'carry on'))}
-                first, again = (subprocess.run([path, '-B', str(HERE / 'hooks.py'), 'touch'], input=json.dumps(given), text=True,
-                                               capture_output=True, env={**os.environ, 'TMPDIR': str(folder)}) for _ in range(2))
-                said = json.loads(first.stdout)
-                self.assertIn(line_for(version, '/'), said['systemMessage'])
-                self.assertEqual("this workspace isn't synced" in said['systemMessage'], key >= (3, 11))
-                self.assertEqual('no record is open' in str(said.get('hookSpecificOutput')), key >= (3, 11))
-                self.assertEqual((first.returncode, again.returncode, first.stderr), (0, 0, ''))
-                self.assertNotIn('systemMessage', again.stdout)
+                r = subprocess.run([path, '-B', str(HERE / 'hooks.py'), 'start'], input=json.dumps({'session_id': 's', 'cwd': str(self.ws)}),
+                                   capture_output=True, text=True)
+                self.assertEqual((r.returncode, r.stderr), (0, ''))
+                self.assertEqual("this workspace isn't synced" in r.stdout and line_for(version, '/') in r.stdout, key >= (3, 11))
+                self.assertFalse((self.ws / '.git/trampo-session-sync.log').exists())
 
     def test_an_installed_push_check_refuses_every_push_and_a_commit_goes_through(self):
         for key, (path, version) in OLD.items():

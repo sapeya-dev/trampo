@@ -8,24 +8,18 @@ LINE = 'Trampo needs Python 3.12 or later; this is %d.%d.%d at %s' % (*sys.versi
 HOOKS_LOAD = (3, 11)
 
 
-def tell_once(ending):
-    """At a typed prompt, since a resumed session fires no start hook. What the hook itself prints goes out in the same JSON."""
-    import atexit
+def tell_once():
+    """At a typed prompt, since a resumed session fires no start hook and the gates are off in that one too."""
     import hashlib
-    import io
     import tempfile
     try:
-        given = sys.stdin.read()
-        sys.stdin = io.StringIO(given)
-        session = hashlib.sha256(json.loads(given)['session_id'].encode()).hexdigest()[:16]
+        session = hashlib.sha256(json.load(sys.stdin)['session_id'].encode()).hexdigest()[:16]
         open(os.path.join(tempfile.gettempdir(), 'trampo-python-' + session), 'x').close()
     except FileExistsError:
         return
     except Exception:
         pass
-    out, sys.stdout = sys.stdout, io.StringIO()
-    atexit.register(lambda held=sys.stdout: print(json.dumps({'systemMessage': LINE + ending, 'hookSpecificOutput': {
-        'hookEventName': 'UserPromptSubmit', 'additionalContext': held.getvalue()}}), file=out, flush=True))
+    print(json.dumps({'systemMessage': LINE + '. Until that is fixed the hooks check nothing: no gate asks, no secret file is guarded.'}))
 
 
 if sys.version_info < (3, 12):
@@ -34,10 +28,7 @@ if sys.version_info < (3, 12):
         print(LINE, file=sys.stderr)
     elif started != 'hooks.py':
         sys.exit(LINE)
-    else:
-        loads = sys.version_info >= HOOKS_LOAD
+    elif sys.version_info < HOOKS_LOAD:
         if sys.argv[1:2] == ['touch']:
-            tell_once(". The gates still work, but until that is fixed no script runs and this workspace isn't synced." if loads else
-                      '. Until that is fixed the hooks check nothing: no gate asks, no secret file is guarded.')
-        if not loads:
-            sys.exit(0)
+            tell_once()
+        sys.exit(0)
