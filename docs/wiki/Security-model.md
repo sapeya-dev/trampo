@@ -181,12 +181,21 @@ A standing grant is a written entry in `memory/shared/grants.md` that opens a ga
   still runs after the installed one.
 - The installed hooks start Python isolated and in UTF-8: `PYTHONPATH`, `PYTHONHOME` and modules in the current folder have
   no say in them. A hook installed by an earlier version is replaced at the next session start.
-- Before it runs a chained hook, the pre-push hook sets `TRAMPO_PASS_PRE_PUSH`. A pre-push hook that finds it set does the
-  whole check and runs no chained hook, so nothing calls itself without end. Setting it by hand skips the chained hooks, and
-  the check only where a machine-wide hook runs first and closes the input of ours (issue #254). A chained hook may call back from a folder that is in no repository: the push is then judged as
-  the workspace's own. One that closed its input hands over no refs, so that second run has nothing to judge. Git itself
-  always hands them over, and the first run judged them. With the terminal as input the check refuses the push, marked or
-  not. An empty input reads as a push of nothing, also when a hook before ours has read the refs (issue #254).
+- Before it runs a chained hook, the pre-push hook sets `TRAMPO_PASS_PRE_PUSH`. A pre-push hook that finds it set does
+  the whole check and runs no chained hook, so nothing calls itself without end. Setting it by hand skips the chained
+  hooks, and the check only where another hook runs first and closes the input of ours. A chained hook may call back
+  from a folder that is in no repository: the push is then judged as the workspace's own. One that closed its input
+  hands over no refs, so that second run has nothing to judge: git handed them to the first run, which judged them. With
+  the terminal as input the check refuses the push, marked or not, and so it does with a closed input and no mark.
+- An empty input, or a closed one with the mark set, reads as a push of nothing, and the push goes on. That is a gap
+  where git runs another hook first, such as a machine-wide one set after the install, and that hook keeps the refs to
+  itself: the push goes unchecked. The check then says on the terminal that it judged nothing, which hook runs first,
+  and what puts the check first: a command to paste (`prepush.py install <workspace>`; a session start does the same,
+  and a repository that sets its own `core.hooksPath` unsets it first), or to push without the `core.hooksPath` setting
+  given to that one push. It says so too when that hook passes its input on and nothing is new, since the two look the
+  same. When the check runs first it says nothing, and when git can't tell which hook it runs, or takes over 5 seconds,
+  it says nothing either (issue #254). It is silent too for a push from a linked worktree whose own or relative
+  `core.hooksPath` runs another hook, since it asks git from the workspace's folder.
 - A push is the workspace's own when git's answer says so or when the hook runs in the workspace's top folder. So a push
   told of a copy of the git folder is checked from there too. From a linked worktree or any other folder it is not.
 - Where the machine's git config names one hooks folder for every repository, that folder is left as it is. The
