@@ -79,7 +79,9 @@ unanswered ask is a no.
   does not count. A skill is named as `skills/<name>`.
 - **Removing a control file or moving it away** waits for the same yes as writing it: with `rm`, `rmdir`, `unlink`, `mv`,
   `git rm` or `git mv`, by its name, with the folder that holds it (also as `.` inside it) or by a pattern that matches
-  it. Several need one command and one yes each.
+  it. Several need one command and one yes each. The same goes for `git clean -f`, `git reset --hard`,
+  `git restore`, `git stash` and a forced `git checkout` or `git switch` when git, asked with a dry run or a comparison, says that a
+  control file would go. When several would go together, a person runs the command. A plain switch to another branch asks nothing.
 - **Outside the workspace, when the team turns it on.** With `outside: ask-first`, a file tool's write outside the
   workspace, the temp folder and the declared working areas waits for a yes. Off by default.
 - **The team copy.** On git the hooks read the team's rules from `refs/remotes/origin/<branch>`, named in full and
@@ -183,7 +185,13 @@ A standing grant is a written entry in `memory/shared/grants.md` that opens a ga
 - The install writes `pre-push` and `prepare-commit-msg`. A hook already there is renamed to `<name>.next` and
   still runs after the installed one.
 - The installed hooks start Python isolated and in UTF-8: `PYTHONPATH`, `PYTHONHOME` and modules in the current folder have
-  no say in them. A hook installed by an earlier version is replaced at the next session start.
+  no say in them.
+- Each session start installs its own version's hooks, also over those of a newer one. When the pre-push check in place was
+  another install's, the step says so in one line for the person: the version and folder that were there, those that are
+  there now, and how to put the other one back. It says when that folder is gone or its version can't be read. The same
+  folder and a first install say nothing. Versions up to 0.13.0 replace it in silence, so while two installs stand side by
+  side, start every session with the one you mean to keep.
+- A refusal of the pre-push check names the version and the folder of the check that refused.
 - Before it runs a chained hook, the pre-push hook sets `TRAMPO_PASS_PRE_PUSH`. A pre-push hook that finds it set does
   the whole check and runs no chained hook, so nothing calls itself without end. Setting it by hand skips the chained
   hooks, and the check only where another hook runs first and closes the input of ours. A chained hook may call back
@@ -223,8 +231,12 @@ A standing grant is a written entry in `memory/shared/grants.md` that opens a ga
   in the start folder and in every folder the change may lead to, whether or not the shell is still there. A recursive
   search after a change to a folder the text does not tell (`cd "$X"`, `cd $(...)`, a first `cd -`) is refused, and so is a
   search on a line with more than 16 folders or 1000 commands to judge. A refusal is lifted for one shape only, matched
-  whole: one `grep`, `egrep` or `fgrep` with literal words, after nothing or after `cd <existing folder> &&`, then nothing
-  or `head`, `tail`, `wc`, `sort` or `uniq`, with no redirect but `2>/dev/null` and `2>&1`. After the `cd`, it runs when no
+  whole: one `grep`, `egrep` or `fgrep` with literal words, after nothing, after `cd <existing folder> &&` or after
+  `cd "$(git rev-parse --show-toplevel)" &&` spelled exactly so, then nothing
+  or `head`, `tail`, `wc`, `sort` or `uniq`, with no redirect but `2>/dev/null` and `2>&1`. For the second `cd` the check
+  asks git itself for the top folder, waits at most 2 seconds, and never runs text from the line; with no answer, as
+  outside a repository, the search stays refused. One pair of brackets around the whole line, `(cd <folder> && <search>)`,
+  changes nothing: it is judged as the line inside. After the `cd`, it runs when no
   secret file is under what it reads, `node_modules` and `.git` included, whatever the start folder holds. With
   `--include=<pattern>` it runs beside secret files when no pattern takes the name of one: a pattern is a literal name, or
   `*` and a literal ending. Only `-r` recurses there, since `-R` and the macOS `-S` follow links. A Grep glob is refused when it names a `.env` or settings file
@@ -272,14 +284,23 @@ A standing grant is a written entry in `memory/shared/grants.md` that opens a ga
   - a folder the line itself makes, replaces or fills before the `cd` (`rm -rf b; ln -s ../c b; cd b && grep -rn x .`),
     judged as it stands before the run;
   - `--include` and its pattern as two words with no folder named: `grep -rn --include '*' x`;
-  - `rg` without `--hidden` over a worker's settings file, and `cat settings.json`, in a folder the text does not tell.
+  - `rg` without `--hidden` over a worker's settings file, and `cat settings.json`, in a folder the text does not tell;
+  - a program other than grep or rg given a link to a secret file: `cat <a link to it>`;
+  - a program that reads a whole folder: `tar cf - .`;
+  - files another program finds and hands on: `find . -exec cat {} +`;
+  - a `cd` inside a program given to a shell with its options in one word: `bash -lc "cd ../c; grep -rn x ."`;
+  - `grep x .` without `-r`, where the shell's `grep` is set to search folders by default;
+  - a search in a group with no `cd`, or in one a redirect follows: `(grep -rn x .)`, `(cd ../c && grep -rn x .) 2>/dev/null`;
+  - a `git` replaced, or a `GIT_DIR` or `GIT_WORK_TREE` set, only in the shell's own start files, which moves the top
+    folder for the shell and not for the check.
 - A false refusal the check keeps: text that only names a secret file, such as a grep pattern for the runtime's
   settings file or a script that mentions it, is refused as a read, since the check cannot tell that text from a real
   read. The way around: search with the Grep tool, give the pattern after `-e` in quotes or in a pattern file, and
   write a script that names the file with the file tool.
-- False refusals the check keeps around folders: a search in a clean folder after `cd <folder>;`, two `cd`s or a group,
-  when the start folder holds a secret file; a search after a subshell that visited one; and a search in a folder the text
-  does not tell. The way around: `cd <folder> && grep -rn x .` alone on the line, or the folder as grep's argument.
+- False refusals the check keeps around folders: a search in a clean folder after `cd <folder>;`, two `cd`s or a group
+  other than `(cd <folder> && <search>)`, when the start folder holds a secret file; a search after a subshell that visited one; and a search in a folder the text
+  does not tell, such as one held in a variable (`cd "$REPO"`, `for d in a b; do (cd $d && ...); done`). The way
+  around: `cd <folder> && grep -rn x .` alone on the line with the folder written out, or the folder as grep's argument.
 - `mask.py` counts only as the last stage of the pipe that prints: a `{ }` group in front of it, or a stage after it, is
   judged as if it were not there.
 - Another runtime that only reads `AGENTS.md` gets the rules as text and none of the hooks, and the team's own rules only
@@ -344,10 +365,13 @@ These are stated in `core/protocols/gates.md` as known ways past the hooks.
   4,096 characters or more and stays long without its `./` and `sub/..`, such a write is refused by the file's name. A file
   one of them imports or links to, other than `constitution.md`, and the other files the runtime loads (`CLAUDE.local.md`,
   `.claude/CLAUDE.md`, `.claude/rules/`) change with no yes: a reviewer reads those.
-- A control file can still be removed without a yes by `git clean`, a `git checkout` or `git restore` that removes it,
+- A control file can still be removed without a yes by a plain `git switch` or `git checkout` to a commit that lacks it (it stays
+  in the branch that was left), by the git forms the check does not read (`git merge`, `git pull`, `git rebase`, `git reset --keep`,
+  `git stash pop`, `git checkout --no-overlay` and the others in `core/protocols/gates.md`),
   `git rm --cached`, `find -delete`, `ls slots/* | xargs rm`, a script, a name spelled with braces or a variable, or with the whole
   workspace folder by its name.
-  The pre-push check refuses the commit that shares the removal. Four gaps have no such backstop: the whole workspace
+  The pre-push check refuses the commit that shares the removal. A file that was never committed has no such backstop, and
+  neither have four gaps: the whole workspace
   folder by its name, a control file by the real path of a linked folder outside the workspace, the hooks' own memory in
   the machine's config folder, and a damaged file under `.trampo/state/`.
 - A hook that times out or throws lets the call through. Every hook lets the call through when it cannot tell.

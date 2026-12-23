@@ -21,6 +21,7 @@
   agent.py --ws W resume NAME
   agent.py --ws W last NAME       the one word the last tick left
   agent.py --ws W questions NAME  each question still open, with the paths and ids it rests on (its research), then its last 20 notices in full
+                                  and what it holds until people hours start
 
 agents/NAME.yaml:
   kind: card | monitor | release | review, or a kind an installed part declares (`declared`), such as findings
@@ -301,7 +302,7 @@ def share_promoted(ws, name, now, also):
     if ours:
         left = event.unshared_promotions(ws)[0]
         held.update({rel: 'it could not be committed, and the next tick tries again' for rel in ours if rel in left})
-    return said + [f'{rel}: promoted and not shared, as {why}' for rel, why in held.items()]
+    return said + event.tell_missing(ws) + [f'{rel}: promoted and not shared, as {why}' for rel, why in held.items()]
 
 
 def stamp(now):
@@ -1089,31 +1090,48 @@ def hold(ws, name, text, research=''):
 
 
 def release_held(ws, name, now):
-    """What was held outside people hours goes out as one notice when they start; it stays held when the notice does not go."""
-    held = load(ws, name, 'held')
+    """What was held outside people hours goes out as one notice when they start, and each is kept in full for `questions`. It
+    stays held when the ask slot fails; with no ask slot the record is all there is. One try an hour, of no more than that
+    record holds: a slot can post and then fail, and a person needs time to read one lot before the next pushes it out."""
+    held, told = load(ws, name, 'held'), load(ws, name, 'told')
     if not held or not hours.open_now(ws, 'people_hours', now):
         return
-    heads = '; '.join(shown(h['text'], 80) for h in held.values())
-    if not notify(ws, name, f'{len(held)} held outside people hours: {heads}', '; '.join(h['research'] for h in held.values() if h['research']),
-                  urgent=True, now=now):
+    last = told.get('held-sent')
+    if isinstance(last, (int, float)) and 0 <= now - last < 3600:
         return
-    mark(ws, name, 'held', '{}')
+    mark(ws, name, 'told', json.dumps({**told, 'held-sent': now}))
+    lot = dict(list(held.items())[:NOTICES_KEPT])
+    left = f' and {len(held) - len(lot)} still held' if len(held) > len(lot) else ''
+    heads = '; '.join(shown(h['text'], 80) for h in lot.values())
+    went = post(ws, name, f'{name}: {len(lot)} held outside people hours{left}, "questions {name}" shows each: {heads}')
+    if went or not (Path(ws) / 'slots' / 'ask').is_file():
+        for h in lot.values():
+            keep_notice(ws, name, h['text'], h['research'])
+        mark(ws, name, 'held', json.dumps({k: h for k, h in load(ws, name, 'held').items() if k not in lot}))
+
+
+def keep_notice(ws, name, text, research):
+    """The full text as sent, in the record `questions` prints."""
+    full, held = shown(f'{name}: {text}', RECORD_CHARS), load(ws, name, 'notices')
+    seq = max((int(k) for k in held), default=0) + 1
+    kept = dict(list(held.items())[-(NOTICES_KEPT - 1):])
+    mark(ws, name, 'notices', json.dumps({**kept, f'{seq:08d}': {'text': full, 'research': shown(research, RECORD_CHARS)}}))
+    return full
 
 
 def notify(ws, name, text, research='', urgent=False, now=None):
-    """The one way anything here tells the team, as one line naming the sender. A notice says which thing, its state and one
-    line of why: it reaches a channel more people read than the item, so no body, comment, reply or payload goes in, and the
+    """How anything here tells the team, as one line naming the sender; only `release_held` sends besides it, what was held.
+    A notice says which thing, its state and one line of why: it reaches a channel more people read than the item, so no body, comment, reply or payload goes in, and the
     line and its cap bound whatever a caller lets slip. A file path, hash or state key in it goes out as its kind in words:
     the full text and its `research` stay in the record `questions` prints."""
     if not urgent and not hours.open_now(ws, 'people_hours', now):
         hold(ws, name, text, research)
         return True
-    full = shown(f'{name}: {text}', RECORD_CHARS)
-    held = load(ws, name, 'notices')
-    seq = max((int(k) for k in held), default=0) + 1
-    kept = dict(list(held.items())[-(NOTICES_KEPT - 1):])
-    mark(ws, name, 'notices', json.dumps({**kept, f'{seq:08d}': {'text': full, 'research': shown(research, RECORD_CHARS)}}))
-    note = mark(ws, name, 'note', shown(masked(full), NOTICE_CHARS) + '\n')
+    return post(ws, name, keep_notice(ws, name, text, research))
+
+
+def post(ws, name, text):
+    note = mark(ws, name, 'note', shown(masked(text), NOTICE_CHARS) + '\n')
     return slot_rows(ws, 'ask', 'notify', str(note)) is not None
 
 
@@ -2415,7 +2433,7 @@ def alarm_pass(ws, name, cfg, now, dry):
             if not dry:
                 (Path(ws) / relative).parent.mkdir(parents=True, exist_ok=True)
                 (Path(ws) / relative).write_text(
-                    f'# Alarm: {rid}\n\nAlarm: {rid}\nSystem: {system}\nFired: {stamp(fired)}\nRunbook entry: {entry_name or ''}\nTitle: {shown(row.get('title'), 120)}\nAction recorded:\nFalse alarm:\nCleared:\n\n'
+                    f"# Alarm: {rid}\n\nAlarm: {rid}\nSystem: {system}\nFired: {stamp(fired)}\nRunbook entry: {entry_name or ''}\nTitle: {shown(row.get('title'), 120)}\nAction recorded:\nFalse alarm:\nCleared:\n\n"
                     f"What fired: {shown(row.get('title'), 120)}\n", encoding='utf-8')
             if not (entry or {}).get('action'):
                 say([f'alarm:{rid}:{state[rid]["record"]}:action'], f'alarm {rid} on {system} fired and its runbook entry names no action: a person adds one', state[rid]['record'])
@@ -2641,7 +2659,8 @@ def main(argv=None):
         mark(ws, a.name, 'pause').unlink(missing_ok=True)
     elif a.verb == 'questions':
         print('\n'.join(shown(f'{k} {subject}: {research}', RECORD_CHARS) for k, subject, research in open_questions(ws, a.name)) or 'none open')
-        sent = load(ws, a.name, 'notices').values()
+        sent = [*load(ws, a.name, 'notices').values(),
+                *({**h, 'text': f"held until people hours start: {h['text']}"} for h in load(ws, a.name, 'held').values())]
         print('\n'.join(['last notices:', *(shown(f"{n['text']}{' | ' + n['research'] if n['research'] else ''}", RECORD_CHARS)
                                       for n in sent)]) if sent else '', end='')
     elif a.verb == 'last':

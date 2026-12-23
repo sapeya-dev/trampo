@@ -2628,7 +2628,8 @@ class Confirm(Case):
         shown, why = release_gate.other_review(self.ws, 'W-1', ref, head)
         self.assertFalse(shown)
         self.assertIn('no start line says which assistant session did W-1 last', why)
-        self.assertIn('do the item again in a new session', why)
+        for part in ('the session that did it closes its record and opens the item again', 'a review of this head then counts', 'If that session is gone, do the item again'):
+            self.assertIn(part, why)
         self.session('w2', 'W-1', kind='card', bound='W-1')
         self.assertEqual(release_gate.other_review(self.ws, 'W-1', ref, head), (True, ''))
 
@@ -2725,6 +2726,14 @@ class Confirm(Case):
         common.append(self.ws, 'w1', {'kind': 'card', 'ev': 'start', 'subject': 'W-1', **more})
         common.append(self.ws, 'w1', {'kind': 'card', 'ev': 'end', 'outcome': 'done', 'goal_met': 'the CSV downloads', **more})
         return ref
+
+    def test_a_report_may_name_its_commit_by_a_full_id_of_64_characters(self):
+        full = '3f9c2ab1' * 8
+        self.reviewed(f'Committed {full} on w-1-export. Acceptance 1: PROVEN, the CSV downloads.\n')
+        self.assertNotIn('names no commit id', self.cmd('confirm', 'W-1', status=1))
+        for refused in ('no id', full[:6], full + 'a'):
+            (self.ws / 'sessions/W-1/report.md').write_text(f'Committed {refused} on w-1-export.\n')
+            self.assertIn('the report names no commit id', self.cmd('confirm', 'W-1', status=1), refused)
 
     def test_a_review_request_that_reports_no_check_holds_the_item(self):
         ref = self.reviewed()
@@ -2854,9 +2863,8 @@ class Rails(Case):
         for name, text in (('brief', (root / 'modules/mode-run/templates/brief.md').read_text()), ('worker prompt', prompt)):
             text = ' '.join(text.split())
             for words in ('packed-refs.lock', 'exits 0', 'harmless and no refusal', 'never filter it out by its name', 'rebase -i', 'cherry-pick',
-                          'the wrong author'):
+                          'the wrong author', 'unlink "$(git rev-parse --git-path CHERRY_PICK_HEAD)"', 'never while a conflict is open'):
                 self.assertIn(words, text, name)
-
 
     def test_the_card_agents_settings_file_as_documented_holds_the_git_setting_dispatch_writes(self):
         doc = (HERE.parent.parent / 'docs/agents.md').read_text()

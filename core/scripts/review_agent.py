@@ -75,7 +75,6 @@ SPOT = re.compile(r'\(([^()\s]+):(\d+)\)\s*$')
 RISK = re.compile(r'^\s*accept[\s-]+risk\s+([\w.-]+)[\s:.,-]*(.*)', re.I | re.S)
 LABELLED = event.LABELLED
 CLASS_MIN = 10
-LABELS_SHOWN = 12
 NEVER_SUPPRESSED = 'security'
 CANDIDATE = re.compile(r'^Status: (.*)\nClass: (.*)\nKind: (.*)\nCounts: (.*)\n', re.M)
 NO_CHECK = re.compile(r'^declined\b.*\bno check can hold it\b', re.I)
@@ -502,9 +501,7 @@ def family_due(events, labelled, by, held):
         changes = len({e.get('subject') for e in rows})
         if (len(rows) >= CLASS_MIN and changes > 1 and 10 * sum(n[v] for v in event.PRECISE) >= 8 * len(rows)
                 and families[family] not in held):
-            more = f' and {len(labels) - LABELS_SHOWN} more' if len(labels) > LABELS_SHOWN else ''
-            named = ', '.join(f'{c} {k}' for c, k in sorted(labels.items(), key=lambda l: (-l[1], l[0]))[:LABELS_SHOWN])
-            return [(family, f'{counts_text(n, len(rows))}, on {changes} changes, labels: {named}{more}')]
+            return [(family, f'{counts_text(n, len(rows))}, on {changes} changes, labels: {event.labels_text(labels)}')]
     return []
 
 

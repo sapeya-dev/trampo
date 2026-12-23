@@ -34,6 +34,7 @@ import doctor
 from records_check import REFUSED, SHARED as records_check_path
 from untrusted import shown
 
+HERE = Path(__file__).resolve().parent
 ZERO = re.compile(r'0{40,64}')
 SHA = re.compile(r'[0-9a-f]{40,64}')
 TRAILER = approval.TRAILER
@@ -718,7 +719,7 @@ def strays(ws):
 
 # what the runtime sets for the commands a session runs
 SESSION_MARKS = ('CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'TRAMPO_SESSION_ID')
-STUBS = {'pre-push': ('run', 'sys.exit(f"push refused: the pre-push check could not load ({e}). Open a session in the workspace, '
+STUBS = {'pre-push': ('run', 'sys.exit(f"push refused: the pre-push check {check} could not load ({e}). Open a session in the workspace, '
                               'or a person runs prepush.py install <workspace> from their own terminal")'),
          'prepare-commit-msg': ('message', 'sys.exit(0)')}
 
@@ -756,7 +757,7 @@ def install(ws, transcripts=None, kept=None, beside=()):
             hook.rename(hook.with_name(f'{name}.next'))
         body = (f'{SHEBANG}\n# {MARK}: installed by prepush.py install; edit nothing here\n'
                 'import sys\n'
-                f'sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n'
+                f'sys.path.insert(0, {str(HERE)!r})\ncheck = {named_install(HERE)!r}\n'
                 f'try:\n    import prepush\nexcept Exception as e:\n    {on_error}\n'
                 f'prepush.TRANSCRIPTS = {str(transcripts or approval.transcripts_dir())!r}\n'
                 f'sys.exit(prepush.main([{command!r}, {str(Path(ws).resolve())!r}, *sys.argv[1:]]'
@@ -765,6 +766,36 @@ def install(ws, transcripts=None, kept=None, beside=()):
             hook.write_text(body, encoding='utf-8')
         hook.chmod(hook.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     return hooks_dir(ws) / 'pre-push'
+
+
+RUNS_FROM = re.compile(r"""^sys\.path\.insert\(0, ('(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*")\)$""", re.M)
+VERSION = re.compile(r'(?=.{1,48}\Z)[0-9]+(?:\.[0-9]+)*(?:-[0-9A-Za-z]{1,8}(?:\.[0-9]{1,8})?)?')
+
+
+def head_of(path):
+    """The start of a file; a pipe or a device, which would hold a session start, reads as empty."""
+    with open(path if os.path.isfile(path) else os.devnull, encoding='utf-8', errors='replace') as f:
+        return f.read(65536)
+
+
+def named_install(scripts):
+    """The version and folder of the install this scripts folder is in, in words that follow "the check"."""
+    root = Path(scripts).parent.parent
+    try:
+        version = 'version ' + VERSION.fullmatch(json.loads(head_of(root / '.claude-plugin' / 'plugin.json'))['version'])[0]
+    except Exception:
+        version = 'no readable version'
+    return f'of {version} in {shown(root, 300)}' if os.path.isdir(scripts) else f'from a folder that is gone, {shown(root, 300)},'
+
+
+def other_install(ws):
+    """The scripts folder of another install that the push check in place runs from, or None."""
+    try:
+        text = head_of(hooks_dir(ws) / 'pre-push')
+        folder = ast.literal_eval(RUNS_FROM.search(text)[1]) if MARK in text else ''
+        return folder if folder and not same_folder(folder, HERE) else None
+    except Exception:
+        return None
 
 
 RUNS_FOR = re.compile(r"""^sys\.exit\(prepush\.main\(\['run', ('[^\n]*?'|"[^\n]*?"), \*sys\.argv\[1:\]\](?:, (\[[^\n]*\]))?\)\)$""", re.M)
@@ -920,11 +951,11 @@ def main(argv=None, beside=()):
             text = sys.stdin.read() if text is None else text
             found = run(w, remote, text.splitlines()) if (w == ws or is_asked(w, text.splitlines())) and ours(w) else None
         except Exception as e:  # the boundary: unsure is a refusal, with the reason
-            print(f'push refused{by}: the pre-push check could not tell whether this push is in order ({e}). Fix what it names '
-                  'and push again', file=sys.stderr)
+            print(f'push refused{by}: the pre-push check {named_install(HERE)} could not tell whether this push is in order ({e}). '
+                  'Fix what it names and push again', file=sys.stderr)
             return 1
         if found:
-            print(f'push refused, nothing was sent{by}:\n- ' + '\n- '.join(found), file=sys.stderr)
+            print(f'push refused, nothing was sent{by}, says the pre-push check {named_install(HERE)}:\n- ' + '\n- '.join(found), file=sys.stderr)
             return 1
         if w == ws and found is not None and not text.strip():
             say_unjudged(ws)

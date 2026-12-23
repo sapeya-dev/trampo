@@ -7,6 +7,7 @@ tell lets the call through; the boundary that refuses when unsure is git's pre-p
 """
 import fnmatch
 import functools
+import glob
 import json
 import os
 import re
@@ -23,6 +24,7 @@ import approval
 import common
 import event
 import pushcheck
+import python_version
 import shellread
 import slot
 from untrusted import shown
@@ -589,10 +591,62 @@ def controls_in(ws):
     return reached
 
 
+# each git command that can take a file off the disk, with its options that take a value
+TAKERS = {'clean': ('-e', '--exclude'), 'checkout': ('-b', '-B', '--orphan'), 'switch': ('-c', '-C', '--create', '--force-create', '--orphan'), 'restore': ('-s', '--source'), 'reset': (), 'stash': ('-m', '--message')}
+# for all the git commands of one line: the other checks share the hook's time
+TAKES_SECONDS = 2.0
+
+
+def git_takes(ws, folder, toks, ends):
+    """(folder, path) of each file this git command would take off the disk, as git answers without changing any content."""
+    words = list(toks[shellread.program_at(toks):])
+    name = next(iter(shellread.options(words[1:], shellread.GIT_VALUE_OPTIONS)[1]), '') if words and os.path.basename(words[0]) == 'git' else ''
+    if name not in TAKERS or time.monotonic() > ends:
+        return []
+    at = words.index(name, 1)
+    folder, given = os.path.join(folder or '', os.path.expanduser(shellread.options(words[1:at], shellread.GIT_VALUE_OPTIONS)[0].get('-C', ''))), words[at + 1:]
+    opts, args = shellread.options(given, TAKERS[name])
+    has, ref, clean, paths = (lambda *names: not opts.keys().isdisjoint(names)), None, None, []
+    if name == 'clean' and has('-f', '--force') and not has('-n', '--dry-run'):
+        kept = [*opts.items(), *zip(given, given[1:]), *(word.partition('=')[::2] for word in given)]
+        clean, paths = [*(o for o in ('-d', '-x', '-X') if has(o)), *(f'--exclude={value}' for o, value in kept if o in TAKERS[name])], args
+    elif name == 'stash' and (not given or given[0] == 'push' or given[0].startswith('-')):
+        ref, paths = None if has('-k', '--keep-index') else 'HEAD', args[given[:1] == ['push']:]
+        clean = ['-d', '-x'] if has('-a', '--all') else ['-d'] if has('-u', '--include-untracked') else None
+    elif name == 'restore' and args and not has('--overlay') and (has('-W', '--worktree') or not has('-S', '--staged')):
+        ref, paths = opts.get('-s') or opts.get('--source') or ('HEAD' if has('-S', '--staged') else None), args
+    elif name == 'reset' and has('--hard', '--merge'):
+        ref = (args or ['HEAD'])[0]
+    elif name in ('checkout', 'switch') and has('-f', '--force', '--discard-changes') and '--' not in given[:-1] and len(args) < 2 and not any(os.path.lexists(os.path.join(folder, a)) for a in args) and (args or name == 'checkout'):
+        ref = 'HEAD'
+
+    def answer(*question):
+        # a missing object is not fetched: the repository's own config names the program that would fetch it
+        said = subprocess.run([*common.GIT, '-c', 'core.quotePath=false', '-C', folder, *question, '--', *map(os.path.expanduser, paths)], capture_output=True,
+                              timeout=max(0.001, ends - time.monotonic()), env={**os.environ, 'LC_ALL': 'C', 'GIT_NO_LAZY_FETCH': '1'})
+        return os.fsdecode(said.stdout) if said.returncode == 0 else ''
+    try:
+        real = Path(os.path.realpath(folder))
+        top = next((str(p) for p in (real, *real.parents) if os.path.lexists(p / '.git')), None)
+        if not (ref or clean is not None) or not os.path.isabs(folder) or not os.path.isdir(folder) or top not in approval.checkouts(str(ws)):
+            return []
+        # a stash with no path takes the whole repository, from any folder of it
+        folder = folder if paths or name == 'clean' else top
+        found = [(folder, line[13:]) for line in answer('clean', '-n', *clean).splitlines() if line.startswith('Would remove ')] if clean is not None else []
+        # a word that starts with a dash would be an option to git, and one of those writes a file
+        if ref and ref[0] != '-':
+            found += [(top, line) for line in answer('diff-index', '--cached', '--diff-filter=A', '--name-only', '-z', ref + '^{commit}').split('\0') if line]
+        return [(where, glob.escape(path)) for where, path in found]
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+
+
 def removed_controls(ws, cmd, cwd):
-    """The labels of the control files the command removes or moves away: by name, with their folder or by a pattern."""
-    paths = dict.fromkeys(found for read in (shellread.placed_within, shellread.placed_if_cd_fails) for folder, toks in read(cmd, cwd) for found in removals(folder, toks) if found[1])
-    reached, real, labels = controls_in(ws) if paths else None, functools.lru_cache(maxsize=None)(os.path.realpath), set()
+    """The labels of the control files the command removes or moves away, by name, with their folder or by a pattern, and (label, path) of those git takes."""
+    placed, ends = [found for read in (shellread.placed_within, shellread.placed_if_cd_fails) for found in read(cmd, cwd)], time.monotonic() + TAKES_SECONDS
+    by_git = guarded(ws, 'git_takes', lambda: dict.fromkeys(found for folder, toks in placed for found in git_takes(ws, folder, toks, ends))) or {}
+    paths = {**by_git, **dict.fromkeys(found for folder, toks in placed for found in removals(folder, toks) if found[1])}
+    reached, real, labels, taken = controls_in(ws) if paths else None, functools.lru_cache(maxsize=None)(os.path.realpath), set(), set()
     for folder, path in paths:
         head, rest = re.match(r'(?s)((?:[^*?\[]*/)?(?:\.\.\Z)?)(.*)', os.path.expanduser(path).rstrip('/')).groups()
         head = os.path.join(os.path.normpath(folder) if folder else '', head)
@@ -602,7 +656,8 @@ def removed_controls(ws, cmd, cwd):
             for part in os.path.normpath(rest).split('/'):
                 found = [f for at, _ in found for f in reached(at, part)]
             labels.update(*(gone for _, gone in found))
-    return labels
+            taken.update((label, os.path.relpath(real(at), real(ws))) for at, gone in found if (folder, path) in by_git for label in gone)
+    return labels, sorted(taken)
 
 
 def written_controls(ws, cmd, cwd=None):
@@ -612,7 +667,7 @@ def written_controls(ws, cmd, cwd=None):
     stayed = instruction_writes(ws, cmd, cwd or ws, shellread.placed_if_cd_fails)
     if any(UNPLACED in labels for labels in instructions + stayed):
         return set(), UNPLACED
-    removed = guarded(ws, 'removed_controls', lambda: removed_controls(ws, cmd, str(cwd or ws))) or ()
+    removed, taken = guarded(ws, 'removed_controls', lambda: removed_controls(ws, cmd, str(cwd or ws))) or ((), ())
     cmd = shellread.write_texts(cmd)
     labels = {l for l, pat in control_patterns(ws) if shellread.shell_write(cmd, [pat], raw=True)}.union(*instructions, *stayed, removed)
     for path in shellread.written_among(cmd, {m.group(0) for m in SKILL_PATH.finditer(cmd)}, SKILLS):
@@ -621,6 +676,8 @@ def written_controls(ws, cmd, cwd=None):
         label = approval.control_label(path)
         if label:
             labels.add(label)
+    if len(dict(taken)) > 1:
+        return labels, f'git would take these control files off the disk together: {shown(", ".join(sorted({path for _, path in taken})), 600)}. A yes covers one, so a person runs this command'
     if len(labels) > 1 and labels not in instructions:
         return labels, (f'this command changes more than one control file ({", ".join(sorted(labels))}). Each changes on its '
                         'own yes: one command for each')
@@ -1300,7 +1357,8 @@ SECRET_EXAMPLES = ('.env', '.env.local')
 SETTINGS_EXAMPLES = ('settings.json', 'settings.local.json', '.claude/settings.json', '.claude/settings.local.json',
                      'worker.settings.json')
 WALK_LIMIT = 5000
-UNKNOWN_FOLDER = 'what a search finds in a folder the command works out as it runs (name the folder)'
+UNKNOWN_FOLDER = ('what a search finds in a folder the command works out as it runs (write the path of the folder, alone on the line: '
+                  '`cd /full/path && grep -rn <word> <folder>`)')
 TOO_LONG = 'a search on a line with more folders and commands than this check reads (split the line)'
 MOVES = {'cd', 'chdir', 'pushd', 'popd'}
 MOVE = re.compile(r'(?<![\w./-])(?:cd|chdir|pushd|popd)(?![\w./-])')
@@ -1318,8 +1376,11 @@ PATTERN = rf"""(?:'[^'\n-][^'\n]*'|"(?!-)(?:[^"$`\\!\n]|\\[^"$`\\\n])+"|{PLAIN})
 QUIET_ERRORS = r'(?: +2>(?: ?/dev/null|&1))?'
 SEARCH = rf'[ef]?grep(?: +{OPTION})* +{PATTERN}(?: +(?:{OPTION}|{PLAIN}))*'
 SHORTENS = r'(?:(?:head|tail)(?: -\d+| -[nc] ?\d+)?|wc(?: -[lwcm]+)?|sort(?: -[nrufbh]+)?|uniq(?: -[cdiu]+)?)'
-ONE_SEARCH = re.compile(rf"""(?:cd +(?P<folder>{PLAIN}|'[^'\n-][^'\n]*'|"[^"$`\\!\n-][^"$`\\!\n]*") *&& *)?"""
+TOP = r'(?P<top>"\$\(git rev-parse --show-toplevel\)")'
+ONE_SEARCH = re.compile(rf"""(?:cd +(?:{TOP}|(?P<folder>{PLAIN}|'[^'\n-][^'\n]*'|"[^"$`\\!\n-][^"$`\\!\n]*")) *&& *)?"""
                         rf'(?P<search>{SEARCH}){QUIET_ERRORS}(?: *\| *{SHORTENS}{QUIET_ERRORS})*')
+IN_BRACKETS = re.compile(r'\( *(cd .*?) *\)')
+TOP_SECONDS = 2.0
 SECRET_NAMES = (*SECRET_EXAMPLES, 'settings.json', 'settings.local.json', 'worker.settings.json',
                 *(f'.env.{end}' for end in ('development', 'dev', 'production', 'prod', 'staging', 'stage', 'test', 'qa', 'uat', 'ci',
                                             'preview', 'docker', 'backup', 'bak', 'old')))
@@ -1676,14 +1737,32 @@ def takes_a_secret(toks, names):
     return any(fnmatch.fnmatchcase(os.path.basename(n).casefold(), g.casefold()) for g in included(toks) for n in names)
 
 
+def top_folder(cwd):
+    """The folder `cd "$(git rev-parse --show-toplevel)"` leads to from cwd, or None when git names none in time. Read as
+    bytes, less the newlines the shell drops, so an odd name is never taken for its neighbour's."""
+    try:
+        said = subprocess.run([*common.GIT, '-C', cwd, 'rev-parse', '--show-toplevel'], capture_output=True, timeout=TOP_SECONDS)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return os.fsdecode(said.stdout.rstrip(b'\n')) or None if said.returncode == 0 else None
+
+
+def unbracketed(cmd):
+    """cmd without the one pair of brackets around a whole line that is one plain cd and search; any other line as it is."""
+    m = IN_BRACKETS.fullmatch(cmd.strip(' \n'))
+    return m[1] if m and ONE_SEARCH.fullmatch(m[1]) else cmd
+
+
 def one_clean_search(cmd, cwd):
     """Whether the whole line is one plain search, after one plain cd or limited by --include, that reads no secret file."""
     m = ONE_SEARCH.fullmatch(cmd.strip(' \n'))
-    if not m or not (m['folder'] or '--include=' in m['search']) or os.environ.get('CDPATH') or os.environ.get('GREP_OPTIONS'):
+    if not m or not (m['top'] or m['folder'] or '--include=' in m['search']) or os.environ.get('CDPATH') or os.environ.get('GREP_OPTIONS'):
         return False
     here = os.path.realpath(cwd)
-    if m['folder']:
-        to = os.path.join(cwd, shellread.split_words(m['folder'])[0])
+    if m['top'] or m['folder']:
+        to = top_folder(cwd) if m['top'] else os.path.join(cwd, shellread.split_words(m['folder'])[0])
+        if not to:
+            return False
         here = os.path.realpath(to)
         # the shell follows `..` by name and grep by the disk: a folder the two read differently is not a plain one
         if os.path.realpath(os.path.normpath(to)) != here or not os.path.isdir(here) or not os.access(here, os.X_OK):
@@ -1721,6 +1800,7 @@ def secret_what(tool, given, cwd):
     if cmd:
         for read in (secrets_under, stage_leak):
             read.cache_clear()
+        cmd = unbracketed(cmd)
         if one_clean_search(cmd, cwd):
             return None
         cmd = data_bodies_muted(cmd)
@@ -2301,9 +2381,14 @@ def install_hooks(ws, beside, data):
     # the runtime's own word for where its transcripts are, not a variable a later command could set
     given = data.get('transcript_path')
     named = isinstance(given, str) and os.path.isabs(given) and given.endswith('.jsonl')
-    kept = []
+    kept, other = [], prepush.other_install(ws)
     prepush.install(ws, Path(given).parent.parent if named else None, kept=kept, beside=beside)
-    return [f'Trampo: {prepush.kept_note(prepush.hooks_dir(ws), kept)}. Tell the person.'] if kept else []
+    said = [f'Trampo: {prepush.kept_note(prepush.hooks_dir(ws), kept)}. Tell the person.'] if kept else []
+    if other:
+        back = ' To put the other one back, start a session that loads the plugin from that folder.' if os.path.isdir(other) else ''
+        said.append(f"Trampo: this session start replaced git's pre-push check {prepush.named_install(other)} with the one "
+                    f'{prepush.named_install(prepush.HERE)}.{back} Tell the person.')
+    return said
 
 
 def start(data):
@@ -2343,7 +2428,10 @@ def start(data):
             continue
     # a spawned worker does not sync: whoever spawned it does
     if not spawned(data) and hook_mode(ws, 'session-sync') != 'off':
-        detach([sys.executable, '-B', str(SYNC_SCRIPT), str(ws), '--session'], Path(common_dir) / 'trampo-session-sync.log')
+        if sys.version_info < (3, 12):
+            said.append(f"{python_version.LINE}. Here the gates still work, but no script runs, so this workspace isn't synced. Tell the person.")
+        else:
+            detach([sys.executable, '-B', str(SYNC_SCRIPT), str(ws), '--session'], Path(common_dir) / 'trampo-session-sync.log')
     return {'say': '\n'.join(said)} if said else None
 
 
