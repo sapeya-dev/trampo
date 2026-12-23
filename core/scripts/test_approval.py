@@ -142,6 +142,30 @@ class SubjectOfTheCommand(Case):
             with self.subTest(command):
                 self.assertIsNone(self.bash(command, self.YES))
 
+    def test_a_subject_behind_an_option_is_refused_with_a_form_that_works(self):
+        for command in ('./deliver.sh --force refund-letter body.txt', './deliver.sh -f refund-letter body.txt'):
+            with self.subTest(command):
+                self.assertIn('The word after an option is read as its value: write refund-letter before the options, or after a `--` where the '
+                              'program takes one', self.bash(command, self.YES) or '')
+        for form in ('--force -- {} body.txt', '{} --force body.txt', '{} body.txt --force'):
+            with self.subTest(form):
+                self.assertIsNone(self.bash('./deliver.sh ' + form.format('refund-letter'), self.YES))
+            self.refused('./deliver.sh ' + form.format('price-list'))
+
+    def test_the_gaps_the_gate_protocol_lists_are_still_these(self):
+        """When one of these starts to be refused or asked about, its line in core/protocols/gates.md goes."""
+        for command in ('./deliver.sh -q price-list -l refund-letter.log', './deliver.sh --to price-list -- refund-letter',
+                        './deliver.sh -- price-list --log refund-letter.log', 'flock refund-letter.lock ./deliver.sh price-list',
+                        'find sessions/refund-letter -name x -exec ./deliver.sh price-list \\;', 'sessions/refund-letter/deliver.sh price-list'):
+            with self.subTest(command):
+                self.assertIsNone(self.bash(command, self.YES))
+        self.put('proposals/2026-01-05-tone.md', 'target: memory/x.md\n')
+        for command in ('run.py validate R99', 'slot.py . code-host merge R99', 'prepush.py adopt . abcdef1',
+                        'event.py journal --approval proposals/2026-01-05-tone.md'):
+            with self.subTest(command):
+                self.assertIsNotNone(self.bash(command))
+                self.assertIsNone(self.bash(f"ssh host '{command}'"))
+
     def test_the_words_a_gates_pattern_matches_are_the_command_and_not_its_subject(self):
         why = lambda pattern, command: hooks.gated_why(self.ws, {'gated_commands': {'deploy': pattern}}, {'session_id': 'c1', 'cwd': str(self.ws)}, command) or ''
         for pattern in (r'\btool deploy\b', r'\bdeploy\b'):

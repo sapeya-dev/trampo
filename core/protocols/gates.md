@@ -98,24 +98,40 @@ A gated command needs an open session and must name the session's subject: a yes
 line as the commands the shell would run: comments and data heredocs left out, each command inside a substitution, an
 `eval`, a `trap` or a shell's `-c` on its own, redirects and their files taken off. Each gated command among them must
 name the subject by itself, in the words the gate's pattern matches or in another plain argument. A file the output goes
-to, an input file, a here-string, a variable set in front and an option's value beside another argument do not count. A
-command whose subject is a variable, or comes from another program, is refused, and the refusal says to write it out. The
-word after an option may be its value or an argument, so where no plain argument follows what the pattern matches, any
-word may name the subject (`./send.sh --to B`); for a tool with verbs, a pattern that covers the verb (`tool deploy`)
-keeps that working. The approvals that read an item from a command (a validate, a merge, an adopted commit, a proposal, a
-close without QA) read the same commands, and a validate or merge whose review request is not one plain id is refused
-without asking for a yes.
+to, an input file, a here-string and a variable set in front do not count. A command whose subject is a variable, or comes
+from another program, is refused, and the refusal says to write it out.
 
-**What still passes on a yes for A.** Each of these is asked about, and runs on a yes for A when A stands in it as shown:
+The hook can't know whether an option takes a value, so it reads the word after one as that value. The value does not
+count when a plain argument follows what the pattern matches: `./send.sh --to A B` is refused on a yes for A, and so is
+the honest `./send.sh --force A body.txt`. The refusal says what to type: `./send.sh A --force body.txt`, or
+`./send.sh --force -- A body.txt` where the program takes a `--`. Where no plain argument follows, any word may name the
+subject (`./send.sh --to B`); for a tool with verbs, a pattern that covers the verb (`tool deploy`) keeps that working.
 
-- two arguments, one of them the subject: `./send.sh A B`, `./send.sh A,B`, `./send.sh A/../B`;
-- an option's value where no argument stands beside it: `./send.sh --to B --log A.log`;
+The approvals that read an item from a command (a validate, a merge, an adopted commit, a proposal, a close without QA)
+read the same commands, and a validate or merge whose review request is not one plain id is refused without asking for a
+yes.
+
+**What still passes on a yes for A.** Each of these gated commands is asked about, and runs on a yes for A when A stands
+in it as shown:
+
+- two arguments, one of them the subject: `./send.sh A B`, `./send.sh A,B`, `./send.sh A/../B`. Every word after a `--`
+  is an argument, so `./send.sh -- B --log A.log` is one of these;
+- an option's value that is another item, beside the subject: `./send.sh A --to B`, `./send.sh --to B -- A`;
+- an option's value where no plain argument is seen: `./send.sh --to B --log A.log`, and `./send.sh -q B -l A.log`, where B
+  is an argument that reads as the value of `-q`;
+- the subject in front of the gated command, as an argument of the program that starts it: `flock A.lock ./send.sh B`,
+  `find sessions/A ... -exec ./send.sh B`;
+- the subject in the path of the gated program itself: `sessions/A/send.sh B`;
 - commands the hook sees only as one text, which names A anywhere, such as `./send.sh A; ./send.sh B`:
   - given to a program other than a shell, `eval` or `trap` (`ssh host "..."`, `watch "..."`, `python3 -c "..."`);
   - kept in a variable or an alias and run later (`X="..."; eval "$X"`), or printed into a shell (`echo "..." | sh`);
   - given to `trap` after an option (`trap -- "..." EXIT`), to a shell more than three shells deep, or to a shell behind
     a wrapper option whose value is a program's name (`exec -a cat bash -c "..."`, `xargs -a file bash -c "..."`);
 - a gated command that is only printed, by `echo` or in a `( )` group, into a file: the words around it count too.
+
+The approvals that read an item from a command (a validate, a merge, an adopted commit, a proposal, a close without QA) are
+not asked about at all when the hook sees the command only as one text in one of these ways: `ssh host '<validate B>'`
+runs with no question.
 
 A gated command printed in the middle of a group whose output goes to a file (`{ cat x; echo ./send.sh B; } > do.sh`) is
 not asked about, and running a script file never is.
