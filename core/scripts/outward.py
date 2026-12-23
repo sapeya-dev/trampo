@@ -620,7 +620,7 @@ def deliver(ws, item, holder, tracker, now=None, sent=None, say=lambda line: Non
         return 'continue', mine.get('review'), notes
     if commit and mine.get('commit') != commit:
         team, repository = approval.approved_config(ws), ()
-        if len(common.listed(team, 'repositories')) > 1:
+        if str(cfg.get('publish') or '').strip() and len(common.listed(team, 'repositories')) > 1:
             name = common.repository_name(root) if root else ''
             if name not in common.repository_names(team) or not common.REVIEW_ID.fullmatch(f'{name}#0'):
                 why = (f'its work area names {shown(name, 80)}, which is not a repository the team declares' if root else
