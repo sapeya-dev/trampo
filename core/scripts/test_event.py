@@ -1539,6 +1539,46 @@ class PromotionHalfway(Case):
             named += [self.days for said in self.promote()[2] if 'runbooks/billing.md' in said]
         self.assertEqual((named, len(self.notices())), ([2], 3))
 
+    def shown_to_a_person(self):
+        import agent
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            agent.main(['--ws', self.ws, 'questions', 'runbooks'])
+        return out.getvalue()
+
+    def forge_long(self, count, runbook, item, staged):
+        with (Path(self.ws) / 'telemetry/events/zz.jsonl').open('a') as f:
+            for n in range(count):
+                rel, source = f'runbooks/systems/{n}{"r" * runbook}.md', f'sessions/{"i" * item}/runbooks/flows/{"s" * staged}.md'
+                f.write(json.dumps({'ts': f'2020-01-01T00:00:0{n}Z', 'ns': n, 'event_id': f'long{n}', 'sid': 'zz', 'ev': 'write', 'prev_sha': '', 'text': 'x',
+                                    'path': rel, 'note': f'runbook promotion: {source} {"a" * 64}'}) + '\n')
+
+    def test_no_length_of_name_records_a_missing_text_that_was_not_shown_whole(self):
+        real = f'{self.BILLING} lacks the text promoted from sessions/item-12/runbooks/billing.md at 2'
+        for n, (lengths, days) in enumerate((((4, 215, 7, 150), 2), ((2, 251, 255, 252), 3), ((3, 4000, 7, 4000), 1))):
+            with self.subTest(lengths=lengths):
+                if n:
+                    self.tearDown()
+                    self.days = 0
+                    self.doCleanups()
+                    self.setUp()
+                self.forge_long(*lengths)
+                self.stopped_quietly('billing.md', self.FACT)
+                for self.days in range(days):
+                    self.promote()
+                    entries = re.findall(r'runbooks/systems/\w+\.md lacks the text promoted from sessions/[\w-]+/runbooks/[\w/]+\.md at [\d:TZ-]{20}', self.shown_to_a_person())
+                    keys = [k for k in event.told_before(self.ws)[1] if not re.fullmatch(r'runbook missing: [\d-]+', k)]
+                    self.assertEqual(len(entries), len(keys))
+                self.assertIn(real, self.shown_to_a_person())
+
+    def test_outside_people_hours_nothing_is_recorded_and_the_text_is_told_when_they_start(self):
+        import hours
+        self.stopped_quietly('billing.md', self.FACT)
+        with mock.patch.object(hours, 'open_now', return_value=False):
+            self.assertEqual((self.promote()[2], event.told_before(self.ws)[1]), ([], {}))
+        self.assertEqual(len(self.promote()[2]), 1)
+        self.assertIn('lacks the text promoted from', self.shown_to_a_person())
+
     def stopped_quietly(self, name, text):
         self.stage(name, text)
         with mock.patch.object(Path, 'replace', side_effect=OSError(5, 'Input/output error')), mock.patch.object(event, 'tell_missing', lambda ws: []):

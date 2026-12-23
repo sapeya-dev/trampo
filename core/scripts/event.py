@@ -37,6 +37,7 @@ from pathlib import Path
 import card_check
 import checks
 import common
+import hours
 import severity
 from common import append, config, identity, load_events, path_problem, session_events, state_dir, stats_lines, storage_of
 from untrusted import DATA, FILE_LINE_CHARS, SID_RE, lines as file_lines, outlast_reader, shown
@@ -940,7 +941,9 @@ def flow_problems(name, text):
         return []
 
 
-MISSING_NAMED = 5
+# file names of 255 characters give an entry below MISSING_ENTRY; the entries, the words around them and the notice fit in one
+# line of `questions`, which is cut at 2,000 characters
+MISSING_NAMED, MISSING_ENTRY, MISSING_ROOM = 5, 900, 1500
 
 
 def tell_missing(ws):
@@ -948,7 +951,8 @@ def tell_missing(ws):
     notice a day at most, since a worker can write false lines, and what it does not name waits for a later day."""
     day = f'runbook missing: {datetime.fromtimestamp(time.time(), timezone.utc):%Y-%m-%d}'
     told = told_before(ws)[1]
-    if not isinstance(told, dict) or day in told:
+    # a notice held for later is not shown under this name
+    if not isinstance(told, dict) or day in told or not hours.open_now(ws, 'people_hours'):
         return []
     events, bad = load_events(ws)
     paths, missing = {}, {}
@@ -963,17 +967,19 @@ def tell_missing(ws):
             # with no next line, a promotion this young may still be moving its text into place
             if source and key not in told and at is not None and (
                     after.get('prev_sha') if after else disk if at < time.time() - 60 else None) == e.get('prev_sha', ''):
-                missing.setdefault(key, (rel, f'{rel} lacks the text promoted from {source[1]} at {e["ts"]}'))
+                entry = f'{rel} lacks the text promoted from {source[1]} at {e["ts"]}'
+                missing.update({key: (rel, entry)} if len(entry) < MISSING_ENTRY else {})
     if not missing:
         return []
     count, named = len(missing), list(missing)[:MISSING_NAMED]
+    while sum(len(missing[k][1]) for k in named) > MISSING_ROOM:
+        named.pop()
     first = re.sub('[^a-zA-Z0-9_-]', '-', Path(missing[named[0]][0]).stem)[:40]
     text = (f'{missing[named[0]][1]}: a person removed it, or it never arrived. If it never arrived, read that file and add by hand what is missing' if count == 1 else
             f'{count} promoted texts are not in their runbooks: a person removed them, or they never arrived. If they never arrived, read the staged files and '
             f'add by hand what is missing: {"; ".join(missing[k][1] for k in named)}' + (f' and {count - len(named)} more, named on a later day' if count > len(named) else ''))
     short = (f'the runbook {first} lacks a promoted text: a person removed it, or it never arrived. "questions runbooks" names the staged file.' if count == 1 else
              f'{count} promoted texts are not in their runbooks, the first in {first}: a person removed them, or they never arrived. "questions runbooks" names the staged files.')
-    text = shown(text, 2 * FILE_LINE_CHARS)
     return [text] if told_once(ws, day, short, text, named) else []
 
 
