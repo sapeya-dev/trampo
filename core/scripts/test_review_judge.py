@@ -28,11 +28,11 @@ NOW = 1_800_000_000
 
 
 class Judged(ReviewAgentWorld):
-    def change(self, n, labels=('fixed', 'rejected'), head=True, ref=None):
+    def change(self, n, labels=('fixed', 'rejected'), head=True, ref=None, width=7):
         ref = ref or f'repo#{n}'
         subject = review_agent.subject_of(ref)
         for k, label in enumerate(labels):
-            more = {'review': ref, 'head': f'{n:07x}'} if head else {}
+            more = {'review': ref, 'head': f'{n:0{width}x}'} if head else {}
             args = dict(subject=subject, refs=[f'{subject}:F{k}'], category='correctness')
             event.write_finding(self.bot, f'{subject}-run', 'posted', **args, **more)
             if label:
@@ -300,6 +300,20 @@ class Frozen(Judged):
         self.assertIn('| repo#3 | 0000003 | F0 | correctness | fixed |', text)
         self.assertIn('| repo#3 | 0000003 | F1 | correctness | rejected |', text)
         self.assertEqual(held['repo#3'], ['0000003'])
+
+    def test_a_change_whose_head_is_a_full_id_of_64_characters_is_frozen_with_it(self):
+        self.change(1, width=64)
+        for n in range(2, 31):
+            self.change(n)
+        self.freeze()
+        self.assertEqual(review_judge.heldout(self.bot)['repo#1'], [f'{1:064x}'])
+
+    def test_a_row_whose_head_is_too_short_or_too_long_for_a_commit_id_is_not_read(self):
+        held = self.bot / review_judge.HELDOUT
+        held.parent.mkdir(parents=True, exist_ok=True)
+        for width in (6, 65):
+            held.write_text(f'| repo#1 | {1:0{width}x} | F0 | correctness | fixed |\n')
+            self.assertEqual(review_judge.heldout(self.bot), {}, width)
 
     def test_a_second_freeze_is_refused_and_changes_nothing(self):
         self.thirty(extra=1)

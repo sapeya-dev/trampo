@@ -2726,6 +2726,14 @@ class Confirm(Case):
         common.append(self.ws, 'w1', {'kind': 'card', 'ev': 'end', 'outcome': 'done', 'goal_met': 'the CSV downloads', **more})
         return ref
 
+    def test_a_report_may_name_its_commit_by_a_full_id_of_64_characters(self):
+        full = '3f9c2ab1' * 8
+        self.reviewed(f'Committed {full} on w-1-export. Acceptance 1: PROVEN, the CSV downloads.\n')
+        self.assertNotIn('names no commit id', self.cmd('confirm', 'W-1', status=1))
+        for refused in ('no id', full[:6], full + 'a'):
+            (self.ws / 'sessions/W-1/report.md').write_text(f'Committed {refused} on w-1-export.\n')
+            self.assertIn('the report names no commit id', self.cmd('confirm', 'W-1', status=1), refused)
+
     def test_a_review_request_that_reports_no_check_holds_the_item(self):
         ref = self.reviewed()
         head = self.slot('code-host', 'status', ref)[0]['head']

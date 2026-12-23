@@ -21,7 +21,7 @@ from untrusted import shown
 HELDOUT = 'memory/review/heldout.md'
 SET_SIZE = 30
 FINDINGS_MAX = 8 * 1024 * 1024
-ROW = re.compile(r'^\| ([^|\s]+) \| ([0-9a-fA-F]{7,40}) \| ([^|\s]+) \| ([^|\s]+) \| ([a-z-]+) \|$', re.M)
+ROW = re.compile(r'^\| ([^|\s]+) \| ([0-9a-fA-F]{7,64}) \| ([^|\s]+) \| ([^|\s]+) \| ([a-z-]+) \|$', re.M)
 
 
 def heldout(ws):

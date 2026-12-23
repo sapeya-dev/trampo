@@ -1944,7 +1944,7 @@ def confirm(run, item):
     said = report.read_text(encoding='utf-8') if report.is_file() else ''
     if not said.strip():
         lacks.append(f'sessions/{item}/report.md is missing: the worker\'s last step writes its report there')
-    elif not re.search(r'\b[0-9a-f]{7,40}\b', said):
+    elif not re.search(r'\b[0-9a-f]{7,64}\b', said):
         lacks.append('the report names no commit id')
     if re.search(r'\bNOT PROVEN\b', said):
         lacks.append('the report holds an acceptance point marked NOT PROVEN')
