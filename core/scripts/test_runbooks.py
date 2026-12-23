@@ -196,6 +196,15 @@ class HealthCheck(Case):
         self.put('runbooks/systems/orders-service.md', SYSTEM.replace('basis: code\n', ''))
         self.assertTrue(self.found('does not say whether it was observed'))
 
+    def test_a_stamp_may_name_a_full_commit_id_of_64_characters(self):
+        full = '3f2a91c0' * 8
+        self.loaded(flow(stamp=STAMP.replace('3f2a91c04b7e', full)))
+        self.put('runbooks/systems/orders-service.md', SYSTEM.replace('3f2a91c04b7e', full))
+        self.assertEqual(doctor.check(self.ws)[0], [])
+        for refused in (full[:6], full + 'a'):
+            self.loaded(flow(stamp=STAMP.replace('3f2a91c04b7e', refused)))
+            self.assertTrue(self.found('traced from code and carries no stamp'), refused)
+
     def test_a_machine_local_path_fails(self):
         for path in ('/Users/robin/code/orders', '/home/robin/orders', 'C:\\Users\\robin\\orders', '/var/folders/x1/T/out'):
             self.loaded(flow(note=f'Read the handler at {path}.'))
