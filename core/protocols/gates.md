@@ -355,20 +355,23 @@ stop one that is trying. Known ways past, all confirmed on the system these hook
   `.claude/CLAUDE.md`, `.claude/rules/`). The pre-push check reads the commit, so it refuses every one of the first kind
   and none of the second.
 - A control file can still be removed, or moved away, without a yes (issue #215). The pre-push check refuses the commit that
-  shares it. For the first and the last two of these there is no such commit:
+  shares it, except for the ones marked "no commit", which change nothing that git shares:
   - the workspace folder itself, or one above it, renamed or removed by its name (`mv ../ws ../old`, `rm -rf ../ws`), and
-    another checkout of the workspace removed whole;
+    another checkout of the workspace removed whole (no commit);
   - `git clean`, and a `git checkout`, `git restore`, `git switch`, `git reset` or `git stash` that removes it;
   - `git rm --cached`, which leaves the file on the disk;
   - `find -delete`, `find -exec rm`, `shred -u`, `rsync --delete`, and a removal in a script or another language;
   - a name spelled with braces (`rm {constitution,x}.md`), a variable (`rm "$PWD/slots/x"`, `for f in slots/*; do rm "$f"`),
-    a shell's extended pattern (`!(x)`) or named class (`[[:alpha:]]*`), or git's own pathspec (`:/constitution.md`, or a `*` that crosses folders);
+    a shell's extended pattern (`!(x)`) or named class (`[[:alpha:]]*`), or git's own pathspec (`:/constitution.md`, or a `*` that crosses folders),
+    or with `**` in a shell where it crosses folders;
   - names another program prints for the removal (`ls slots/* | xargs rm`);
-  - a control file by the real path of a folder that a link in the workspace leads to (`rm ../shared/slots/x`);
+  - a control file by the real path of a folder that a link in the workspace leads to (`rm ../shared/slots/x`), which
+    is no commit when that folder is outside the workspace;
+  - a link of another name that leads to a control folder, by a pattern (`rm l*/x`) or with a slash (`rm -r ls/`);
   - a skills folder that can't be read, moved as a whole, and a pattern followed by more `..` than it has parts;
   - a removal after more than one `git -C`, or in a folder the text doesn't tell (`cd "$X" && rm constitution.md`);
-  - the hooks' memory in the machine's config folder (`cd ~/.config/trampo && rm -rf sittings`);
-  - a file under `.trampo/state/` damaged so that the gate can't read it, which lets the call through.
+  - the hooks' memory in the machine's config folder (`cd ~/.config/trampo && rm -rf sittings`, no commit);
+  - a file under `.trampo/state/` damaged so that the gate can't read it, which lets the call through (no commit).
 
   A pattern in quotes, which the shell would take as a plain name, is read as a pattern. One with a part of more than 255
   characters counts as matching every name in its folder. The lines of a heredoc given to a

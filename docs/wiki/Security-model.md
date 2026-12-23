@@ -347,8 +347,9 @@ These are stated in `core/protocols/gates.md` as known ways past the hooks.
 - A control file can still be removed without a yes by `git clean`, a `git checkout` or `git restore` that removes it,
   `git rm --cached`, `find -delete`, `ls slots/* | xargs rm`, a script, a name spelled with braces or a variable, or with the whole
   workspace folder by its name.
-  The pre-push check refuses the commit that shares the removal. Two gaps have no such backstop: removing the hooks' own
-  memory in the machine's config folder, and damaging a file under `.trampo/state/`.
+  The pre-push check refuses the commit that shares the removal. Four gaps have no such backstop: the whole workspace
+  folder by its name, a control file by the real path of a linked folder outside the workspace, the hooks' own memory in
+  the machine's config folder, and a damaged file under `.trampo/state/`.
 - A hook that times out or throws lets the call through. Every hook lets the call through when it cannot tell.
   The gate hook has 15 seconds. The time it takes grows with the
   length of a command and not with its square, so 200 KB in any shape measured is answered in a few seconds. What can still
