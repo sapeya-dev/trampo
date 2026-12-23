@@ -856,8 +856,8 @@ class PromotedRunbooks(CardAgentWorld):
         with mock.patch.object(Path, 'replace', side_effect=OSError(5, 'Input/output error')):
             event.promote_runbooks(self.bot, self.item)
         run.slot_rows(self.lead, 'tracker', 'move', self.item, 'done')
-        with mock.patch.object(event, 'MOVE_SECONDS', -5):
-            said = [len([n for n in self.notes() if 'To have it back' in n]) for _ in range(2)]
+        with mock.patch.object(event.time, 'time', lambda real=time.time: real() + 120):
+            said = [len([n for n in self.notes() if 'lacks the text promoted from' in n]) for _ in range(2)]
         self.assertEqual(said, [1, 0])
         self.assertEqual((self.bot / 'runbooks/systems/billing.md').read_text(), '# billing\n')
 

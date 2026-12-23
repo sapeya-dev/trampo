@@ -346,7 +346,7 @@ def apply(run, batch):
             line = f'{stamp()} {item} {was} -> {to}  {why}'
             if len(line) > LOG_CAP:
                 raise Refused(f'{where}: a phase line is at most {LOG_CAP} characters; the detail belongs in the item\'s record')
-            old = to in PROVEN and outward.old_proof(run.ws, item)
+            old = to in PROVEN and unproven(run, item)
             if old:
                 raise Refused(f'{where}: {item} does not move to {to}: {old}')
             if to == 'Ready for release' and gated:
@@ -500,11 +500,16 @@ def typed(run):
     return shlex.join(['python3', '-B', str(Path(__file__).resolve()), '--ws', str(Path(run.ws).resolve()), '--run', run.name])
 
 
+def unproven(run, item):
+    """Why the item may not stand at Ready on its proof, or None."""
+    return outward.old_proof(run.ws, item, publish=f'{typed(run)} publish {item}')
+
+
 def outdated(run, item):
-    """Why the item's posted proof does not cover its newest shared commit and what to type about it, or None."""
+    """Why an item at Ready or later may not stand there on its proof and what to type about it, or None."""
     old = outward.old_proof(run.ws, item)
     if not old:
-        return None
+        return unproven(run, item)
     try:
         commit = outward.progress(run.ws)[1][item]['commit']
     except outward.Unread:
@@ -1943,7 +1948,7 @@ def confirm(run, item):
         lacks.append('the report names no commit id')
     if re.search(r'\bNOT PROVEN\b', said):
         lacks.append('the report holds an acceptance point marked NOT PROVEN')
-    old = outward.old_proof(run.ws, item)
+    old = unproven(run, item)
     lacks += [old] if old else []
     wrote = {e.get('sid') for e in events if e.get('ev') == 'start' and e.get('subject') == item}
     spawns = [e for e in events if e.get('ev') == 'spawn']
@@ -2147,6 +2152,11 @@ def main(argv=None):
             print('\n'.join(follow(run)) or 'the tracker already agrees with the phase log')
     except Refused as e:
         print(f'run: {e}', file=sys.stderr)
+        return 1
+    except OSError as e:
+        if a.cmd != 'confirm':
+            raise
+        print(f'run: {a.item} is not confirmed: {e.filename} cannot be read ({e.strerror})', file=sys.stderr)
         return 1
     return 0
 

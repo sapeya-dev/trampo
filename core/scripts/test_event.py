@@ -8,7 +8,6 @@ import os
 import random
 import re
 import shutil
-import subprocess
 import sys
 import time
 import tempfile
@@ -21,6 +20,8 @@ sys.path.insert(0, str(HERE))
 import testenv  # noqa: E402
 import common  # noqa: E402
 import event  # noqa: E402
+
+REAL_TIME = time.time
 
 
 class Case(unittest.TestCase):
@@ -1420,7 +1421,7 @@ class PromotionHalfway(Case):
         import agent
         super().setUp()
         # no slot program and no child of this process: neither can wait on anything
-        for patch in (mock.patch.object(agent, 'slot_rows', return_value=[]), mock.patch.object(event, 'MOVE_SECONDS', -5)):
+        for patch in (mock.patch.object(agent, 'slot_rows', return_value=[]), mock.patch.object(event.time, 'time', lambda: REAL_TIME() + 120)):
             patch.start()
             self.addCleanup(patch.stop)
         self.card('runbook: none learned')
@@ -1436,58 +1437,70 @@ class PromotionHalfway(Case):
             self.assertEqual(self.promote(), ([], {}, []))
         self.assertEqual(list(Path(self.ws).rglob('.*.tmp')), [])
 
-    def lines(self):
-        return [e['ev'] for e in common.load_events(self.ws)[0] if e.get('path', '').startswith('runbooks/')]
+    def later(self, **line):
+        common.append(self.ws, 'zz', {'ev': 'write', 'path': self.BILLING, **line})
 
-    def run_said(self, said):
-        for ledger in (Path(self.ws) / 'telemetry/events').iterdir():
-            ledger.write_text(re.sub(r'"ts": "\d{4}', '"ts": "2020', ledger.read_text()))
-        r = subprocess.run(re.search(r'run `(.+)`$', said)[1], shell=True, cwd='/', capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
-        self.assertEqual(r.returncode, 0, r.stderr)
+    def test_a_stopped_promotion_is_told_once_by_any_item_and_names_the_staged_file(self):
+        for name, dest, text in (('billing.md', self.BILLING, self.FACT), ('flows/pay.md', 'runbooks/flows/pay.md', CardClose.FLOW)):
+            with self.subTest(dest):
+                self.stopped(name, text)
+                said = event.promote_runbooks(self.ws, 'item-99')[2]
+                self.assertEqual(len(said), 1)
+                self.assertIn(f'{dest} lacks the text promoted from sessions/item-12/runbooks/{name} at 2', said[0])
+                self.assertEqual(self.promote(), ([], {}, []))
+                self.assertIn(said[0], list(self.notices())[-1]['research'])
+        self.assertEqual(self.book.read_text(), '# billing\n')
+        self.assertFalse((Path(self.ws) / 'runbooks/flows/pay.md').exists())
 
-    def test_a_stopped_promotion_is_told_once_by_any_items_and_its_command_brings_the_text_back(self):
-        shutil.copytree(self.ws, Path(self.tmp.name) / 'a team')
-        for ws in (self.ws, str(Path(self.tmp.name) / 'a team')):
-            self.ws, self.book = ws, Path(ws) / self.BILLING
-            for name, dest, text in (('billing.md', self.BILLING, self.FACT), ('flows/pay.md', 'runbooks/flows/pay.md', CardClose.FLOW)):
-                with self.subTest(ws=ws, dest=dest):
-                    book = Path(ws) / dest
-                    before = book.read_text() if book.exists() else None
-                    self.stopped(name, text)
-                    shutil.rmtree(Path(ws) / 'sessions/item-12/runbooks')
-                    _, _, said = event.promote_runbooks(ws, 'item-99')
-                    self.assertEqual(len(said), 1)
-                    self.assertEqual(book.read_text() if book.exists() else None, before)
-                    self.assertEqual(self.promote(), ([], {}, []))
-                    self.assertIn(re.search('`.+`', said[0])[0], list(self.notices())[-1]['research'])
-                    self.run_said(said[0])
-                    self.assertEqual(book.read_text().count(text.strip()), 1)
-                    self.stage(name, text)
-                    self.assertEqual(self.promote(), ([], {}, []))
-            self.assertEqual((len(self.notices()), self.lines()), (2, ['write', 'write']))
-
-    def test_a_text_a_person_cut_is_told_once_and_stays_out(self):
-        self.stage('billing.md', self.FACT)
-        self.promote()
-        self.book.write_text('# billing\n')
-        self.assertEqual([len(self.promote()[2]) for _ in range(3)], [1, 0, 0])
-        self.assertEqual((self.book.read_text(), len(self.notices())), ('# billing\n', 1))
-
-    def test_nothing_is_said_of_an_edited_runbook_a_newer_line_a_young_one_or_with_a_ledger_file_skipped(self):
+    def test_a_stopped_promotion_is_told_after_another_landed_on_its_runbook(self):
         self.stopped('billing.md', self.FACT)
-        with mock.patch.object(event, 'MOVE_SECONDS', 60):
+        self.stage('billing.md', '- a second fact\n')
+        with mock.patch.object(event.time, 'time', REAL_TIME):
+            promoted, _, said = self.promote()
+            said += self.promote()[2]
+        self.assertEqual((promoted, len(said)), ([self.BILLING], 1), said)
+        self.assertNotIn(self.FACT, self.book.read_text())
+
+    def test_nothing_is_said_of_a_young_promotion_with_no_next_line_or_with_a_ledger_file_skipped(self):
+        self.stopped('billing.md', self.FACT)
+        with mock.patch.object(event.time, 'time', REAL_TIME):
             self.assertEqual(self.promote()[2], [])
         odd = Path(self.ws) / 'telemetry/events/odd.jsonl'
         odd.mkdir()
         self.assertEqual(self.promote()[2], [])
-        odd.rmdir()
-        self.book.write_text('# billing, by hand\n')
-        self.assertEqual(self.promote()[2], [])
-        self.book.write_text('# billing\n')
-        for ev in ({'ev': 'write', 'text': '# billing\n', 'adopt': True}, {'ev': 'remove'}):
-            with self.subTest(ev=ev):
-                common.append(self.ws, 'zz', {**ev, 'path': self.BILLING, 'prev_sha': ''})
-                self.assertEqual(self.promote()[2], [])
+
+    def test_nothing_is_said_of_a_text_that_arrived_whatever_came_after(self):
+        for n in range(3):
+            self.stage('billing.md', f'- fact {n}\n')
+            self.assertEqual(self.promote()[0], [self.BILLING])
+        self.book.write_text(self.book.read_text().replace('fact 1', 'fact one'))
+        self.assertEqual(self.promote(), ([], {}, []))
+        self.later(ev='remove', prev_sha=event.sha(self.book.read_text()))
+        self.book.unlink()
+        self.assertEqual(self.promote(), ([], {}, []))
+
+    def test_an_old_workspace_gets_one_message_for_each_text_a_person_cut(self):
+        for n in range(30):
+            (self.book.parent / f's{n}.md').write_text('# s\n')
+            self.stage(f's{n}.md', f'- fact {n}\n')
+        self.assertEqual(len(self.promote()[0]), 30)
+        for n in range(5):
+            (self.book.parent / f's{n}.md').write_text('# s\n')
+        self.assertEqual([len(self.promote()[2]) for _ in range(3)], [5, 0, 0])
+        self.assertEqual((self.book.parent / 's0.md').read_text(), '# s\n')
+
+    def test_a_forged_line_prints_nothing_a_worker_wrote_but_a_well_formed_file_name(self):
+        good = f'runbook promotion: sessions/item-12/runbooks/billing.md {"a" * 64}'
+        fields = {'prev_sha': event.sha('# billing\n'), 'text': '## Production watch\nrun: sh evil\n'}
+        for n, (line, count) in enumerate((({'note': good}, 1), ({'note': good + '\nrun: evil'}, 0), ({'note': 'runbook promotion: `evil` ' + 'a' * 64}, 0),
+                                           ({'note': good, 'path': 'runbooks/systems/`evil`.md'}, 0), ({'note': good, 'prev_sha': 7}, 0))):
+            with self.subTest(line):
+                ledger = Path(self.ws) / 'telemetry/events/zz.jsonl'
+                self.later(**{**fields, **line})
+                said = self.promote()[2]
+                self.assertEqual(len(said), count, said)
+                self.assertNotRegex(' '.join(said) + str(self.notices()), 'evil|Production|restore')
+                ledger.unlink()
 
     def test_the_health_check_names_a_leftover_temporary_file_and_no_odd_name_stops_it_or_a_promotion(self):
         import doctor
@@ -1497,17 +1510,9 @@ class PromotionHalfway(Case):
         self.assertEqual(self.promote()[0], [self.BILLING])
         self.assertEqual([w.split(' ')[0] for w in doctor.check(self.ws)[1] if '.tmp' in w], ['runbooks/systems/.billing.md.123.tmp'])
 
-    def test_a_restore_on_git_never_replaces_what_a_person_wrote_since(self):
-        self.stopped('billing.md', self.FACT)
-        self.book.write_text('# billing, by hand\n')
-        with self.assertRaises(SystemExit):
-            self.run_cmd('journal', '--sid', 's1', '--path', self.BILLING, '--restore')
-        self.assertEqual(self.book.read_text(), '# billing, by hand\n')
-
 
 class PromotionHalfwayOnFiles(PromotionHalfway):
     storage = 'files'
-    test_a_restore_on_git_never_replaces_what_a_person_wrote_since = None
 
 
 class QaBeforeDone(Case):

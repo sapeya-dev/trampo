@@ -25,7 +25,6 @@ import hashlib
 import json
 import os
 import re
-import shlex
 import shutil
 import stat
 import statistics
@@ -925,8 +924,7 @@ def new_runbook(name, item, day, text):
 
 
 PROMOTION = 'runbook promotion: '
-# a promotion this young may still be between its ledger line and the move into place
-MOVE_SECONDS = 60
+PROMOTED_FROM = re.compile(PROMOTION + r'(sessions/[\w.-]+/runbooks/(?:flows/)?\w[\w.-]*\.md) [0-9a-f]{64}')
 PROMOTED_FILE = re.compile(r'runbooks/(?:systems|flows)/\w[\w.-]*\.md')
 STEERS = re.compile(r'(?mi)^[\s>*`-]*(?:#+\s*production\s+watch\b|(?:run|timeout|action|security|query|threshold)\s*:)')
 
@@ -942,27 +940,26 @@ def flow_problems(name, text):
         return []
 
 
-def missing_promotions(ws):
-    """{path: its newest ledger line} for each runbook whose newest line is a promotion and that reads as it did before it."""
-    events, bad = load_events(ws)
-    last, missing = {str(e.get('path')): e for e in events if e.get('ev') in ('write', 'remove')}, {}
-    for rel, e in last.items() if not common.skipped_files(bad) else ():
-        if str(e.get('note')).startswith(PROMOTION) and PROMOTED_FILE.fullmatch(rel) and isinstance(e.get('text'), str) and (epoch(e.get('ts')) or 0) < time.time() - MOVE_SECONDS:
-            now = common.read_record(Path(ws) / rel, 1 << 24)
-            if sha(now and newlines(now)) == e.get('prev_sha') and (now is not None or not os.path.lexists(Path(ws) / rel)):
-                missing[rel] = e
-    return missing
-
-
 def tell_missing(ws):
-    said = []
-    for rel, e in missing_promotions(ws).items():
-        command = shlex.join(['python3', '-B', str(Path(__file__).resolve()), 'journal', '--ws', str(Path(ws).resolve()), '--sid', e['sid'], '--path', rel, '--restore'])
-        text = (f'{rel} lacks the text promoted at {e.get("ts")}: a person removed it, it never arrived, or another copy of this workspace has not '
-                f'shared it yet. If it was removed, do nothing. To have it back, run `{command}`')
-        if told_once(ws, f'runbook missing: {rel} {sha(e["text"])}', f'the runbook {re.sub("[^a-zA-Z0-9_-]", "-", Path(rel).stem)[:40]} lacks a promoted text: a person '
-                     'removed it, or it never arrived. "questions runbooks" shows the command that brings it back.', text):
-            said.append(text)
+    """Tell a person once of each promotion that what follows for its runbook, the next line or the disk, started without."""
+    events, bad = load_events(ws)
+    paths, said = {}, []
+    for e in events if not common.skipped_files(bad) else ():
+        if e.get('ev') in ('write', 'remove') and PROMOTED_FILE.fullmatch(str(e.get('path'))):
+            paths.setdefault(e['path'], []).append(e)
+    for rel, lines in paths.items():
+        now = common.read_record(Path(ws) / rel, 1 << 24)
+        disk = sha(now and newlines(now)) if now is not None or not os.path.lexists(Path(ws) / rel) else None
+        for e, after in zip(lines, [*lines[1:], None]):
+            at, source = epoch(e.get('ts')), PROMOTED_FROM.fullmatch(str(e.get('note')))
+            # with no next line, a promotion this young may still be moving its text into place
+            if not source or at is None or (after.get('prev_sha') if after else disk if at < time.time() - 60 else None) != e.get('prev_sha', ''):
+                continue
+            text = (f'{rel} lacks the text promoted from {source[1]} at {e["ts"]}: a person removed it, or it never arrived. '
+                    'If it never arrived, read that file and add by hand what is missing')
+            if told_once(ws, f'runbook missing: {rel} {e["note"]}', f'the runbook {re.sub("[^a-zA-Z0-9_-]", "-", Path(rel).stem)[:40]} lacks a promoted text: a person '
+                         'removed it, or it never arrived. "questions runbooks" names the staged file.', text):
+                said.append(text)
     return said
 
 
@@ -1123,7 +1120,7 @@ def told_once(ws, key, text, research=''):
         sent = notify(ws, 'runbooks', text, research)
     except OSError:
         return
-    if sent:
+    if sent or not (Path(ws) / 'slots' / 'ask').is_file():
         f.write_text(json.dumps({**told, key: stamp()}), encoding='utf-8')
     return True
 
@@ -1626,7 +1623,7 @@ def approvals(ws):
 
 
 def journal(ws, a):
-    if storage_of(ws) != 'files' and not (a.restore and a.path in missing_promotions(ws)):
+    if storage_of(ws) != 'files':
         sys.exit('the journal is for storage: files, where no git keeps the history. On storage: git, edit the file and commit it')
     why = path_problem(ws, a.path)
     if why:

@@ -265,8 +265,13 @@ def unmarked(text):
 
 
 def proof_digest(text):
-    """The digest of what the proof says: a mark or a blank line around it does not make an old proof a new one."""
-    return digest(unmarked(text).strip())
+    """The digest of what the proof says: a mark, a blank line around it or other line ends do not make an old proof a new one."""
+    return digest(unmarked(text).strip().replace('\r\n', '\n'))
+
+
+def is_posted(mine, text):
+    """Whether this proof text is the one on the item. An earlier version kept the digest of the whole posted file."""
+    return mine.get('proof') in (proof_digest(text), digest(text), digest(unmarked(text) + '\n'))
 
 
 def undelivered(ws, item):
@@ -353,8 +358,9 @@ def park_check(ws, text, item, rows):
     return '', notes
 
 
-def handed(ws, item):
-    """{'commit', 'proof', 'ask', 'area'}: what the worker on the item left in its record, None for each it did not. The
+def handed(ws, item, only=None):
+    """{'commit', 'proof', 'ask', 'area'}: what the worker on the item left in its record, None for each it did not, and for
+    each but `only` when it is given, so a fault in another file does not count. The
     worker can write that folder, so each file is opened without following a link, and one that is not plainly a file is
     Unread."""
     out = dict.fromkeys(('commit', 'proof', 'ask', 'area'))
@@ -363,14 +369,18 @@ def handed(ws, item):
     except FileNotFoundError:
         return out
     except OSError:
-        raise Unread(f'sessions/{item}/ is a link or not a folder')
+        raise Unread(f'sessions/{item}/ is a link or not a folder, or cannot be opened')
     try:
         for key, name in (('commit', REPORT), ('proof', PROOF), ('ask', ASK), ('area', AREA)):
+            if only not in (None, key):
+                continue
             try:
                 os.stat(name, dir_fd=fd, follow_symlinks=False)
+                raw, why = read_held(fd, name, HANDED_MAX)
             except FileNotFoundError:
                 continue
-            raw, why = read_held(fd, name, HANDED_MAX)
+            except OSError as e:
+                why = f'cannot be read ({e.strerror})'
             if why:
                 raise Unread(f'sessions/{item}/{name} {why}')
             out[key] = raw.decode('utf-8', errors='replace')
@@ -465,15 +475,21 @@ def round_over(ws, item):
     store.write_text(json.dumps(done, indent=1, sort_keys=True), encoding='utf-8')
 
 
-def old_proof(ws, item, then=''):
+def old_proof(ws, item, then='', publish=''):
     """Why the item may not count as ready on the proof posted on it, or None. A claim alone changes nothing it proved.
-    `then` is what a caller adds on a new proof, which mends nothing when the record cannot be read."""
+    `then` is what a caller adds on a new proof, which mends nothing when the record cannot be read. `publish` is the
+    command that posts a proof: a caller that has none, as for a proof a person posts by hand, asks nothing of the file."""
     try:
         mine = progress(ws)[1].get(item) or {}
+        text = handed(ws, item, only='proof')['proof'] if publish else None
     except Unread as e:
         return str(e)
     gap = mine.get('proof') and proof_gap({**mine, 'round': None}, mine['proof'])
-    return f'the proof on the item does not cover its newest shared commit: {gap}; its worker writes it anew{then}' if gap else None
+    why = [f'the proof on the item does not cover its newest shared commit: {gap}; its worker writes it anew{then}'] if gap else []
+    if text is not None and not is_posted(mine, text):
+        why.append(f'the present text of sessions/{item}/{PROOF} was never posted on the item from this copy of the workspace. '
+                   f'`{publish}` posts it, or says what it still needs')
+    return '. Also, '.join(why) or None
 
 
 def kept_copy(ws, item, kind, text):
@@ -515,8 +531,7 @@ def deliver(ws, item, holder, tracker, now=None, sent=None, say=lambda line: Non
 
     commit, proof = files['commit'], final_proof(files['proof'])
     text = None if files['proof'] is None else proof_digest(files['proof'])
-    # an earlier version kept the digest of the whole posted file
-    if text and mine.get('proof') in (digest(files['proof']), digest(unmarked(files['proof']) + '\n')):
+    if text and is_posted(mine, files['proof']):
         mine['proof'] = text
     on_item, held, fresh = text is not None and text == mine.get('proof'), [], False
     if text is not None and not on_item and text not in mine.get('proofs', {}):
