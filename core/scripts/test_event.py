@@ -1794,7 +1794,27 @@ class RefusedOutsidePeopleHours(Case):
                 self.assertIn('first', self.shown_to_a_person())
                 self.assertNotIn('held outside', self.shown_to_a_person())
 
-    def test_no_wrong_shape_of_the_records_stops_a_promotion(self):
+    def test_a_refusal_that_a_damaged_record_cannot_take_stops_and_names_the_file(self):
+        import agent
+        for suffix, now in (('held', self.NIGHT), ('notices', self.MORNING)):
+            with self.subTest(suffix=suffix):
+                self.at(now)
+                agent.mark(self.ws, 'runbooks', suffix, '[]')
+                with self.assertRaisesRegex(SystemExit, rf'agent-runbooks\.{suffix} holds no table'):
+                    self.refuse('pay')
+                agent.mark(self.ws, 'runbooks', suffix, '{}')
+
+    def test_a_last_try_in_the_future_or_that_is_no_number_holds_nothing_back(self):
+        import agent
+        for n, last in enumerate((self.MORNING + 86400, 'x', None, [1])):
+            with self.subTest(last=last):
+                self.at(self.MORNING)
+                agent.mark(self.ws, 'runbooks', 'told', json.dumps({'held-sent': last}))
+                agent.hold(self.ws, 'runbooks', 'a fact')
+                agent.release_held(self.ws, 'runbooks', self.MORNING)
+                self.assertEqual(len(self.sent()), n + 1)
+
+    def test_no_wrong_shape_of_the_records_stops_a_promotion_with_nothing_refused(self):
         import agent
         day = 0
         for suffix in ('held', 'notices', 'told'):
@@ -1807,7 +1827,6 @@ class RefusedOutsidePeopleHours(Case):
                             agent.mark(self.ws, 'runbooks', name, '{}')
                         agent.mark(self.ws, 'runbooks', 'held', '{"1": {"text": "a", "research": ""}}')
                         agent.mark(self.ws, 'runbooks', suffix, json.dumps(wrong))
-                        self.stage(f'flows/bad{day}{start:.0f}.md', '## Steps\n\nNone yet.\n')
                         self.stage('billing.md', f'- fact {day}\n')
                         self.assertEqual(self.promote()[0], ['runbooks/systems/billing.md'])
 

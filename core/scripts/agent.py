@@ -1094,7 +1094,10 @@ def release_held(ws, name, now):
     stays held when the ask slot fails; with no ask slot the record is all there is. One try an hour, of no more than that
     record holds: a slot can post and then fail, and a person needs time to read one lot before the next pushes it out."""
     held, told = load(ws, name, 'held'), load(ws, name, 'told')
-    if not held or not hours.open_now(ws, 'people_hours', now) or now - told.get('held-sent', 0) < 3600:
+    if not held or not hours.open_now(ws, 'people_hours', now):
+        return
+    last = told.get('held-sent')
+    if isinstance(last, (int, float)) and 0 <= now - last < 3600:
         return
     mark(ws, name, 'told', json.dumps({**told, 'held-sent': now}))
     lot = dict(list(held.items())[:NOTICES_KEPT])
