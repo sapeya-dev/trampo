@@ -136,6 +136,54 @@ class Line(unittest.TestCase):
             log.write_text(text)
             self.assertTrue(self.line().endswith('important findings past the self review 2 (std-02 2)'), self.line())
 
+    def missed(self, *rows):
+        """Important findings the self review missed, each (item, label, family), on alpha and beta, both released."""
+        self.moves('alpha', TO_RELEASE)
+        self.moves('beta', TO_RELEASE, start=100)
+        self.findings(*({'Item': i, 'Class': c, 'Severity': 'MAJOR', 'Caught by the self review': 'no', 'Family': f}
+                        for i, c, f in rows))
+        return self.line().partition('past the self review ')[2]
+
+    def test_a_family_that_comes_back_on_two_items_is_shown_with_its_labels_and_each_finding_counts_once(self):
+        self.assertEqual(self.missed(('alpha', 'retry-cap', 'bound'), ('beta', 'page-size', ' Bound '), ('beta', 'page-size', 'bound'),
+                                     ('alpha', 'std-02', 'absence'), ('beta', 'naming', '')),
+                         '5 (bound 3 on 2 items [page-size 2, retry-cap 1], naming 1, std-02 1)')
+
+    def test_the_family_with_the_most_findings_comes_first(self):
+        self.assertEqual(self.missed(('alpha', 'a', 'absence'), ('beta', 'b', 'absence'), ('alpha', 'c', 'bound'), ('beta', 'd', 'bound'),
+                                     ('beta', 'e', 'bound')),
+                         '5 (bound 3 on 2 items [c 1, d 1, e 1], absence 2 on 2 items [a 1, b 1])')
+
+    def test_a_family_on_one_item_other_an_unknown_word_and_no_family_are_no_repeat(self):
+        for family in ('other', 'banana', '', '-', '\x1b[31m'):
+            self.assertEqual(self.missed(('alpha', 'x', family), ('beta', 'y', family)), '2 (x 1, y 1)', family)
+        self.assertEqual(self.missed(('alpha', 'x', 'bound'), ('alpha', 'y', 'bound')), '2 (x 1, y 1)')
+
+    def test_a_family_names_twelve_labels_at_most_and_says_how_many_more(self):
+        said = self.missed(*((('alpha', 'beta')[n % 2], f'label-{n:02d}', 'bound') for n in range(15)))
+        self.assertTrue(said.startswith('15 (bound 15 on 2 items [label-00 1, '), said)
+        self.assertTrue(said.endswith('label-11 1 and 3 more])'), said)
+
+    def test_a_hostile_or_very_long_label_is_cleaned_with_and_without_a_family(self):
+        for family in ('bound', ''):
+            said = self.missed(('alpha', 'red\x1b[31m\u202etext', family), ('beta', 'word ' * 2000, family))
+            self.assertTrue(said.isprintable(), said)
+            self.assertIn('red [31m text 1', said)
+            self.assertIn('[cut] 1', said)
+            self.assertLess(len(said), 200)
+
+    def test_an_odd_log_never_stops_the_report(self):
+        self.missed()
+        log = self.ws / 'memory' / 'review' / 'findings.md'
+        columns = ['Item', 'Class', 'Severity', 'Caught by the self review', 'Family']
+        cells = ['alpha', 'x', 'MAJOR', 'no', 'bound']
+        for gone in range(len(columns)):
+            head, row = ('| ' + ' | '.join(c[:gone] + c[gone + 1:]) + ' |\n' for c in (columns, cells))
+            log.write_text(head + row)
+            self.assertIn('important findings past the self review', self.line(), columns[gone])
+        log.write_bytes(('| ' + ' | '.join(columns) + ' |\n').encode() + b'| alpha | caf\xe9 | MAJOR | no | bound |\n| alpha |\n')
+        self.assertTrue(self.line().endswith('past the self review 1 (caf\ufffd 1)'), self.line())
+
     def test_an_escape_with_no_known_severity_counts_as_important_and_is_said(self):
         self.moves('alpha', TO_RELEASE)
         self.findings({'Item': 'alpha', 'Class': 'tests', 'Caught by the self review': 'no', 'Source': 'reviewer'})

@@ -38,7 +38,7 @@ so sessions before and after an edit can be told apart.
    - For a change to unattended Green delivery, the measure is the "green delivery:" line of the report: signed
      unchanged against the bar of 14 of the first 20, with the cost per item beside it.
    - For a change to the review process, the measure is the "review:" line: rounds after the first push and the
-     important findings that got past the self review.
+     important findings that got past the self review, with each family that came back on two or more items.
    - `confounded`: another edit landed in the window, or the mix of work shifted. It wins over `hurt`.
    - `helped`, `no observed effect` or `hurt`: the measure the edit named moved the right way, did not move, or moved
      the wrong way.
@@ -58,10 +58,10 @@ reject. An edit the list shows as rejected is not proposed again without new evi
 A repeat is found by its fingerprint, not by reading: `EV report` prints every `<system>:<failure-class>` seen in more
 than one session, and `memory/shared/known-issues.md` holds the sightings.
 
-Review findings repeat by family, hardly ever by their free label, and the report's "review:" line counts only the label. In
-`memory/review/findings.md`, count by the Family column the important rows the self review did not catch: a family on two
-or more items is a repeat, and `other` or an empty cell never is. Propose a standard for the most common one only, and
-name the labels behind the number.
+Review findings repeat by family, hardly ever by their free label. The report's "review:" line shows each family of
+`memory/review/findings.md` that came back on two or more items, the most common first, with the labels behind its number,
+such as `bound 3 on 2 items [page-size 2, retry-cap 1]`; `other` or an empty cell is never a repeat. Propose a standard
+for the most common one only, and name those labels.
 
 ## 4. The periodic review
 

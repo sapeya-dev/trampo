@@ -1297,6 +1297,7 @@ def green_line(events, since=None, until=None):
 
 FINDINGS = Path('memory') / 'review' / 'findings.md'
 TICK_CATEGORY = 'verification'
+LABELS_SHOWN, LABEL_CHARS = 12, 60
 
 
 def measured(e):
@@ -1336,25 +1337,40 @@ def pushes(moves):
 
 
 def escapes(ws, items):
-    """(Counter of class, how many had no known severity) of the rows of memory/review/findings.md on these items that the
+    """([(label, family, item)], how many had no known severity) of the rows of memory/review/findings.md on these items that the
     self review did not catch and whose severity ranks critical or high. A severity the scale does not know ranks critical."""
     import review_check
     f = Path(ws) / FINDINGS
-    lines = f.read_text(encoding='utf-8').splitlines() if f.is_file() else []
+    lines = f.read_text(encoding='utf-8', errors='replace').splitlines() if f.is_file() else []
     cells = [[c.strip() for c in l.strip().strip('|').split('|')] for l in lines if l.startswith('|')]
     head = next((c for c in cells if 'Class' in c), None)
     if not head:
-        return Counter(), 0
-    table, got, unknown = severity.table(ws, review_check.CODE), Counter(), 0
+        return [], 0
+    table, got, unknown = severity.table(ws, review_check.CODE), [], 0
     for row in cells[cells.index(head) + 1:]:
         r = dict(zip(head, row))
         if r.get('Item') not in items or not r.get('Caught by the self review', '').casefold().startswith('no'):
             continue
         unranked = set()
         if severity.rank(r.get('Severity', ''), table, unranked) < 2:
-            got[r.get('Class') or 'no class'] += 1
+            got.append((shown(r.get('Class', ''), LABEL_CHARS) or 'no class', review_check.family_of(r.get('Family')), r['Item']))
             unknown += bool(unranked)
     return got, unknown
+
+
+def labels_text(labels):
+    """The labels behind a family's number, the most common first."""
+    more = f' and {len(labels) - LABELS_SHOWN} more' if len(labels) > LABELS_SHOWN else ''
+    return ', '.join(f'{c} {k}' for c, k in sorted(labels.items(), key=lambda l: (-l[1], l[0]))[:LABELS_SHOWN]) + more
+
+
+def by_family(got):
+    """The findings of escapes, each counted once: under its family when that is on two or more items, else by its label."""
+    count = Counter(family for _, family, _ in got)
+    items = {f: len({i for _, family, i in got if family == f}) for f in count if f not in (None, 'other')}
+    back = sorted((f for f in items if items[f] > 1), key=lambda f: (-count[f], f))
+    return ', '.join([f'{f} {count[f]} on {items[f]} items [{labels_text(Counter(c for c, g, _ in got if g == f))}]' for f in back]
+                     + [f'{c} {n}' for c, n in sorted(Counter(c for c, f, _ in got if f not in back).items())])
 
 
 def review_rounds(ws, since=None, until=None):
@@ -1379,11 +1395,10 @@ def review_line(ws, since=None, until=None):
     if not rounds:
         return 'review: none in this window' + left
     got, unknown = escapes(ws, rounds)
-    by_class = ', '.join(f'{c} {n}' for c, n in sorted(got.items()))
     note = f'; {unknown} with no known severity, counted as important' if unknown else ''
     return (f'review: items {len(rounds)}, rounds after the first push median {statistics.median(rounds.values()):g}, '
-            f'most {max(rounds.values())}, important findings past the self review {sum(got.values())}'
-            + (f' ({by_class}{note})' if got else '') + left)
+            f'most {max(rounds.values())}, important findings past the self review {len(got)}'
+            + (f' ({by_family(got)}{note})' if got else '') + left)
 
 
 PRECISE = ('fixed', 'accepted', 'accepted-risk')
