@@ -39,7 +39,7 @@ import checks
 import common
 import severity
 from common import append, config, identity, load_events, path_problem, session_events, state_dir, stats_lines, storage_of
-from untrusted import DATA, FILE_LINE_CHARS, SID_RE, lines as file_lines, outlast_reader, shown
+from untrusted import DATA, FILE_LINE_CHARS, SID_RE, lines as file_lines, outlast_reader, shown, suggest
 
 KINDS = ('adhoc', 'card', 'triage', 'run', 'review', 'monitor')
 EVS = ('start', 'touch', 'block', 'clear', 'spawn', 'end', 'usage', 'wrong')
@@ -924,6 +924,7 @@ def new_runbook(name, item, day, text):
 
 
 PROMOTION = 'runbook promotion: '
+HALFWAY = 'finished a promotion that was stopped halfway'
 PROMOTED_FILE = re.compile(r'runbooks/(?:systems|flows)/\w[\w.-]*\.md')
 STEERS = re.compile(r'(?mi)^[\s>*`-]*(?:#+\s*production\s+watch\b|(?:run|timeout|action|security|query|threshold)\s*:)')
 
@@ -939,14 +940,49 @@ def flow_problems(name, text):
         return []
 
 
+def on_disk(path):
+    """The hash a ledger line gives a file as it is now, or '?' when it is not readable text."""
+    try:
+        return sha(path.read_text(encoding='utf-8') if os.path.lexists(path) else None)
+    except (OSError, UnicodeDecodeError):
+        return '?'
+
+
+def finish_promotions(ws, events):
+    """(paths put in place, refusals) for promotions stopped after their ledger line. The temporary file is the proof: the
+    rename takes it away, so a text a person removed has none."""
+    ws, finished, refused = Path(ws), [], []
+    lines = {(e.get('path'), sha(str(e.get('text')))): e for e in events if e.get('ev') == 'write' and str(e.get('note')).startswith(PROMOTION)}
+    for tmp in sorted(ws.glob('runbooks/*/.*.tmp')):
+        target, text_id = tmp.with_name(tmp.name[1:].rsplit('.', 2)[0]), on_disk(tmp)
+        rel, left = (p.relative_to(ws).as_posix() for p in (target, tmp))
+        line = lines.get((rel, text_id))
+        if not line or tmp.is_symlink():
+            continue
+        try:
+            if on_disk(target) in (line.get('prev_sha'), text_id):
+                tmp.replace(target)
+                finished.append(rel)
+                continue
+        except OSError:
+            pass
+        refused.append(f'{rel} lacks a promoted text that is still in {left}: the runbook changed since, or the file could not be moved. Run '
+                       f'`{suggest("diff {a} {b}", a=rel, b=left)}`, add by hand what is missing, then delete {left}')
+        told_once(ws, f'runbook halfway: {left} {text_id}', f'a promotion to the runbook {re.sub("[^a-zA-Z0-9_-]", "-", target.stem)[:40]} stopped halfway and '
+                  'could not be finished. "questions runbooks" shows what a person does.', refused[-1])
+    return finished, refused
+
+
 def promote_runbooks(ws, item):
     """(promoted paths, {path: note}, refusals) once the card's session ended; docs/agents.md says what is taken and refused."""
-    ws, promoted, notes, refused = Path(ws), [], {}, []
-    events = load_events(ws)[0]
+    ws, events = Path(ws), load_events(ws)[0]
+    promoted, refused = finish_promotions(ws, events)
+    notes = dict.fromkeys(promoted, HALFWAY)
     sid = card_sid(ws, item, events)
     if not any(e.get('ev') == 'end' and e.get('sid') == sid for e in events):
         return promoted, notes, refused
-    done = {e.get('note') for e in events if e.get('ev') == 'write'}
+    done = {e.get('note'): e for e in events if e.get('ev') == 'write'}
+    last = {str(e.get('path')): e for e in events if e.get('ev') in ('write', 'remove')}
     day = datetime.now(timezone.utc).strftime('%Y-%m-%d')
     # a misplaced file comes last: the step it is given depends on what was just promoted
     files = sorted(staged(ws, item), key=lambda f: staged_home(*f[:2]) != f[0])
@@ -957,9 +993,14 @@ def promote_runbooks(ws, item):
         flow = home.startswith('flows/')
         dest = runbook_path(home)
         target = ws / dest
-        if text is not None and f'{PROMOTION}{rel} {sha(text)}' in done:
+        line = done.get(f'{PROMOTION}{rel} {sha(text)}') if text is not None else None
+        if line:
             settled.add(name)
-            continue
+            if last.get(dest) is not line or on_disk(target) != line.get('prev_sha') or any(r.startswith(f'{dest} ') for r in refused):
+                continue
+            again = (f'`{suggest("event.py journal --ws . --sid {s} --path {p} --restore", s=sid, p=dest)}`' if storage_of(ws) == 'files' else
+                     f'`{suggest("echo >> {p}", p=rel)}`, and the next promotion of this item adds it')
+            why = f'was promoted, and its text is not in {dest}: a person removed it, or it never arrived. If it was removed, do nothing. To have it back, run {again}'
         # a worker may have read untrusted item text: what it stages may add facts, never steer how a runbook is trusted,
         # so its own front matter is dropped and the promoter writes the one a new file gets
         body = FRONT_MATTER.sub('', text, count=1) if text is not None else None
@@ -996,7 +1037,8 @@ def promote_runbooks(ws, item):
             refused.append(f'{rel} {why}')
             # the check's message quotes what a worker wrote, and the notice reaches a channel
             stem = re.sub(r'[^a-zA-Z0-9_-]', '-', Path(name).stem)[:40]
-            reason = (f'its flow {stem} fails the runbooks health check' if failed else
+            reason = (f'{stem} was promoted before and its text is not in the runbook: a person removed it, or it never arrived' if line else
+                      f'its flow {stem} fails the runbooks health check' if failed else
                       f'{stem} needs a step: {step[1]}' if step else
                       f'{stem} {why}' if why == NOT_TEXT or why.startswith(('holds no text', 'has front matter')) else
                       f'{stem} is not in a folder or under a name a runbook is staged in' if ': a system is staged as' in why else
@@ -1567,6 +1609,8 @@ def journal_write(ws, sid, rel, new_text, extra=None, prior_from_journal=False):
     prior = replay(load_events(ws)[0])[0].get(rel) if prior_from_journal else (target.read_text(encoding='utf-8') if target.exists() else None)
     base = {'path': rel, 'prev_sha': sha(prior), 'who': identity(ws) or None, **extra}
     place = Path(os.path.realpath(target))
+    if new_text is None and os.path.lexists(target) and not os.access(target.parent, os.W_OK | os.X_OK):
+        raise PermissionError(errno.EACCES, 'the folder does not permit a removal', str(target))
     tmp = place.with_name(f'.{place.name}.{os.getpid()}.tmp')
     try:
         if new_text is not None:
@@ -1577,10 +1621,12 @@ def journal_write(ws, sid, rel, new_text, extra=None, prior_from_journal=False):
             shutil.copymode(place, tmp)
         # the line first: a text on disk with no line would be promoted again
         line = append(ws, sid, {**base, 'ev': 'remove'} if new_text is None else {**base, 'ev': 'write', 'text': new_text})
-        target.unlink(missing_ok=True) if new_text is None else tmp.replace(place)
-        return line
-    finally:
+    except BaseException:
         tmp.unlink(missing_ok=True)
+        raise
+    # a stop from here on leaves the temporary file, which is what lets the next promotion finish this one
+    target.unlink(missing_ok=True) if new_text is None else tmp.replace(place)
+    return line
 
 
 def control_approval(ws, sid, rel, approval):
