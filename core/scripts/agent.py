@@ -1120,8 +1120,8 @@ def keep_notice(ws, name, text, research):
 
 
 def notify(ws, name, text, research='', urgent=False, now=None):
-    """The one way anything here tells the team, as one line naming the sender. A notice says which thing, its state and one
-    line of why: it reaches a channel more people read than the item, so no body, comment, reply or payload goes in, and the
+    """How anything here tells the team, as one line naming the sender; only `release_held` sends besides it, what was held.
+    A notice says which thing, its state and one line of why: it reaches a channel more people read than the item, so no body, comment, reply or payload goes in, and the
     line and its cap bound whatever a caller lets slip. A file path, hash or state key in it goes out as its kind in words:
     the full text and its `research` stay in the record `questions` prints."""
     if not urgent and not hours.open_now(ws, 'people_hours', now):

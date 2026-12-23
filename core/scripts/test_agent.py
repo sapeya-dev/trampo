@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The unattended loop, ticked against the mock slots: pickup, the cap, a wait on a chat answer, a stop at ready for release,
 and the monitor that keeps the loop alive."""
+import ast
 import hashlib
 import inspect
 import json
@@ -2996,9 +2997,15 @@ class Foundation(World):
         self.assertTrue(told.startswith('card-agent: W-1 FAIL the whole item body'), told)
         self.assertNotIn('\n', told)
         self.assertLessEqual(len(told), agent.NOTICE_CHARS)
-        senders = {f.name: len(re.findall(r"'ask',\s*'notify'", f.read_text())) for f in HERE.glob('*.py') if not f.name.startswith('test_')}
+        scripts = [f for f in [*HERE.glob('*.py'), *HERE.parents[1].glob('modules/*/scripts/*.py')] if not f.name.startswith('test_')]
+        senders = {f.name: len(re.findall(r"'ask',\s*'notify'", f.read_text())) for f in scripts}
         self.assertEqual({k: v for k, v in senders.items() if v}, {'agent.py': 1})
-        self.assertIn("'ask', 'notify'", __import__('inspect').getsource(agent.notify))
+        self.assertIn("'ask', 'notify'", inspect.getsource(agent.post))
+        # review_agent.py has a post of its own, so a bare name counts in agent.py alone
+        users = {(f.name, getattr(top, 'name', 'top level')) for f in scripts for top in ast.parse(f.read_text()).body for n in ast.walk(top)
+                 if (isinstance(n, ast.Name) and n.id == 'post' and f.name == 'agent.py') or (isinstance(n, ast.Attribute) and n.attr == 'post')
+                 or (isinstance(n, ast.alias) and n.name == 'post')}
+        self.assertEqual(users, {('agent.py', 'notify'), ('agent.py', 'release_held')})
 
     def test_under_an_agents_name_a_notice_or_a_question_holds_one_line_and_a_persons_does_not_have_to(self):
         import contextlib, io, slot
