@@ -15,6 +15,7 @@ was built from. Unless an entry says more, upgrading means setting `core_version
 
 ### Added
 - The report's "review:" line shows the families that come back (issue #231) (new). The line still covers only the important findings the self review missed on items that a run moved to Ready for release in the window. A family on two or more of them stands in place of its labels' own counts, with up to 12 labels behind the number: `bound 3 on 2 items [page-size 2, retry-cap 1]`. The most common comes first. `other`, a row without a family and a family on one item count by label as before. A label is now printed as one clean line of at most 60 characters, and a byte in the log that is not UTF-8 no longer stops the report. **Upgrade:** nothing to do.
+- For people who change Trampo itself: a test fails when a script gains a comment block or a docstring over one line, or when an old long one grows, and says what to do instead (issue #147). A module docstring that the module prints as its usage is not counted. The long ones already there are listed in `scripts/prose_baseline.txt`, which `python3 -B scripts/prose_check.py --update` can only shorten. Nothing changes for a team, and upgrading needs no step. (new)
 
 ## [0.13.0] - 2026-12-23
 
