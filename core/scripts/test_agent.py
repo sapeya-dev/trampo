@@ -851,15 +851,15 @@ class PromotedRunbooks(CardAgentWorld):
         self.assertTrue(self.in_git(self.REL))
         self.assertIn('the export moved', self.git('show', 'HEAD:runbooks/systems/billing.md'))
 
-    def test_a_promotion_stopped_halfway_is_finished_and_shared_by_the_next_tick_after_its_item_is_done(self):
+    def test_a_promotion_stopped_halfway_is_told_once_by_a_tick_after_its_item_is_done(self):
         self.stage('billing.md', '- the export moved\n')
         with mock.patch.object(Path, 'replace', side_effect=OSError(5, 'Input/output error')):
             event.promote_runbooks(self.bot, self.item)
         run.slot_rows(self.lead, 'tracker', 'move', self.item, 'done')
-        notes = self.notes()
-        self.assertTrue(any('stopped halfway' in n for n in notes), notes)
-        self.assertEqual(self.git('show', 'HEAD:runbooks/systems/billing.md').count('the export moved'), 1)
-        self.assertEqual(self.git('status', '--porcelain', '--', 'runbooks'), '')
+        with mock.patch.object(event, 'MOVE_SECONDS', -5):
+            said = [len([n for n in self.notes() if 'To have it back' in n]) for _ in range(2)]
+        self.assertEqual(said, [1, 0])
+        self.assertEqual((self.bot / 'runbooks/systems/billing.md').read_text(), '# billing\n')
 
     def test_a_persons_unfinished_runbook_is_never_committed_or_named(self):
         self.stage('flows/refund.md', self.FLOW)

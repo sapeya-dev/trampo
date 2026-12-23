@@ -25,6 +25,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import statistics
@@ -39,7 +40,7 @@ import checks
 import common
 import severity
 from common import append, config, identity, load_events, path_problem, session_events, state_dir, stats_lines, storage_of
-from untrusted import DATA, FILE_LINE_CHARS, SID_RE, lines as file_lines, outlast_reader, shown, suggest
+from untrusted import DATA, FILE_LINE_CHARS, SID_RE, lines as file_lines, outlast_reader, shown
 
 KINDS = ('adhoc', 'card', 'triage', 'run', 'review', 'monitor')
 EVS = ('start', 'touch', 'block', 'clear', 'spawn', 'end', 'usage', 'wrong')
@@ -924,7 +925,8 @@ def new_runbook(name, item, day, text):
 
 
 PROMOTION = 'runbook promotion: '
-HALFWAY = 'finished a promotion that was stopped halfway'
+# a promotion this young may still be between its ledger line and the move into place
+MOVE_SECONDS = 60
 PROMOTED_FILE = re.compile(r'runbooks/(?:systems|flows)/\w[\w.-]*\.md')
 STEERS = re.compile(r'(?mi)^[\s>*`-]*(?:#+\s*production\s+watch\b|(?:run|timeout|action|security|query|threshold)\s*:)')
 
@@ -940,47 +942,38 @@ def flow_problems(name, text):
         return []
 
 
-def on_disk(path):
-    try:
-        return sha(path.read_text(encoding='utf-8') if os.path.lexists(path) else None)
-    except (OSError, UnicodeDecodeError):
-        return '?'
+def missing_promotions(ws):
+    """{path: its newest ledger line} for each runbook whose newest line is a promotion and that reads as it did before it."""
+    events, bad = load_events(ws)
+    last, missing = {str(e.get('path')): e for e in events if e.get('ev') in ('write', 'remove')}, {}
+    for rel, e in last.items() if not common.skipped_files(bad) else ():
+        if str(e.get('note')).startswith(PROMOTION) and PROMOTED_FILE.fullmatch(rel) and isinstance(e.get('text'), str) and (epoch(e.get('ts')) or 0) < time.time() - MOVE_SECONDS:
+            now = common.read_record(Path(ws) / rel, 1 << 24)
+            if sha(now and newlines(now)) == e.get('prev_sha') and (now is not None or not os.path.lexists(Path(ws) / rel)):
+                missing[rel] = e
+    return missing
 
 
-def finish_promotions(ws, events):
-    """(paths put in place, refusals) for promotions stopped before the move that takes their temporary file away."""
-    ws, finished, refused = Path(ws), [], []
-    lines = {(e.get('path'), sha(str(e.get('text')))): e for e in events if e.get('ev') == 'write' and str(e.get('note')).startswith(PROMOTION)}
-    for tmp in sorted(ws.glob('runbooks/*/.*.tmp')):
-        target, text_id = tmp.with_name(tmp.name[1:].rsplit('.', 2)[0]), on_disk(tmp)
-        rel, left = (p.relative_to(ws).as_posix() for p in (target, tmp))
-        line = lines.get((rel, text_id))
-        if not line or tmp.is_symlink():
-            continue
-        try:
-            if on_disk(target) in (line.get('prev_sha'), text_id):
-                tmp.replace(target)
-                finished.append(rel)
-                continue
-        except OSError:
-            pass
-        refused.append(f'{rel} lacks a promoted text that is still in {left}: the runbook changed since, or the file could not be moved. Run '
-                       f'`{suggest("diff {a} {b}", a=rel, b=left)}`, add by hand what is missing, then delete {left}')
-        told_once(ws, f'runbook halfway: {left} {text_id}', f'a promotion to the runbook {re.sub("[^a-zA-Z0-9_-]", "-", target.stem)[:40]} stopped halfway and '
-                  'could not be finished. "questions runbooks" shows what a person does.', refused[-1])
-    return finished, refused
+def tell_missing(ws):
+    said = []
+    for rel, e in missing_promotions(ws).items():
+        command = shlex.join(['python3', '-B', str(Path(__file__).resolve()), 'journal', '--ws', str(Path(ws).resolve()), '--sid', e['sid'], '--path', rel, '--restore'])
+        text = (f'{rel} lacks the text promoted at {e.get("ts")}: a person removed it, it never arrived, or another copy of this workspace has not '
+                f'shared it yet. If it was removed, do nothing. To have it back, run `{command}`')
+        if told_once(ws, f'runbook missing: {rel} {sha(e["text"])}', f'the runbook {re.sub("[^a-zA-Z0-9_-]", "-", Path(rel).stem)[:40]} lacks a promoted text: a person '
+                     'removed it, or it never arrived. "questions runbooks" shows the command that brings it back.', text):
+            said.append(text)
+    return said
 
 
 def promote_runbooks(ws, item):
     """(promoted paths, {path: note}, refusals) once the card's session ended; docs/agents.md says what is taken and refused."""
-    ws, events = Path(ws), load_events(ws)[0]
-    promoted, refused = finish_promotions(ws, events)
-    notes = dict.fromkeys(promoted, HALFWAY)
+    ws, promoted, notes, refused = Path(ws), [], {}, tell_missing(ws)
+    events = load_events(ws)[0]
     sid = card_sid(ws, item, events)
     if not any(e.get('ev') == 'end' and e.get('sid') == sid for e in events):
         return promoted, notes, refused
-    done = {e.get('note'): e for e in events if e.get('ev') == 'write'}
-    last = {str(e.get('path')): e for e in events if e.get('ev') in ('write', 'remove')}
+    done = {e.get('note') for e in events if e.get('ev') == 'write'}
     day = datetime.now(timezone.utc).strftime('%Y-%m-%d')
     # a misplaced file comes last: the step it is given depends on what was just promoted
     files = sorted(staged(ws, item), key=lambda f: staged_home(*f[:2]) != f[0])
@@ -991,14 +984,9 @@ def promote_runbooks(ws, item):
         flow = home.startswith('flows/')
         dest = runbook_path(home)
         target = ws / dest
-        line = done.get(f'{PROMOTION}{rel} {sha(text)}') if text is not None else None
-        if line:
+        if text is not None and f'{PROMOTION}{rel} {sha(text)}' in done:
             settled.add(name)
-            if last.get(dest) is not line or on_disk(target) != line.get('prev_sha') or any(r.startswith(f'{dest} ') for r in refused):
-                continue
-            again = (f'`{suggest("event.py journal --ws . --sid {s} --path {p} --restore", s=sid, p=dest)}`' if storage_of(ws) == 'files' else
-                     f'`{suggest("echo >> {p}", p=rel)}`, and the next promotion of this item adds it')
-            why = f'was promoted, and its text is not in {dest}: a person removed it, or it never arrived. If it was removed, do nothing. To have it back, run {again}'
+            continue
         # a worker may have read untrusted item text: what it stages may add facts, never steer how a runbook is trusted,
         # so its own front matter is dropped and the promoter writes the one a new file gets
         body = FRONT_MATTER.sub('', text, count=1) if text is not None else None
@@ -1035,8 +1023,7 @@ def promote_runbooks(ws, item):
             refused.append(f'{rel} {why}')
             # the check's message quotes what a worker wrote, and the notice reaches a channel
             stem = re.sub(r'[^a-zA-Z0-9_-]', '-', Path(name).stem)[:40]
-            reason = (f'{stem} was promoted before and its text is not in the runbook: a person removed it, or it never arrived' if line else
-                      f'its flow {stem} fails the runbooks health check' if failed else
+            reason = (f'its flow {stem} fails the runbooks health check' if failed else
                       f'{stem} needs a step: {step[1]}' if step else
                       f'{stem} {why}' if why == NOT_TEXT or why.startswith(('holds no text', 'has front matter')) else
                       f'{stem} is not in a folder or under a name a runbook is staged in' if ': a system is staged as' in why else
@@ -1138,6 +1125,7 @@ def told_once(ws, key, text, research=''):
         return
     if sent:
         f.write_text(json.dumps({**told, key: stamp()}), encoding='utf-8')
+    return True
 
 
 def close_session(ws, a):
@@ -1605,10 +1593,10 @@ def journal_write(ws, sid, rel, new_text, extra=None, prior_from_journal=False):
         if common.skipped_files(bad) or any(e.get('ev') == 'write' and e.get('note') == extra['note'] for e in events):
             raise OSError('this text was promoted before, or a skipped ledger file may say so')
     prior = replay(load_events(ws)[0])[0].get(rel) if prior_from_journal else (target.read_text(encoding='utf-8') if target.exists() else None)
-    base = {'path': rel, 'prev_sha': sha(prior), 'who': identity(ws) or None, **extra}
-    place = Path(os.path.realpath(target))
     if new_text is None and os.path.lexists(target) and not os.access(target.parent, os.W_OK | os.X_OK):
         raise PermissionError(errno.EACCES, 'the folder does not permit a removal', str(target))
+    base = {'path': rel, 'prev_sha': sha(prior), 'who': identity(ws) or None, **extra}
+    place = Path(os.path.realpath(target))
     tmp = place.with_name(f'.{place.name}.{os.getpid()}.tmp')
     try:
         if new_text is not None:
@@ -1619,12 +1607,10 @@ def journal_write(ws, sid, rel, new_text, extra=None, prior_from_journal=False):
             shutil.copymode(place, tmp)
         # the line first: a text on disk with no line would be promoted again
         line = append(ws, sid, {**base, 'ev': 'remove'} if new_text is None else {**base, 'ev': 'write', 'text': new_text})
-    except BaseException:
+        target.unlink(missing_ok=True) if new_text is None else tmp.replace(place)
+        return line
+    finally:
         tmp.unlink(missing_ok=True)
-        raise
-    # a stop from here on leaves the temporary file, which is what lets the next promotion finish this one
-    target.unlink(missing_ok=True) if new_text is None else tmp.replace(place)
-    return line
 
 
 def control_approval(ws, sid, rel, approval):
@@ -1640,7 +1626,7 @@ def approvals(ws):
 
 
 def journal(ws, a):
-    if storage_of(ws) != 'files':
+    if storage_of(ws) != 'files' and not (a.restore and a.path in missing_promotions(ws)):
         sys.exit('the journal is for storage: files, where no git keeps the history. On storage: git, edit the file and commit it')
     why = path_problem(ws, a.path)
     if why:

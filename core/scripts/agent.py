@@ -287,10 +287,8 @@ def share(ws, name, now, also=()):
 
 def share_promoted(ws, name, now, also):
     """`share` plus every runbook a promotion left uncommitted; the notes name each one it could not share."""
-    finished, stopped = event.finish_promotions(ws, common.load_events(ws)[0])
     ours, held = event.unshared_promotions(ws)
-    said = [*event.promotions_said(finished, dict.fromkeys(finished, event.HALFWAY)), *stopped,
-            *share(ws, name, now, [*also, *(Path(ws) / rel for rel in ours), *sorted(set().union(*ours.values()))])]
+    said = share(ws, name, now, [*also, *(Path(ws) / rel for rel in ours), *sorted(set().union(*ours.values()))])
     keys = {rel: f'unshared-runbook:{rel}:{why}:{text}' for rel, (why, text) in held.items()}
     told = load(ws, name, 'told')
     current = {k: at for k, at in told.items() if not k.startswith('unshared-runbook:') or k in keys.values()}
@@ -303,7 +301,7 @@ def share_promoted(ws, name, now, also):
     if ours:
         left = event.unshared_promotions(ws)[0]
         held.update({rel: 'it could not be committed, and the next tick tries again' for rel in ours if rel in left})
-    return said + [f'{rel}: promoted and not shared, as {why}' for rel, why in held.items()]
+    return said + event.tell_missing(ws) + [f'{rel}: promoted and not shared, as {why}' for rel, why in held.items()]
 
 
 def stamp(now):
