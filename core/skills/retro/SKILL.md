@@ -38,7 +38,7 @@ so sessions before and after an edit can be told apart.
    - For a change to unattended Green delivery, the measure is the "green delivery:" line of the report: signed
      unchanged against the bar of 14 of the first 20, with the cost per item beside it.
    - For a change to the review process, the measure is the "review:" line: rounds after the first push and the
-     important findings that got past the self review.
+     important findings that got past the self review, with each family that came back on two or more items.
    - `confounded`: another edit landed in the window, or the mix of work shifted. It wins over `hurt`.
    - `helped`, `no observed effect` or `hurt`: the measure the edit named moved the right way, did not move, or moved
      the wrong way.
@@ -58,9 +58,12 @@ reject. An edit the list shows as rejected is not proposed again without new evi
 A repeat is found by its fingerprint, not by reading: `EV report` prints every `<system>:<failure-class>` seen in more
 than one session, and `memory/shared/known-issues.md` holds the sightings.
 
-Review findings repeat by family, hardly ever by their free label, and the report's "review:" line counts only the label. In
-`memory/review/findings.md`, count by the Family column the important rows the self review did not catch: a family on two
-or more items is a repeat, and `other` or an empty cell never is. Propose a standard for the most common one only, and
+Review findings repeat by family, hardly ever by their free label. The report's "review:" line shows each family of
+`memory/review/findings.md` that came back on two or more items, the most common first, with the labels behind its number,
+such as `bound 3 on 2 items [page-size 2, retry-cap 1]`. It covers only the important findings the self review missed on
+items that a run's phase log moved to Ready for release in the report's window. Count the important rows it leaves out by
+hand, such as those of card sessions outside a run, by the Family column and together with the rows it covers: a family on
+two or more items is a repeat, and `other` or an empty cell never is. Propose a standard for the most common one only, and
 name the labels behind the number.
 
 ## 4. The periodic review
