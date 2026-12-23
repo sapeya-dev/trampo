@@ -924,7 +924,7 @@ def new_runbook(name, item, day, text):
 
 
 PROMOTION = 'runbook promotion: '
-PROMOTED_FROM = re.compile(PROMOTION + r'(sessions/[\w.-]+/runbooks/(?:flows/)?\w[\w.-]*\.md) [0-9a-f]{64}')
+PROMOTED_FROM = re.compile(PROMOTION + r'(sessions/(?!\.+/)[\w.-]+/runbooks/(?:flows/)?\w[\w.-]*\.md) [0-9a-f]{64}')
 PROMOTED_FILE = re.compile(r'runbooks/(?:systems|flows)/\w[\w.-]*\.md')
 STEERS = re.compile(r'(?mi)^[\s>*`-]*(?:#+\s*production\s+watch\b|(?:run|timeout|action|security|query|threshold)\s*:)')
 
@@ -940,10 +940,18 @@ def flow_problems(name, text):
         return []
 
 
+MISSING_NAMED = 5
+
+
 def tell_missing(ws):
-    """Tell a person once of each promotion that what follows for its runbook, the next line or the disk, started without."""
+    """Tell a person of each promotion that what follows for its runbook, the next line or the disk, started without: one
+    notice a day at most, since a worker can write false lines, and what it does not name waits for a later day."""
+    day = f'runbook missing: {datetime.fromtimestamp(time.time(), timezone.utc):%Y-%m-%d}'
+    told = told_before(ws)[1]
+    if not isinstance(told, dict) or day in told:
+        return []
     events, bad = load_events(ws)
-    paths, said = {}, []
+    paths, missing = {}, {}
     for e in events if not common.skipped_files(bad) else ():
         if e.get('ev') in ('write', 'remove') and PROMOTED_FILE.fullmatch(str(e.get('path'))):
             paths.setdefault(e['path'], []).append(e)
@@ -951,16 +959,22 @@ def tell_missing(ws):
         now = common.read_record(Path(ws) / rel, 1 << 24)
         disk = sha(now and newlines(now)) if now is not None or not os.path.lexists(Path(ws) / rel) else None
         for e, after in zip(lines, [*lines[1:], None]):
-            at, source = epoch(e.get('ts')), PROMOTED_FROM.fullmatch(str(e.get('note')))
+            at, source, key = epoch(e.get('ts')), PROMOTED_FROM.fullmatch(str(e.get('note'))), f'runbook missing: {rel} {e.get("note")}'
             # with no next line, a promotion this young may still be moving its text into place
-            if not source or at is None or (after.get('prev_sha') if after else disk if at < time.time() - 60 else None) != e.get('prev_sha', ''):
-                continue
-            text = (f'{rel} lacks the text promoted from {source[1]} at {e["ts"]}: a person removed it, or it never arrived. '
-                    'If it never arrived, read that file and add by hand what is missing')
-            if told_once(ws, f'runbook missing: {rel} {e["note"]}', f'the runbook {re.sub("[^a-zA-Z0-9_-]", "-", Path(rel).stem)[:40]} lacks a promoted text: a person '
-                         'removed it, or it never arrived. "questions runbooks" names the staged file.', text):
-                said.append(text)
-    return said
+            if source and key not in told and at is not None and (
+                    after.get('prev_sha') if after else disk if at < time.time() - 60 else None) == e.get('prev_sha', ''):
+                missing.setdefault(key, (rel, f'{rel} lacks the text promoted from {source[1]} at {e["ts"]}'))
+    if not missing:
+        return []
+    count, named = len(missing), list(missing)[:MISSING_NAMED]
+    first = re.sub('[^a-zA-Z0-9_-]', '-', Path(missing[named[0]][0]).stem)[:40]
+    text = (f'{missing[named[0]][1]}: a person removed it, or it never arrived. If it never arrived, read that file and add by hand what is missing' if count == 1 else
+            f'{count} promoted texts are not in their runbooks: a person removed them, or they never arrived. If they never arrived, read the staged files and '
+            f'add by hand what is missing: {"; ".join(missing[k][1] for k in named)}' + (f' and {count - len(named)} more, named on a later day' if count > len(named) else ''))
+    short = (f'the runbook {first} lacks a promoted text: a person removed it, or it never arrived. "questions runbooks" names the staged file.' if count == 1 else
+             f'{count} promoted texts are not in their runbooks, the first in {first}: a person removed them, or they never arrived. "questions runbooks" names the staged files.')
+    text = shown(text, 2 * FILE_LINE_CHARS)
+    return [text] if told_once(ws, day, short, text, named) else []
 
 
 def promote_runbooks(ws, item):
@@ -1104,24 +1118,33 @@ def promoted_whole(ws, rel, made, in_head):
     return 'it holds text no promotion wrote', set()
 
 
-def told_once(ws, key, text, research=''):
-    """Tell a person through the ask slot, once per key, from where agents keep their state so no worker can silence it. A
-    store that cannot be read tells again rather than stay silent; a worker's own close cannot write there, and leaves the
-    telling to the tick or the controller."""
-    from agent import kept, notify
+def told_before(ws):
+    """(the file that keeps what a person was told, what it holds: a table of keys, unless it is damaged)."""
+    from agent import kept
     f = kept(ws) / 'runbook-refusals.json'
     try:
         told = json.loads(f.read_text(encoding='utf-8'))
     except (OSError, ValueError):
         told = {}
+    return f, told
+
+
+def told_once(ws, key, text, research='', also=()):
+    """Tell a person through the ask slot, once per key, from where agents keep their state so no worker can silence it. A
+    store that cannot be read tells again rather than stay silent; a worker's own close cannot write there, and leaves the
+    telling to the tick or the controller. `also` are the keys of what the text names: a slot that fails leaves them untold, and
+    counts the key alone, so a day's notice is not tried again that day."""
+    from agent import notify
+    f, told = told_before(ws)
     if not isinstance(told, dict) or key in told:
         return
     try:
         sent = notify(ws, 'runbooks', text, research)
     except OSError:
         return
-    if sent or not (Path(ws) / 'slots' / 'ask').is_file():
-        f.write_text(json.dumps({**told, key: stamp()}), encoding='utf-8')
+    sent = sent or not (Path(ws) / 'slots' / 'ask').is_file()
+    if sent or also:
+        f.write_text(json.dumps({**told, **dict.fromkeys([key, *(also if sent else ())], stamp())}), encoding='utf-8')
     return True
 
 

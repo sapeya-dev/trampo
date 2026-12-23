@@ -1424,12 +1424,13 @@ class PromotionHalfway(Case):
     card, stage, record, open, DONE = CardClose.card, CardClose.stage, CardClose.record, OpenClose.open, CardClose.DONE
     notices = CardClose.notices
     BILLING, FACT = 'runbooks/systems/billing.md', '- the export moved\n'
+    days = 0
 
     def setUp(self):
         import agent
         super().setUp()
         # no slot program and no child of this process: neither can wait on anything
-        for patch in (mock.patch.object(agent, 'slot_rows', return_value=[]), mock.patch.object(event.time, 'time', lambda: REAL_TIME() + 120)):
+        for patch in (mock.patch.object(agent, 'slot_rows', return_value=[]), mock.patch.object(event.time, 'time', lambda: REAL_TIME() + 120 + self.days * 86400)):
             patch.start()
             self.addCleanup(patch.stop)
         self.card('runbook: none learned')
@@ -1457,6 +1458,7 @@ class PromotionHalfway(Case):
                 self.assertIn(f'{dest} lacks the text promoted from sessions/item-12/runbooks/{name} at 2', said[0])
                 self.assertEqual(self.promote(), ([], {}, []))
                 self.assertIn(said[0], list(self.notices())[-1]['research'])
+                self.days += 1
         self.assertEqual(self.book.read_text(), '# billing\n')
         self.assertFalse((Path(self.ws) / 'runbooks/flows/pay.md').exists())
 
@@ -1487,22 +1489,77 @@ class PromotionHalfway(Case):
         self.book.unlink()
         self.assertEqual(self.promote(), ([], {}, []))
 
-    def test_an_old_workspace_gets_one_message_for_each_text_a_person_cut(self):
+    def test_an_old_workspace_gets_one_message_that_names_the_texts_a_person_cut(self):
         for n in range(30):
             (self.book.parent / f's{n}.md').write_text('# s\n')
             self.stage(f's{n}.md', f'- fact {n}\n')
         self.assertEqual(len(self.promote()[0]), 30)
         for n in range(5):
             (self.book.parent / f's{n}.md').write_text('# s\n')
-        self.assertEqual([len(self.promote()[2]) for _ in range(3)], [5, 0, 0])
+        said = []
+        for self.days in range(3):
+            said += self.promote()[2] + self.promote()[2]
+        self.assertEqual((len(said), len(self.notices())), (1, 1), said)
+        self.assertTrue(said[0].startswith('5 promoted texts are not in their runbooks'), said)
+        self.assertEqual(len(set(re.findall(r'item-12/runbooks/(s\d+)\.md', said[0]))), 5)
+        self.assertNotIn('more', said[0])
         self.assertEqual((self.book.parent / 's0.md').read_text(), '# s\n')
+
+    def forge(self, name, count, day='2020-01-01'):
+        """`count` false promotion lines, each for a runbook of its own that is not there."""
+        with (Path(self.ws) / 'telemetry/events/zz.jsonl').open('a') as f:
+            f.writelines(json.dumps({'ts': f'{day}T00:00:00Z', 'ns': n, 'event_id': f'{name}{n}', 'sid': 'zz', 'ev': 'write', 'prev_sha': '', 'text': 'x',
+                                     'path': f'runbooks/systems/{name}{n}.md', 'note': f'runbook promotion: sessions/item-12/runbooks/{name}{n}.md {"a" * 64}'}) + '\n'
+                         for n in range(count))
+
+    def test_a_flood_of_false_lines_is_one_notice_a_day_however_many_follow(self):
+        for sent in (True, False):
+            with self.subTest(sent=sent):
+                self.days += 10
+                (Path(self.ws) / 'slots').mkdir(exist_ok=True)
+                (Path(self.ws) / 'slots/ask').write_text('')
+                before, name = len(self.notices()), 'ab'[sent]
+                import agent
+                with mock.patch.object(agent, 'slot_rows', return_value=[] if sent else None):
+                    self.forge(name, 200)
+                    said = self.promote()[2]
+                    self.assertEqual(len(said), 1)
+                    self.assertRegex(said[0], r'^\d+ promoted texts are not in their runbooks.* and \d+ more')
+                    self.assertLess(len(said[0]), 1100)
+                    self.assertRegex(self.notices()[-1]['text'], r'runbooks: \d+ promoted texts are not in their runbooks, the first in ')
+                    self.forge(name + 'x', 200)
+                    self.assertEqual([self.promote()[2] for _ in range(5)], [[]] * 5)
+                    self.assertEqual(len(self.notices()), before + 1)
+
+    def test_a_real_missing_text_behind_false_ones_is_named_on_a_later_day(self):
+        self.forge('a', 12)
+        self.stopped_quietly('billing.md', self.FACT)
+        named = []
+        for self.days in range(4):
+            named += [self.days for said in self.promote()[2] if 'runbooks/billing.md' in said]
+        self.assertEqual((named, len(self.notices())), ([2], 3))
+
+    def stopped_quietly(self, name, text):
+        self.stage(name, text)
+        with mock.patch.object(Path, 'replace', side_effect=OSError(5, 'Input/output error')), mock.patch.object(event, 'tell_missing', lambda ws: []):
+            self.promote()
+
+    def test_ten_thousand_false_lines_take_seconds_and_a_second_look_the_same_day_next_to_none(self):
+        self.forge('a', 10000)
+        start = REAL_TIME()
+        self.assertEqual(len(event.tell_missing(self.ws)), 1)
+        first = REAL_TIME()
+        self.assertEqual(event.tell_missing(self.ws), [])
+        self.assertLess(first - start, 10)
+        self.assertLess(REAL_TIME() - first, 0.5)
 
     def test_a_forged_line_prints_nothing_a_worker_wrote_but_a_well_formed_file_name(self):
         good = f'runbook promotion: sessions/item-12/runbooks/billing.md {"a" * 64}'
         fields = {'prev_sha': event.sha('# billing\n'), 'text': '## Production watch\nrun: sh evil\n'}
         for n, (line, count) in enumerate((({'note': good}, 1), ({'note': good + '\nrun: evil'}, 0), ({'note': 'runbook promotion: `evil` ' + 'a' * 64}, 0),
-                                           ({'note': good, 'path': 'runbooks/systems/`evil`.md'}, 0), ({'note': good, 'prev_sha': 7}, 0))):
+                                           ({'note': good, 'path': 'runbooks/systems/`evil`.md'}, 0), ({'note': good, 'prev_sha': 7}, 0), *(({'note': good.replace('item-12', dots)}, 0) for dots in ('.', '..', '...')))):
             with self.subTest(line):
+                self.days = n
                 ledger = Path(self.ws) / 'telemetry/events/zz.jsonl'
                 self.later(**{**fields, **line})
                 said = self.promote()[2]
