@@ -293,7 +293,7 @@ first write a row for every message since the last one. The count that matters i
    on the test environment is written as `(observed)`; one read from code or told by someone and not seen is marked
    `_(verify)_`. Once the card's session has ended, they are promoted from outside any worker's sandbox (the card close,
    the controller's confirm, or the card agent's tick at ready for release): appended under a dated heading to `runbooks/systems/<system>.md`, once,
-   in the ledger. A flow of a system with no flow runbook yet goes in `sessions/<item>/runbooks/flows/<flow>.md`, its steps only,
+   in the ledger. A person is told of a promoted text that never reached its runbook. A flow of a system with no flow runbook yet goes in `sessions/<item>/runbooks/flows/<flow>.md`, its steps only,
    under `## Steps`: each step is a `### <n>. <name>` heading that ends with `(observed)` or `(traced from code)`, and a traced step
    ends with its stamp, `_Written <date> from code at <source>@<commit>; not yet replayed._`. A flow that fails the runbooks
    health check stays staged and a person is told. The

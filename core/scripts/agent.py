@@ -301,7 +301,7 @@ def share_promoted(ws, name, now, also):
     if ours:
         left = event.unshared_promotions(ws)[0]
         held.update({rel: 'it could not be committed, and the next tick tries again' for rel in ours if rel in left})
-    return said + [f'{rel}: promoted and not shared, as {why}' for rel, why in held.items()]
+    return said + event.tell_missing(ws) + [f'{rel}: promoted and not shared, as {why}' for rel, why in held.items()]
 
 
 def stamp(now):
