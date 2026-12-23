@@ -12,6 +12,7 @@ import sys
 import time
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -1618,6 +1619,216 @@ class PromotionHalfway(Case):
 
 class PromotionHalfwayOnFiles(PromotionHalfway):
     storage = 'files'
+
+
+class RefusedOutsidePeopleHours(Case):
+    """Runbook refusals go out under a name no agent ticks under."""
+    storage = 'files'
+    card, stage, record, notices, DONE = CardClose.card, CardClose.stage, CardClose.record, CardClose.notices, CardClose.DONE
+    open = OpenClose.open
+    shown_to_a_person = PromotionHalfway.shown_to_a_person
+    HOURS = 'timezone: UTC\npeople_hours:\n  days: mon-fri\n  start: 09:00\n  end: 17:00\n'
+    NIGHT, MORNING = (datetime(2026, 1, 6, hour, tzinfo=timezone.utc).timestamp() for hour in (2, 10))
+
+    def setUp(self):
+        super().setUp()
+        self.log = Path(self.tmp.name) / 'asked.txt'
+        self.log.write_text('')
+        self.at(self.NIGHT)
+        self.settings(self.HOURS)
+        self.slot(0)
+        self.card('runbook: none learned')
+        self.run_cmd(*self.DONE)
+
+    def at(self, now):
+        patch = mock.patch.object(event.time, 'time', lambda: now)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def settings(self, text):
+        f = Path(self.ws) / 'workspace.yaml'
+        kept = re.sub(r'(?m)^(timezone|people_hours):.*\n(?:[ ].*\n)*', '', f.read_text())
+        f.write_text(kept.rstrip('\n') + '\n' + text)
+
+    def slot(self, code):
+        ask = Path(self.ws) / 'slots/ask'
+        ask.parent.mkdir(exist_ok=True)
+        ask.write_text(f'#!/bin/sh\n[ {code} = 0 ] && cat "$2" >> "{self.log}"\nexit {code}\n')
+        ask.chmod(0o755)
+
+    def sent(self):
+        return self.log.read_text().splitlines()
+
+    def refuse(self, name):
+        self.stage(f'flows/{name}.md', '## Steps\n\nNone yet.\n')
+        self.promote()
+
+    def promote(self, item='item-12'):
+        return event.promote_runbooks(self.ws, item)
+
+    def test_a_refusal_at_night_reaches_a_person_once_in_the_morning_and_questions_shows_it_throughout(self):
+        self.refuse('pay')
+        self.assertEqual(self.sent(), [])
+        self.assertRegex(self.shown_to_a_person(), r'(?s)held until people hours start:.*flows/pay\.md fails')
+        self.at(self.MORNING)
+        self.promote()
+        self.assertEqual(len(self.sent()), 1)
+        self.assertIn('runbooks: 1 held outside people hours', self.sent()[0])
+        self.assertRegex(self.shown_to_a_person(), r'(?s)last notices:.*flows/pay\.md fails')
+        self.assertNotIn('held until', self.shown_to_a_person())
+        self.refuse('refund')
+        self.promote()
+        self.assertEqual(len(self.sent()), 2)
+        self.assertIn('its flow refund fails', self.sent()[1])
+
+    def test_a_refusal_of_a_card_nobody_closes_again_goes_out_with_the_next_promotion_of_any_item(self):
+        self.refuse('pay')
+        self.at(self.MORNING)
+        self.promote('item-99')
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_every_refusal_of_a_night_is_shown_in_full_after_the_one_notice(self):
+        names = [f'{n}{"y" * 200}' for n in range(12)]
+        for name in names:
+            self.refuse(name)
+        self.at(self.MORNING)
+        self.promote()
+        self.assertEqual(len(self.sent()), 1)
+        whole = r'flows/(\w+)\.md is not a flow file name: .* and a flow as sessions/item-12/runbooks/flows/<flow>\.md'
+        self.assertEqual(re.findall(whole, self.shown_to_a_person()), names)
+
+    def test_a_workspace_with_no_people_hours_tells_at_once(self):
+        self.settings('')
+        self.refuse('pay')
+        self.promote()
+        self.assertEqual(len(self.sent()), 1)
+        self.assertNotIn('held', self.sent()[0] + self.shown_to_a_person())
+
+    def test_hours_that_cannot_be_read_hold_until_the_default_hours(self):
+        self.settings('timezone: UTC\npeople_hours: sometimes\n')
+        self.refuse('pay')
+        self.assertEqual(self.sent(), [])
+        self.at(self.MORNING)
+        self.promote()
+        self.promote()
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_with_no_ask_slot_a_held_refusal_is_noted_once(self):
+        (Path(self.ws) / 'slots/ask').unlink()
+        self.refuse('pay')
+        self.at(self.MORNING)
+        for _ in range(3):
+            self.promote()
+        self.assertEqual([n['research'].split(' ')[0] for n in self.notices()], ['sessions/item-12/runbooks/flows/pay.md'])
+        self.assertNotIn('held until', self.shown_to_a_person())
+
+    def test_a_slot_that_fails_keeps_a_refusal_held_and_shown_until_it_works_and_pushes_no_notice_out(self):
+        self.refuse('pay')
+        self.at(self.MORNING)
+        self.slot(1)
+        for hour in range(3):
+            self.at(self.MORNING + hour * 3600)
+            self.promote()
+        self.assertEqual(self.notices(), [])
+        self.assertRegex(self.shown_to_a_person(), r'(?s)held until people hours start:.*flows/pay\.md fails')
+        self.slot(0)
+        self.at(self.MORNING + 3 * 3600)
+        self.promote()
+        self.promote()
+        self.assertEqual((len(self.sent()), len(self.notices())), (1, 1))
+
+    def test_agent_state_that_cannot_be_read_or_written_stops_no_promotion(self):
+        import agent
+        self.refuse('pay')
+        self.at(self.MORNING)
+        self.stage('billing.md', '- the export moved\n')
+        with mock.patch.object(agent, 'mark', side_effect=lambda *a: Path(self.tmp.name)):
+            self.assertEqual(self.promote()[0], ['runbooks/systems/billing.md'])
+        with mock.patch.object(agent, 'keep_notice', side_effect=PermissionError('no')):
+            self.promote()
+        self.at(self.MORNING + 3600)
+        self.promote()
+        self.assertNotIn('held until', self.shown_to_a_person())
+
+    def test_a_long_night_goes_out_twenty_an_hour_and_questions_never_leaves_one_out(self):
+        import agent
+        for n in range(45):
+            agent.hold(self.ws, 'runbooks', f'refusal {n:02}.')
+        self.at(self.MORNING)
+        for hour, first, still in ((0, 0, 25), (1, 20, 5), (2, 40, 0)):
+            self.at(self.MORNING + hour * 3600)
+            self.promote()
+            self.promote()
+            self.assertEqual(len(self.sent()), hour + 1)
+            self.assertIn(f'{min(20, 45 - first)} held outside people hours{f" and {still} still held" if still else ""}, ', self.sent()[-1])
+            self.assertIn(f': refusal {first:02}.; ', self.sent()[-1])
+            shown = self.shown_to_a_person()
+            self.assertEqual([n for n in range(first, 45) if f'refusal {n:02}.' not in shown], [])
+
+    def test_a_slot_that_posts_and_then_fails_is_tried_once_an_hour(self):
+        ask = Path(self.ws) / 'slots/ask'
+        ask.write_text(ask.read_text().replace('exit 0', 'exit 1'))
+        self.refuse('pay')
+        for hour in (0, 1):
+            self.at(self.MORNING + hour * 3600)
+            for _ in range(5):
+                self.promote()
+            self.assertEqual(len(self.sent()), hour + 1)
+
+    def test_what_another_process_holds_or_notes_while_the_slot_runs_is_kept(self):
+        import agent
+        for code in (0, 1):
+            with self.subTest(code=code):
+                self.at(self.NIGHT + code * 86400)
+                agent.hold(self.ws, 'runbooks', 'first')
+
+                def meanwhile(*args):
+                    agent.hold(self.ws, 'runbooks', f'late {code}')
+                    agent.keep_notice(self.ws, 'runbooks', f'other {code}', '')
+                    return None if code else []
+                self.at(self.MORNING + code * 86400)
+                with mock.patch.object(agent, 'slot_rows', side_effect=meanwhile):
+                    self.promote()
+                self.assertIn(f'held until people hours start: late {code}', self.shown_to_a_person())
+                self.assertIn(f'runbooks: other {code}', self.shown_to_a_person())
+                self.assertIn('first', self.shown_to_a_person())
+                self.assertNotIn('held outside', self.shown_to_a_person())
+
+    def test_a_refusal_that_a_damaged_record_cannot_take_stops_and_names_the_file(self):
+        import agent
+        for suffix, now in (('held', self.NIGHT), ('notices', self.MORNING)):
+            with self.subTest(suffix=suffix):
+                self.at(now)
+                agent.mark(self.ws, 'runbooks', suffix, '[]')
+                with self.assertRaisesRegex(SystemExit, rf'agent-runbooks\.{suffix} holds no table'):
+                    self.refuse('pay')
+                agent.mark(self.ws, 'runbooks', suffix, '{}')
+
+    def test_a_last_try_in_the_future_or_that_is_no_number_holds_nothing_back(self):
+        import agent
+        for n, last in enumerate((self.MORNING + 86400, 'x', None, [1])):
+            with self.subTest(last=last):
+                self.at(self.MORNING)
+                agent.mark(self.ws, 'runbooks', 'told', json.dumps({'held-sent': last}))
+                agent.hold(self.ws, 'runbooks', 'a fact')
+                agent.release_held(self.ws, 'runbooks', self.MORNING)
+                self.assertEqual(len(self.sent()), n + 1)
+
+    def test_no_wrong_shape_of_the_records_stops_a_promotion_with_nothing_refused(self):
+        import agent
+        day = 0
+        for suffix in ('held', 'notices', 'told'):
+            for wrong in ({'1': 'text'}, {'1': None}, {'1': {}}, {'x': {'text': 'a', 'research': ''}}, {'1': {'text': 1, 'research': [2]}}, {'held-sent': 'x'}, []):
+                for start in (self.NIGHT, self.MORNING):
+                    with self.subTest(suffix=suffix, wrong=wrong, start=start):
+                        day += 7
+                        self.at(start + day * 86400)
+                        for name in ('held', 'notices', 'told'):
+                            agent.mark(self.ws, 'runbooks', name, '{}')
+                        agent.mark(self.ws, 'runbooks', 'held', '{"1": {"text": "a", "research": ""}}')
+                        agent.mark(self.ws, 'runbooks', suffix, json.dumps(wrong))
+                        self.stage('billing.md', f'- fact {day}\n')
+                        self.assertEqual(self.promote()[0], ['runbooks/systems/billing.md'])
 
 
 class QaBeforeDone(Case):
