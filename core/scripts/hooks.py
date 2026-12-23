@@ -1300,7 +1300,8 @@ SECRET_EXAMPLES = ('.env', '.env.local')
 SETTINGS_EXAMPLES = ('settings.json', 'settings.local.json', '.claude/settings.json', '.claude/settings.local.json',
                      'worker.settings.json')
 WALK_LIMIT = 5000
-UNKNOWN_FOLDER = 'what a search finds in a folder the command works out as it runs (name the folder)'
+UNKNOWN_FOLDER = ('what a search finds in a folder the command works out as it runs (write the path of the folder, alone on the line: '
+                  '`cd /full/path && grep -rn <word> <folder>`)')
 TOO_LONG = 'a search on a line with more folders and commands than this check reads (split the line)'
 MOVES = {'cd', 'chdir', 'pushd', 'popd'}
 MOVE = re.compile(r'(?<![\w./-])(?:cd|chdir|pushd|popd)(?![\w./-])')
@@ -1318,8 +1319,11 @@ PATTERN = rf"""(?:'[^'\n-][^'\n]*'|"(?!-)(?:[^"$`\\!\n]|\\[^"$`\\\n])+"|{PLAIN})
 QUIET_ERRORS = r'(?: +2>(?: ?/dev/null|&1))?'
 SEARCH = rf'[ef]?grep(?: +{OPTION})* +{PATTERN}(?: +(?:{OPTION}|{PLAIN}))*'
 SHORTENS = r'(?:(?:head|tail)(?: -\d+| -[nc] ?\d+)?|wc(?: -[lwcm]+)?|sort(?: -[nrufbh]+)?|uniq(?: -[cdiu]+)?)'
-ONE_SEARCH = re.compile(rf"""(?:cd +(?P<folder>{PLAIN}|'[^'\n-][^'\n]*'|"[^"$`\\!\n-][^"$`\\!\n]*") *&& *)?"""
+TOP = r'(?P<top>"\$\(git rev-parse --show-toplevel\)")'
+ONE_SEARCH = re.compile(rf"""(?:cd +(?:{TOP}|(?P<folder>{PLAIN}|'[^'\n-][^'\n]*'|"[^"$`\\!\n-][^"$`\\!\n]*")) *&& *)?"""
                         rf'(?P<search>{SEARCH}){QUIET_ERRORS}(?: *\| *{SHORTENS}{QUIET_ERRORS})*')
+IN_BRACKETS = re.compile(r'\( *(cd .*?) *\)')
+TOP_SECONDS = 2.0
 SECRET_NAMES = (*SECRET_EXAMPLES, 'settings.json', 'settings.local.json', 'worker.settings.json',
                 *(f'.env.{end}' for end in ('development', 'dev', 'production', 'prod', 'staging', 'stage', 'test', 'qa', 'uat', 'ci',
                                             'preview', 'docker', 'backup', 'bak', 'old')))
@@ -1676,14 +1680,32 @@ def takes_a_secret(toks, names):
     return any(fnmatch.fnmatchcase(os.path.basename(n).casefold(), g.casefold()) for g in included(toks) for n in names)
 
 
+def top_folder(cwd):
+    """The folder `cd "$(git rev-parse --show-toplevel)"` leads to from cwd, or None when git names none in time. Read as
+    bytes, less the newlines the shell drops, so an odd name is never taken for its neighbour's."""
+    try:
+        said = subprocess.run([*common.GIT, '-C', cwd, 'rev-parse', '--show-toplevel'], capture_output=True, timeout=TOP_SECONDS)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return os.fsdecode(said.stdout.rstrip(b'\n')) or None if said.returncode == 0 else None
+
+
+def unbracketed(cmd):
+    """cmd without the one pair of brackets around a whole line that is one plain cd and search; any other line as it is."""
+    m = IN_BRACKETS.fullmatch(cmd.strip(' \n'))
+    return m[1] if m and ONE_SEARCH.fullmatch(m[1]) else cmd
+
+
 def one_clean_search(cmd, cwd):
     """Whether the whole line is one plain search, after one plain cd or limited by --include, that reads no secret file."""
     m = ONE_SEARCH.fullmatch(cmd.strip(' \n'))
-    if not m or not (m['folder'] or '--include=' in m['search']) or os.environ.get('CDPATH') or os.environ.get('GREP_OPTIONS'):
+    if not m or not (m['top'] or m['folder'] or '--include=' in m['search']) or os.environ.get('CDPATH') or os.environ.get('GREP_OPTIONS'):
         return False
     here = os.path.realpath(cwd)
-    if m['folder']:
-        to = os.path.join(cwd, shellread.split_words(m['folder'])[0])
+    if m['top'] or m['folder']:
+        to = top_folder(cwd) if m['top'] else os.path.join(cwd, shellread.split_words(m['folder'])[0])
+        if not to:
+            return False
         here = os.path.realpath(to)
         # the shell follows `..` by name and grep by the disk: a folder the two read differently is not a plain one
         if os.path.realpath(os.path.normpath(to)) != here or not os.path.isdir(here) or not os.access(here, os.X_OK):
@@ -1721,6 +1743,7 @@ def secret_what(tool, given, cwd):
     if cmd:
         for read in (secrets_under, stage_leak):
             read.cache_clear()
+        cmd = unbracketed(cmd)
         if one_clean_search(cmd, cwd):
             return None
         cmd = data_bodies_muted(cmd)
