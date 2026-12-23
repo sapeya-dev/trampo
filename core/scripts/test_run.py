@@ -2854,9 +2854,8 @@ class Rails(Case):
         for name, text in (('brief', (root / 'modules/mode-run/templates/brief.md').read_text()), ('worker prompt', prompt)):
             text = ' '.join(text.split())
             for words in ('packed-refs.lock', 'exits 0', 'harmless and no refusal', 'never filter it out by its name', 'rebase -i', 'cherry-pick',
-                          'the wrong author'):
+                          'the wrong author', 'unlink "$(git rev-parse --git-path CHERRY_PICK_HEAD)"', 'never while a conflict is open'):
                 self.assertIn(words, text, name)
-
 
     def test_the_card_agents_settings_file_as_documented_holds_the_git_setting_dispatch_writes(self):
         doc = (HERE.parent.parent / 'docs/agents.md').read_text()
