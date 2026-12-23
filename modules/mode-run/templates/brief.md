@@ -28,7 +28,9 @@ The files to read before anything else: the item's session record, `modes/card.m
 - When `git commit` exits 0 and prints `Unable to create ... packed-refs.lock: Operation not permitted`, that line is
   harmless and no refusal: go on, and never filter it out by its name. `git rebase` and `git pull --rebase` are safe.
   Never use `git rebase -i`, `--autosquash`, `--rebase-merges` or `git cherry-pick`: they leave a cherry-pick open,
-  which refuses amend and merge and gives later commits the wrong author.
+  which refuses amend and merge and gives later commits the wrong author. If git still reports a cherry-pick after a
+  rebase or pick that finished, run `unlink "$(git rev-parse --git-path CHERRY_PICK_HEAD)"` in your worktree, never
+  while a conflict is open.
 - You never read production. A step that needs a production read is an ask in your report, never attempted: a
   person reads production through the redacting monitoring slot, in their own session.
 - Never delete recursively on a path that starts with a variable, and never stop processes by pattern: name the
