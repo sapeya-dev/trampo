@@ -613,7 +613,10 @@ def outcomes(ws, name, cfg, rec, now):
         if verdict == 'rejected':
             spot = SPOT.search(str(mine[i].get('text') or ''))
             if spot and spot[0].strip('() ') in posted:
-                posted[spot[0].strip('() ')]['refuted'] = True
+                kept = spot[0].strip('() ')
+                for key, entry in posted.items():
+                    if isinstance(entry, dict) and (key == kept or entry.get('merged_into') == kept):
+                        entry['refuted'] = True
             touched += [] if cats.get(i) == GAP else filter(None, [lesson(ws, rec, mine[i], reason or 'no reason given', now)])
             if severity.RANKS[rank(mine[i])] == 'critical':
                 label = shown(str(mine[i].get('severity')).upper(), 20)
@@ -946,6 +949,8 @@ def merged_duplicates(findings, table):
         start, end = span(other)
         if slug(one.get('category')) == 'security' or slug(other.get('category')) == 'security':
             return False
+        if not one.get('path') or not other.get('path'):
+            return False
         if pnorm(one.get('path')) != pnorm(other.get('path')) or slug(one.get('category')) != slug(other.get('category')):
             return False
         if not all(type(n) is int for n in (first, last, start, end)) or first > last or start > end:
@@ -953,7 +958,7 @@ def merged_duplicates(findings, table):
         return first == start or (first <= end and start <= last and title(one) and title(one) == title(other))
 
     # the merge builds these, so a copy arriving with them set cannot name lenses or titles it never had
-    clean = [{k: v for k, v in f.items() if k not in ('lenses', 'merged_titles', 'also_titles', 'merged_lines')}
+    clean = [{k: v for k, v in f.items() if k not in ('lenses', 'also_titles', 'merged_lines')}
              for f in findings]
     parent = list(range(len(clean)))
 
@@ -1082,7 +1087,7 @@ def checked(ws, rec, findings, diff, labels, now, hold=False):
         raise ValueError('the findings file holds no table with a list of findings')
     # lenses and also_titles are built by the merge below, never read from the worker's file
     data['findings'] = [{**{k: v for k, v in f.items()
-                            if k not in ('lenses', 'merged_titles', 'also_titles', 'merged_lines')},
+                            if k not in ('lenses', 'also_titles', 'merged_lines')},
                          **({'category': 'general'} if str(f.get('category')).strip().lower() == GAP else {})}
                         for f in data.get('findings', [])]
     hosted, unread = answered(ws, 'code-host', 'diff', rec['ref'])
@@ -1115,7 +1120,7 @@ def checked(ws, rec, findings, diff, labels, now, hold=False):
                        key=lambda i: (*severity.key(kept[i].get('severity'), review_check.goal(kept[i]), table, labels), i))
         post = set(order[:POST_CAP]) | {i for i, f in enumerate(kept) if f.get('category') in ('security', GAP)}
         kept = [f for i, f in enumerate(kept) if i in post]
-        lens_said += [f'{duplicates} duplicate finding{"s" * (duplicates > 1)} from several lenses '
+        lens_said += [f'{duplicates} duplicate finding{"s" * (duplicates > 1)} '
                       f'{"were" if duplicates > 1 else "was"} merged into one after the evidence check, before the comment cap.'] \
             if duplicates else []
     earlier = {(p['path'], p.get('category')) for p in rec.get('posted', {}).values()}
@@ -1148,12 +1153,13 @@ def checked(ws, rec, findings, diff, labels, now, hold=False):
     remember = {f"{f['path']}:{f['line']}": {'path': f['path'], 'line': f['line'], 'category': f.get('category'),
                                              'quote': f.get('evidence_quote', ''), 'head': rec.get('head'), 'keys': [] if f.get('category') == GAP else cited(rec, f)}
                 for f in kept}
-    # a merged copy's line is remembered too, so the same copy a few lines on is not posted as new next round
+    # a merged copy's line is remembered too, linked to the kept finding so rejecting it closes the copy as well
     for f in kept:
         for m in f.get('merged_lines') or []:
             remember.setdefault(f"{m['path']}:{m['line']}",
                                 {'path': m['path'], 'line': m['line'], 'category': m.get('category'),
-                                 'quote': m.get('evidence_quote', ''), 'head': rec.get('head'), 'keys': cited(rec, m)})
+                                 'quote': m.get('evidence_quote', ''), 'head': rec.get('head'), 'keys': cited(rec, m),
+                                 'merged_into': f"{f['path']}:{f['line']}"})
     return summary, paragraphs, remember, files, comment_counts(rec['tree'], hosted, kept)
 
 
