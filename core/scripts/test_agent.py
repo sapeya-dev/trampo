@@ -6104,7 +6104,7 @@ class ReviewLens(ReviewAgentWorld):
         self.assertIn('Posted 12 of 15 findings', texts[0])
         self.assertEqual(len(texts), 13)
         self.assertEqual(sum('The total is doubled' in t for t in texts), 1)
-        self.assertEqual(sum(any(f'Distinct finding {n}' in t for n in range(12, 26)), 11)
+        self.assertEqual(sum(any(f'Distinct finding {n}' in t for n in range(12, 26)) for t in texts), 11)
 
     def test_a_security_finding_with_no_lens_is_posted_under_the_security_lens(self):
         texts = self.review(self.finding(15, category='security', title='Input reaches a shell'))
