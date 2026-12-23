@@ -769,6 +769,7 @@ def install(ws, transcripts=None, kept=None, beside=()):
 
 
 RUNS_FROM = re.compile(r"""^sys\.path\.insert\(0, ('(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*")\)$""", re.M)
+VERSION = re.compile(r'(?=.{1,48}\Z)[0-9]+(?:\.[0-9]+)*(?:-[0-9A-Za-z]{1,8}(?:\.[0-9]{1,8})?)?')
 
 
 def head_of(path):
@@ -781,7 +782,7 @@ def named_install(scripts):
     """The version and folder of the install this scripts folder is in, in words that follow "the check"."""
     root = Path(scripts).parent.parent
     try:
-        version = shown('version ' + json.loads(head_of(root / '.claude-plugin' / 'plugin.json'))['version'], 48)
+        version = 'version ' + VERSION.fullmatch(json.loads(head_of(root / '.claude-plugin' / 'plugin.json'))['version'])[0]
     except Exception:
         version = 'no readable version'
     return f'of {version} in {shown(root, 300)}' if os.path.isdir(scripts) else f'from a folder that is gone, {shown(root, 300)},'

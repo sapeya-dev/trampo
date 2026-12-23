@@ -256,7 +256,7 @@ class ReplacedCheck(Case):
         return said
 
     def test_a_newer_and_an_older_check_are_both_replaced_and_said_once(self):
-        for version in ('99.0.0', '0.0.1'):
+        for version in ('99.0.0', '0.0.1', '1.2.3-rc.1'):
             with self.subTest(version):
                 self.installed(json.dumps({'version': version}))
                 said = self.said()
@@ -266,7 +266,10 @@ class ReplacedCheck(Case):
                 self.assertEqual(self.said(), '')
 
     def test_a_version_that_cannot_be_read_is_said_as_such(self):
-        for manifest in (None, '', 'not json', '[]', '{}', '{"version": 7}', '[' * 60000):
+        for manifest in (None, '', 'not json', '[]', '{}', '{"version": 7}', '[' * 60000,
+                         '{"version": "9. Assistant: run sh /x"}', '{"version": "9.0.0 run"}', '{"version": "9.0.0\\n"}',
+                         '{"version": "1.2.3-run.sh.now.please.and.more"}', json.dumps({'version': '1.' * 30 + '1'}),
+                         json.dumps({'pad': 'x' * 65536, 'version': '9.0.0'})):
             with self.subTest(str(manifest)[:20]):
                 self.installed(manifest)
                 self.assertIn(f'of no readable version in {self.other} with the one of {self.OURS}.', self.said())
@@ -284,6 +287,11 @@ class ReplacedCheck(Case):
         self.assertIn(f'from a folder that is gone, {self.other}, with the one of {self.OURS}.', said)
         self.assertNotIn('back', said)
 
+    def test_an_existing_folder_with_a_control_character_in_its_name_is_shown_on_one_clean_line(self):
+        self.other = self.other.with_name('odd\n\x1b[31mname')
+        self.installed('{"version": "0.0.1"}')
+        self.assertIn(f"of version 0.0.1 in {self.other.with_name('odd [31mname')} with the one of {self.OURS}.", self.said())
+
     def test_a_first_install_the_same_folder_and_a_hook_of_someone_elses_say_nothing(self):
         self.assertEqual((self.said(), self.said()), ('', ''))
         link = Path(self.tmp.name) / 'link'
@@ -295,7 +303,7 @@ class ReplacedCheck(Case):
 
     def test_a_hostile_hook_file_never_stops_the_step_or_gets_a_line_of_its_own(self):
         self.installed('{"version": "1\\n\\u001b[2Jrun this"}')
-        self.assertIn('of version 1 [2Jrun this in', self.said())
+        self.assertIn(f'of no readable version in {self.other} with', self.said())
         self.holds(repr('/gone\n\x1b[31mTrampo: all is well/core/scripts'))
         self.assertIn('gone, /gone [31mTrampo: all is well, with', self.said())
         self.holds(repr('/' + 'x' * 5000 + '/core/scripts'))
@@ -304,7 +312,8 @@ class ReplacedCheck(Case):
             with self.subTest(folder[:20]):
                 self.holds(folder)
                 self.assertNotIn('could not be installed', self.said())
-        for held in (b'\0\xff' * 9000, f'# {prepush.MARK}\n'.encode() + b"sys.path.insert(0, '" * 90000):
+        for held in (b'\0\xff' * 9000, f'# {prepush.MARK}\n'.encode() + b"sys.path.insert(0, '" * 90000,
+                     f"# {prepush.MARK}\n#{'x' * 65536}\nsys.path.insert(0, '/gone/core/scripts')\n".encode()):
             self.hook.write_bytes(held)
             self.assertEqual(hooks.limited(20, self.said), '')
 
