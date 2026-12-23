@@ -13,6 +13,8 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+import health  # noqa: F401 - an older Python stops there
+
 # A name is a plain identifier with no run of digits long enough to be a number that identifies something
 NAME = re.compile(r'(?!.*\d{6})[A-Za-z][A-Za-z0-9_.:-]{0,59}')
 SHELL_TOOLS = ('Bash', 'shell', 'bash', 'ctx_execute')
