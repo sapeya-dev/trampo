@@ -619,8 +619,7 @@ def git_takes(ws, folder, toks, ends):
     elif name == 'reset' and has('--hard', '--keep', '--merge'):
         ref = (args or ['HEAD'])[0]
     elif name in ('checkout', 'switch') and len(args) == 1 and '--' not in given[:-1]:
-        team = common.branch_of(ws)
-        ref = '@{-1}' if args[0] == '-' else args[0] if forced or args[0] not in (team, f'origin/{team}') else None
+        ref = '@{-1}' if args[0] == '-' else args[0] if forced or args[0].removeprefix('origin/') != common.branch_of(ws) else None
 
     def answer(*question):
         # a missing object is not fetched: the repository's own config names the program that would fetch it

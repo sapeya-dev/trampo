@@ -173,12 +173,12 @@ TAKES = (('git clean -f', 'slots/new'), ('git clean -fd', 'slots/new .claude/ski
          ('git restore -s same .', 'slots/staged agents/feature.yaml'), ('cd slots && git restore -s old .', 'slots/tracked slots/staged'), ('git reset --hard', 'slots/staged'), ('git reset --hard same', 'slots/staged agents/feature.yaml'),
          ('git reset --hard HEAD~1', 'slots/staged agents/feature.yaml'), ('git reset --keep same', 'agents/feature.yaml'), ('git reset --merge same', 'slots/staged agents/feature.yaml'), ('git stash', 'slots/staged'), ('git stash push -m x', 'slots/staged'), ('git stash -u -k', 'slots/new .claude/skills/new-one/SKILL.md'),
          ('git stash push -u -- slots', 'slots/staged slots/new'), ('cd src && git stash -u -k', 'slots/new .claude/skills/new-one/SKILL.md'), ('git stash push -a -- slots', 'slots/staged slots/new slots/x.ign'), ("bash -c 'git stash'", 'slots/staged'), ('cd nope; git stash', 'slots/staged'))
-FREE = ('git switch main', 'git checkout main', 'git checkout -b x', 'git switch -c x', 'git switch -c x main', 'git checkout -- src/a.py', 'git checkout src/a.py', 'git checkout old -- src/a.py', 'git checkout .', 'git restore src/a.py', 'git restore .',
+FREE = ('git switch main', 'git checkout main', 'git checkout -b x', 'git switch -c x', 'git switch -c x main', 'git checkout --detach origin/main', 'git checkout -- src/a.py', 'git checkout src/a.py', 'git checkout old -- src/a.py', 'git checkout .', 'git restore src/a.py', 'git restore .',
         'git restore --staged .', 'git restore -s old', 'git restore --source=old src', 'git restore --source=old --staged slots', 'git reset', 'git reset --soft old', 'git reset old', 'git reset --keep', 'git stash -k', 'git stash list', 'git stash push -m slots -- src', 'git stash -k; git stash pop',
         'git clean -n', 'git clean -fdn', 'git clean', 'git clean -fd src', 'cd src && git clean -fdx', "git clean -fd -e slots -e .claude", "git clean -fd --exclude=slots --exclude=.claude", 'cd code && git clean -fdx', 'cd code && git stash -u', 'cd code && git switch old', 'git -C code reset --hard old', 'cd code/slots && git clean -fd')
 PLACED = '''git switch -q -c feature; echo '*.ign' > .gitignore; echo code/ >> .gitignore; echo sessions/ >> .gitignore; mkdir -p slots src agents .claude/skills/new-one
 echo a > src/a.py; git add -A . ':!slots' ':!.claude' ':!agents'; git commit -qm old; git branch old
-echo a > slots/tracked; git add slots; git commit -qm main; git branch same; git branch -f main
+echo a > slots/tracked; git add slots; git commit -qm main; git branch same; git branch -f main; git update-ref refs/remotes/origin/main main
 git switch -q same; git switch -q feature; echo a > agents/feature.yaml; git add agents; git commit -qm feature; echo a > slots/staged; git add slots
 echo a > slots/new; echo a > slots/x.ign; echo a > .claude/skills/new-one/SKILL.md; echo a > src/b.py
 git init -q -b main code; cd code; git config user.name 'Robin Vale'; git config user.email test@example.invalid; git commit -q --allow-empty -m old; git branch old
@@ -218,7 +218,7 @@ class TakenByGit(test_approval.Case):
         for cmd in FREE:
             with self.subTest(cmd):
                 # going to the team's branch leaves out only what the team does not have
-                self.assertEqual(self.really_taken(cmd), {'agents/feature.yaml'} if cmd.endswith(' main') else set())
+                self.assertEqual(self.really_taken(cmd), {'agents/feature.yaml'} if cmd.endswith('main') else set())
                 self.assertEqual(self.asked(cmd), set())
 
     def test_the_yes_for_the_file_opens_it(self):
